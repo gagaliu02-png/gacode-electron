@@ -1,8 +1,11 @@
 // [T-207] A2 PC · Cody 聚合页纯函数口径（逐条对应安卓已验收行为）。
-// 运行: node --test test/t207-cody-events.test.mjs
+// 运行: node --import ./test/helpers/register.mjs --test test/t207-cody-events.test.mjs
 //
 // ⚠️ 这些断言是**产品口径**，不是实现细节 —— 每一条都对应一个安卓端真出现过的 bug。
 //    改断言前先读 `src/lib/cody-events.ts` 里对那条口径的注释。
+//
+// ⚠️ 真 import 源码（不是源码扫描）：源码内部 import 不写扩展名，
+//    靠 test/helpers/ts-resolve.mjs 补 ⇒ 必须带 --import 那个 register。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

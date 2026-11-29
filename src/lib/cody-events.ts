@@ -374,3 +374,104 @@ const SOURCE_LABELS: Record<string, string> = {
 export function sourceLabel(source: string): string {
   return SOURCE_LABELS[source] ?? source;
 }
+
+// ── eventId 反解（详情页要拿它去查当次记录）──────────────────────────────
+
+/**
+ * 从卡片 eventId 里取出「数据源键」。
+ *
+ * 服务端造 id 的口径（`assistant.healthcards.js` / `assistant.mailcards.js`）：
+ *   - 运动：`wk:<sourceKey>`      例 `wk:coros:w:481299493329863256`
+ *   - 睡眠：`sl:<sourceKey>`      例 `sl:xiaomi:s:2026-11-09`
+ *   - 股票：`st:holdings`         （整个持仓合成一张卡，无 sourceKey）
+ *   - 邮件：`ml:<accountId>:<uid>`
+ *   - 通知：`n:<notificationId>`
+ *   - 回复：`m:<messageId>`
+ *
+ * ⚠️ sourceKey 自己可能含冒号（`coros:w:481…`）⇒ 只能按**第一个**冒号切，
+ *    不能 split(':') 取 [1]。
+ */
+export function workoutSourceKey(eventId: string): string | null {
+  if (!eventId.startsWith("wk:")) return null;
+  const rest = eventId.slice(3).trim();
+  return rest || null;
+}
+
+export function sleepSourceKey(eventId: string): string | null {
+  if (!eventId.startsWith("sl:")) return null;
+  const rest = eventId.slice(3).trim();
+  return rest || null;
+}
+
+/** 邮件卡 id → { accountId, uid }（`ml:<accountId>:<uid>`）。 */
+export function parseMailEventId(eventId: string): { accountId: string; uid: string } | null {
+  if (!eventId.startsWith("ml:")) return null;
+  const rest = eventId.slice(3);
+  const sep = rest.indexOf(":");
+  if (sep <= 0) return null;
+  const accountId = rest.slice(0, sep).trim();
+  const uid = rest.slice(sep + 1).trim();
+  if (!accountId || !uid) return null;
+  return { accountId, uid };
+}
+
+// ── 展示格式化（详情页共用，避免各处各写一套）────────────────────────────
+
+/**
+ * provider 人话 —— **全项目唯一口径**。
+ *
+ * ⚠️ 服务端 `providerLabel()` 用的正则是 `^coros[-:]`（横杠或冒号都算 COROS），
+ *    因为 sourceKey 有 `coros:w:…`（冒号）和 `coros-s:…`（横杠）两种历史形态。
+ *    端上必须同口径，否则卡片写 COROS、详情页写小米（用户实测报过这个 bug）。
+ */
+export function providerLabel(sourceKey: string | null | undefined): string {
+  return /^coros[-:]/i.test(String(sourceKey ?? "")) ? "高驰 COROS" : "小米手环";
+}
+
+/** 分钟 → 「1 小时 23 分」；0/非法 ⇒ "—"。 */
+export function fmtDuration(minutes: number | null | undefined): string {
+  const m = Number(minutes);
+  if (!Number.isFinite(m) || m <= 0) return "—";
+  const total = Math.round(m);
+  const h = Math.floor(total / 60);
+  const mm = total % 60;
+  if (h <= 0) return `${mm} 分钟`;
+  return mm > 0 ? `${h} 小时 ${mm} 分` : `${h} 小时`;
+}
+
+/** 米 → 公里（两位小数）；0/非法 ⇒ "—"。 */
+export function fmtKm(meters: number | null | undefined): string {
+  const m = Number(meters);
+  if (!Number.isFinite(m) || m <= 0) return "—";
+  return `${(m / 1000).toFixed(2)} km`;
+}
+
+/** 数值兜底显示：拿不到就是 "—"（**不省略整行**，用户明确要求缺字段也要显示）。 */
+export function fmtOrDash(v: unknown, suffix = ""): string {
+  if (v === null || v === undefined || v === "") return "—";
+  const n = Number(v);
+  if (Number.isFinite(n)) return `${Math.round(n * 100) / 100}${suffix}`;
+  const s = String(v).trim();
+  return s || "—";
+}
+
+/** 时间戳 → 本地 YYYY-MM-DD HH:mm（**不带 T、不带 +0800** —— 用户 P2/P3 明确要求）。 */
+export function fmtDateTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** 只要日期部分 YYYY-MM-DD。 */
+export function fmtDate(iso: string | null | undefined): string {
+  const full = fmtDateTime(iso);
+  return full === "—" ? "—" : full.slice(0, 10);
+}
+
+/** 只要时分 HH:mm。 */
+export function fmtTime(iso: string | null | undefined): string {
+  const full = fmtDateTime(iso);
+  return full === "—" ? "—" : full.slice(11);
+}

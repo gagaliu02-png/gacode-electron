@@ -26,6 +26,7 @@ import { Home } from "./routes/Home";
 import { ChatDetail } from "./routes/ChatDetail";
 // ★ [T-207] Cody 聚合页（A2 PC · T-148 最后一块）
 import { CodyToday } from "./routes/CodyToday";
+import { CodyDetail } from "./routes/CodyDetail";
 import { Library } from "./routes/Library";
 import { LibraryDetail } from "./routes/LibraryDetail";
 import { Deliveries } from "./routes/Deliveries";
@@ -166,6 +167,16 @@ export function App() {
                 element={
                   <Protected>
                     <CodyToday />
+                  </Protected>
+                }
+              />
+              {/* ★ [T-207 A2-2] 五个详情页：邮件 / 晨报 / 股票 / 运动 / 睡眠。
+                  type 只认这五类（DETAIL_TYPES），不认识的走页面内兜底提示。 */}
+              <Route
+                path="/cody/detail/:type/:eventId"
+                element={
+                  <Protected>
+                    <CodyDetail />
                   </Protected>
                 }
               />
