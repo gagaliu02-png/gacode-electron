@@ -37,6 +37,7 @@ import {
   ArrowLeftIcon,
   BellIcon,
   BookOpenIcon,
+  BrainIcon,
   CalendarIcon,
   ChevronRightIcon,
   ClockIcon,
@@ -117,6 +118,9 @@ function resolveTitle(pathname: string): string {
   //   (路由重定向到 "/", 顶栏标题不会再是「对话列表」)。
   if (pathname === "/library") return "知识库";
   if (pathname.startsWith("/library/")) return "知识库详情";
+  // ★ [T-207] Cody 聚合页 + 五个详情页
+  if (pathname === "/cody") return "Cody";
+  if (pathname.startsWith("/cody/detail/")) return "Cody 详情";
   if (pathname === "/deliveries") return "交付中心";
   if (pathname.startsWith("/deliveries/")) return "交付详情";
   // 日程中心 (B3) — /schedule = 今日待办页; 日历页 (B4) / 看板页 (B5) / 详情页 (B6)
@@ -157,6 +161,13 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
+  {
+    // ★ [T-207 · 2026-11-29] Cody 聚合页入口 —— 放在**最前面**
+    //   （安卓「我的 Cody」也是列表最顶部 / 三档排序第一档；用户口径一致）。
+    label: "Cody",
+    to: "/cody",
+    icon: <BrainIcon size={20} className="w-5 h-5" />,
+  },
   {
     label: "知识库",
     to: "/library",

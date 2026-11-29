@@ -24,6 +24,8 @@ import { Register } from "./routes/Register";
 import { QrLogin } from "./routes/QrLogin";
 import { Home } from "./routes/Home";
 import { ChatDetail } from "./routes/ChatDetail";
+// ★ [T-207] Cody 聚合页（A2 PC · T-148 最后一块）
+import { CodyToday } from "./routes/CodyToday";
 import { Library } from "./routes/Library";
 import { LibraryDetail } from "./routes/LibraryDetail";
 import { Deliveries } from "./routes/Deliveries";
@@ -156,6 +158,17 @@ export function App() {
                     · `/chat/:id` (会话详情) **不受影响**, 照常。
                   页面本体 routes/ChatList.tsx 一并删除。 */}
               <Route path="/chat" element={<Navigate to="/" replace />} />
+              {/* ★ [T-207] Cody 聚合页 —— 与安卓「我的 Cody / Cody Today」同形态。
+                  ⚠️ 必须在 /chat/:id 之前？不需要：路径前缀不同，React Router v6
+                     按最长匹配，/cody 不会被 /chat/:id 吃掉。 */}
+              <Route
+                path="/cody"
+                element={
+                  <Protected>
+                    <CodyToday />
+                  </Protected>
+                }
+              />
               <Route
                 path="/chat/:id"
                 element={
