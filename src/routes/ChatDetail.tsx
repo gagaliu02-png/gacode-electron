@@ -2012,7 +2012,7 @@ export function ChatDetail() {
   // 已合并进上面的统一 reset effect；这里不再重复，避免多 effect 的执行顺序决定结果。
 
   /**
-   * ★ 渲染「接入流」那一行的**快照内容** (架构 §5.2 / G-4 / 缺陷 D-1)。
+   * ★ [T-205] 渲染「接入流」那一行的**快照内容** (架构 §5.2 / G-4 / 缺陷 D-1)。
    *
    *   两个来源:
    *     ① 本机轮次记录 (刷新 / 重开页面后, 端上已经渲染过的那部分);
@@ -2020,9 +2020,34 @@ export function ChatDetail() {
    *
    *   ⚠️ 快照与后续帧是**接续**的 (快照在前, 增量在后) ⇒ 这里的赋值是
    *     「把累计正文**置成**快照」, 后续帧继续往上加。
+   *
+   *   ★ [T-205] **旧回复闪现的两道闸**（Android 早就有，PC 原来漏了）：
+   *     ① 目标气泡已经有正文 ⇒ 不回填（否则把新回复/当前轮内容整段覆盖成旧快照）；
+   *     ② 快照 turnKey 与当前轮 turnKey 都在且不同 ⇒ 不回填（跨轮旧记录不配认亲）。
+   *     ⚠️ 老服务端 / 老记录没有 turnKey ⇒ 不因缺字段而阻断，继续靠第①道闸防守。
    */
   const renderAttachSnapshot = useCallback(
-    (content: string, phases: ExecutionPhase[]) => {
+    (content: string, phases: ExecutionPhase[], snapshotTurnKey?: string | null) => {
+      const currentTurnKey = streamingTurnKeyRef.current;
+      if (
+        snapshotTurnKey &&
+        currentTurnKey &&
+        snapshotTurnKey !== currentTurnKey
+      ) {
+        diagLog(
+          "attach-snapshot",
+          `skip reason=turn-key-mismatch snap=${snapshotTurnKey} current=${currentTurnKey}`,
+        );
+        return;
+      }
+      // ★ 目标气泡已有正文 ⇒ 这份快照不是"刷新后空白回填"，而是旧内容重放。
+      if (streamingContentRef.current.trim() !== "") {
+        diagLog(
+          "attach-snapshot",
+          `skip reason=target-has-content len=${streamingContentRef.current.length} snap=${snapshotTurnKey ?? "-"} current=${currentTurnKey ?? "-"}`,
+        );
+        return;
+      }
       // 建行 (第一次有内容才建 —— 控制帧不带内容, 建早了会挂一个空气泡)。
       if (!localRowIdRef.current) {
         localRowIdRef.current = `attach-${chatId}`;
@@ -2032,6 +2057,10 @@ export function ChatDetail() {
       setStreamingContent(content);
       streamingPhasesRef.current = phases;
       setStreamingPhases(phases);
+      diagLog(
+        "attach-snapshot",
+        `render len=${content.length} snap=${snapshotTurnKey ?? "-"} current=${currentTurnKey ?? "-"}`,
+      );
     },
     [chatId],
   );
@@ -2992,6 +3021,7 @@ export function ChatDetail() {
               renderAttachSnapshot(
                 snap.content,
                 snap.phases as unknown as ExecutionPhase[],
+                session.record.turnKey ?? session.turnKey ?? null,
               );
             }
             queryClient.invalidateQueries({ queryKey: ["history", chatId] });
@@ -3447,6 +3477,7 @@ export function ChatDetail() {
             renderAttachSnapshot(
               snap.content,
               snap.phases as unknown as ExecutionPhase[],
+              rec.turnKey ?? null,
             );
           },
           // 帧 —— 幂等结论由状态机给 (重复帧 / 跳号帧**不会**走到这里)。
@@ -3471,6 +3502,7 @@ export function ChatDetail() {
               renderAttachSnapshot(
                 snap.content,
                 snap.phases as unknown as ExecutionPhase[],
+                session.record.turnKey ?? session.turnKey ?? null,
               );
             }
             queryClient.invalidateQueries({ queryKey: ["history", chatId] });
