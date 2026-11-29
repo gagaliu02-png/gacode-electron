@@ -22,6 +22,7 @@
 
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { Button } from "./Button";
+import { diagLog } from "../../lib/diag";
 
 export interface ErrorBoundaryProps {
   children: ReactNode;
@@ -52,6 +53,12 @@ export class ErrorBoundary extends Component<
   componentDidCatch(error: Error, info: ErrorInfo): void {
     // 打到 console, 便于排查 (web 同款)
     console.error("[ErrorBoundary] caught error:", error, info?.componentStack);
+    // ★ [T-206] 渲染异常必须落盘: 之前全局无边界 ⇒ 整棵树卸载、#root 变空、
+    //   纯黑屏且没有任何日志可查。只记错误类型/消息/组件栈, 不记用户正文。
+    diagLog(
+      "error-boundary",
+      `caught name=${error?.name ?? "Error"} msg=${String(error?.message ?? "").slice(0, 500)} stack=${String(info?.componentStack ?? "").slice(0, 1500).replace(/\s+/g, " ").trim()}`,
+    );
   }
 
   handleRetry = (): void => {
