@@ -243,3 +243,54 @@ export async function fetchDailyBrief(): Promise<Record<string, unknown> | null>
     return null;
   }
 }
+
+/**
+ * 邮件详情正文。
+ *
+ * ⚠️ 这个端点**不在 assistant 前缀下** —— 它属邮件域
+ *    （`unified-api/src/modules/mail/mail.routes.js`，`GET /accounts/:id/mails/:uid`）。
+ *    出参是 `{ ok, data: { mail: { uid, subject, from, date, preview, bodyText,
+ *    accountId, account, accountLabel } } }` —— 注意多一层 `mail`。
+ */
+export async function fetchMailDetail(
+  accountId: string,
+  uid: string,
+): Promise<Record<string, unknown> | null> {
+  try {
+    const raw = await request<unknown>(
+      `/mail/accounts/${encodeURIComponent(accountId)}/mails/${encodeURIComponent(uid)}`,
+    );
+    const data = pickData<{ mail?: Record<string, unknown> }>(raw);
+    return data?.mail ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 用已绑定账号发一封信。
+ *
+ * ⚠️ 业务失败也是 **HTTP 200 + `success:false`**（授权码错/收件人不存在/限流
+ *    都是"请求写对了、服务器这么答的"）⇒ 调用方必须看 `success` 而不是只看有没有抛。
+ */
+export async function sendMailReply(
+  accountId: string,
+  to: string,
+  text: string,
+  opts: { subject?: string; inReplyTo?: string } = {},
+): Promise<{ success: boolean; message?: string }> {
+  const raw = await request<unknown>(
+    `/mail/accounts/${encodeURIComponent(accountId)}/send`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        to,
+        text,
+        subject: opts.subject,
+        inReplyTo: opts.inReplyTo,
+      }),
+    },
+  );
+  const data = pickData<{ success?: boolean; message?: string }>(raw);
+  return { success: data?.success === true, message: data?.message };
+}

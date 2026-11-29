@@ -108,6 +108,29 @@ export function CodyToday() {
     void load();
   }, [load]);
 
+  // ── 回前台自动刷新（用户口径 T-200 第 7 条，PC 同款）──────────────────
+  //
+  //   「APP 没打开是没打开 但是打开了要能看到啊 按照最新的卡片事件始终排在前面来做」
+  //   ⇒ 不做厂商推送，但**窗口重新获得焦点 / 从隐藏变可见**时要拉一次最新的。
+  //   ⚠️ 不做定时轮询：服务端聚合页混了 IMAP（邮件），轮询会反复打慢接口。
+  //   ⚠️ 30s 内不重复拉，避免频繁切窗口刷爆。
+  const lastFocusLoadRef = useRef(0);
+  useEffect(() => {
+    const maybeRefresh = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastFocusLoadRef.current < 30_000) return;
+      lastFocusLoadRef.current = now;
+      void load(true);
+    };
+    window.addEventListener("focus", maybeRefresh);
+    document.addEventListener("visibilitychange", maybeRefresh);
+    return () => {
+      window.removeEventListener("focus", maybeRefresh);
+      document.removeEventListener("visibilitychange", maybeRefresh);
+    };
+  }, [load]);
+
   const visible = useMemo(
     () =>
       applyEventFilter({

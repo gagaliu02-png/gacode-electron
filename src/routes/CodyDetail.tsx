@@ -26,6 +26,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { Button } from "../components/ui/Button";
+import { ConfirmDialog } from "../components/ui/ConfirmDialog";
 import { ErrorBoundary } from "../components/ui/ErrorBoundary";
 import { Textarea } from "../components/ui/Textarea";
 import { useToast } from "../components/ui/Toast";
@@ -45,8 +46,10 @@ import {
 import {
   fetchDailyBrief,
   fetchHealthList,
+  fetchMailDetail,
   fetchStockHoldings,
   draftMailReply,
+  sendMailReply,
 } from "../lib/cody-api";
 import {
   sleepTrend,
@@ -418,23 +421,35 @@ function MailDetail({ eventId }: { eventId: string }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [payload, setPayload] = useState<Record<string, unknown> | null>(null);
+  const [accountId, setAccountId] = useState<string | null>(null);
   const [reply, setReply] = useState("");
   const [drafting, setDrafting] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [confirmSend, setConfirmSend] = useState(false);
 
   const load = useCallback(async () => {
+    // ⚠️ 邮件卡 id 是 `ml:<accountId>:<uid>`；详情正文走**邮件域**端点
+    //    `GET /mail/accounts/:id/mails/:uid`（不在 assistant 前缀下）。
+    const parsed = parseMailEventId(eventId);
+    if (!parsed) {
+      setError("邮件标识不合法");
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
-      // 邮件详情内核的读取端点不在 assistant 前缀下（属邮件域）。
-      // 这里先按 eventId 拆出 accountId/uid 再取；取不到就走空态，不假装有数据。
-      const parsed = parseMailEventId(eventId);
-      if (!parsed) {
-        setError("邮件标识不合法");
-        return;
+      const mail = await fetchMailDetail(parsed.accountId, parsed.uid);
+      if (!mail) {
+        setError("取不到这封邮件（可能已被删除或邮箱未绑定）");
+        setPayload(null);
+      } else {
+        setPayload(mail);
+        setAccountId(parsed.accountId);
       }
-      setPayload(null);
-      setError("邮件详情读取尚未接上（A2-2 阶段）");
-      diagLog("cody-detail", `mail detail pending account=${parsed.accountId} uid=${parsed.uid}`);
+      diagLog("cody-detail", `mail load account=${parsed.accountId} uid=${parsed.uid} ok=${!!mail}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "加载失败");
     } finally {
       setLoading(false);
     }
@@ -451,7 +466,8 @@ function MailDetail({ eventId }: { eventId: string }) {
     try {
       const res = await draftMailReply(eventId);
       if (res?.draft) {
-        setReply(res.draft);
+        // ⚠️ 不覆盖用户已经写的内容（安卓同口径）：已有正文时追加而不是替换
+        setReply((prev) => (prev.trim() ? prev : res.draft));
         toast({
           message: res.fallback ? "这是模板草稿，请自己改一下" : "草稿已填入",
           variant: res.fallback ? "warning" : "success",
@@ -463,6 +479,32 @@ function MailDetail({ eventId }: { eventId: string }) {
       setDrafting(false);
     }
   }, [eventId, toast]);
+
+  const doSend = useCallback(async () => {
+    if (!accountId || !reply.trim()) return;
+    const to = String(payload?.from ?? "").trim();
+    if (!to) {
+      toast({ message: "取不到收件人地址，无法回复", variant: "danger" });
+      return;
+    }
+    setSending(true);
+    try {
+      const res = await sendMailReply(accountId, to, reply.trim(), {
+        subject: vm.subject.startsWith("Re:") ? vm.subject : `Re: ${vm.subject}`,
+      });
+      // ⚠️ 业务失败也是 200 ⇒ 必须看 success
+      if (res.success) {
+        toast({ message: "已发送", variant: "success" });
+        setReply("");
+      } else {
+        toast({ message: res.message || "发送失败", variant: "danger" });
+      }
+      diagLog("cody-detail", `mail send ok=${res.success}`);
+    } finally {
+      setSending(false);
+      setConfirmSend(false);
+    }
+  }, [accountId, payload, reply, toast, vm.subject]);
 
   return (
     <StateShell
@@ -483,7 +525,9 @@ function MailDetail({ eventId }: { eventId: string }) {
               <p key={i}>{p}</p>
             ))}
           </div>
-        ) : null}
+        ) : (
+          <div className="mt-4 text-sm text-fg-muted">（这封邮件没有正文）</div>
+        )}
       </div>
 
       {vm.attachments.length > 0 ? (
@@ -525,12 +569,24 @@ function MailDetail({ eventId }: { eventId: string }) {
         <Button
           variant="default"
           size="sm"
+          loading={sending}
           disabled={!reply.trim()}
-          onClick={() => toast({ message: "发送功能待接邮件域端点", variant: "default" })}
+          onClick={() => setConfirmSend(true)}
         >
           发送
         </Button>
       </div>
+
+      {confirmSend ? (
+        <ConfirmDialog
+          title="发送这封回信？"
+          message="发送后不可撤回。"
+          confirmLabel="发送"
+          loading={sending}
+          onCancel={() => setConfirmSend(false)}
+          onConfirm={() => void doSend()}
+        />
+      ) : null}
     </StateShell>
   );
 }
