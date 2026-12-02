@@ -338,6 +338,18 @@ export interface ChatSession {
   updatedAt: string;
   createdAt: string;
   hasNewMessage?: boolean;
+  /**
+   * ★ [B4 · PC 端补齐「我的 Cody」] 服务端 `sessionToApi()` 返回的会话类型。
+   *
+   *   · `'cody'`   = 「我的 Cody」固定会话（每用户恰好一条；不可删/不可取消置顶/不可改名）
+   *   · `'normal'` = 普通会话
+   *
+   * ⚠️ **可选字段** ⇒ 老服务端没有这列时为 `undefined` ⇒ 行为与改动前**逐字一致**
+   *    （`getChats` 侧兜底成 `'normal'`，见下）。
+   * ⚠️ 服务端兜底见 `unified-api/src/modules/yinian/yinian.service.js:148`
+   *    （`kind: s.kind ?? 'normal'`）—— 迁移前的老行在 DB 里已被 DEFAULT 填好。
+   */
+  kind?: string;
 }
 
 export interface ChatMessage {
@@ -457,6 +469,11 @@ export async function getChats(): Promise<{ chats: ChatSession[] }> {
       updated_at: string;
       created_at: string;
       hasNewMessage?: boolean;
+      /**
+       * ★ [B4] 服务端 `sessionToApi()` 已返回 `kind`（'cody' | 'normal'）。
+       *   ⚠️ 老服务端没这字段 ⇒ `undefined` ⇒ 兜底成 'normal'（行为不变）。
+       */
+      kind?: string;
     }>;
     next_cursor: string | null;
   }>("/yinian/sessions");
@@ -468,6 +485,9 @@ export async function getChats(): Promise<{ chats: ChatSession[] }> {
       updatedAt: s.updated_at,
       createdAt: s.created_at,
       hasNewMessage: !!s.hasNewMessage,
+      // ★ [B4] 「我的 Cody」固定会话的标记 —— 端侧据此把它从侧栏列表里排除
+      //   （安卓 `DrawerSessionListViewModel.excludingCodyPinned()` 同款修法）。
+      kind: s.kind ?? "normal",
     })),
   };
 }
