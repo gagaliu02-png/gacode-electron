@@ -32,16 +32,23 @@
  *   ⇒ **数据不来 ≠ 代码要删**。
  */
 
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
   getCodyBodyDetail,
   getCodyStockHoldings,
   getCodyDailyBrief,
+  draftCodyMailReply,
   listCodyHealth,
   type CodyHealthRecord,
 } from "../lib/cody-api";
+import {
+  buildMailDraftBody,
+  draftToText,
+  hasDraftTarget,
+  isFallbackDraft,
+} from "../lib/mail-draft-ui";
 import { detailTitleFor } from "../lib/cody-events";
 import {
   bodyMetricList,
@@ -75,6 +82,7 @@ import {
 import { useHeaderTitle } from "../components/layout/AppShell";
 import { Button } from "../components/ui/Button";
 import { Badge } from "../components/ui/Badge";
+import { useToast } from "../components/ui/Toast";
 
 // ───────────────────────────────────────────────────────────────────────────
 // 主路由组件
@@ -653,7 +661,127 @@ function EmailDetail({ eventId }: { eventId: string }) {
         title="这封邮件的正文还没有接上"
         subtitle="服务端还没推这一封的正文（邮件信源仍在接入中）。等信源接上，这里会自动显示，不需要再改端侧。"
       />
+      {/* ★ [B10] 回复区：让 Cody 起草 → 填进输入框 → **用户自己点发送**。
+          ⚠️ 本组件**不发信**（发送走邮箱账号的 send 通道，不在详情页职责内）。 */}
+      <MailReplyBox eventId={eventId} />
     </CodyDetailContainer>
+  );
+}
+
+// ───────────────────────────────────────────────────────────────────────────
+// MailReplyBox — 邮件详情页的「回复框 + 让 Cody 帮我回」
+//
+// 用户原话（安卓 T-200 P10 的设计依据）：
+//   「详情页里的让 Cody 帮我回，是后台让 AI 分析好，然后把要回复的内容自动
+//     放到回复框里，在点发送就可以回复了。」
+//
+// ## 三条硬规矩
+//   ① **草稿只填输入框** —— 填完用户可改；⛔ 不自动发送（发送是用户显式动作）。
+//   ② **失败要说人话** —— 服务端有 message 就用它，没有给通用兜底文案。
+//   ③ **重新生成 = 覆盖** —— 与安卓一致（`replyText = r.draft` 直接覆盖）。
+//
+// ## 为什么「让 Cody 帮我回」走服务端
+//   老实现（安卓）端上直接 `onDraft(null)` ⇒ 用户点了**完全没反应**。
+//   现在调 `POST /assistant/mail-draft` ⇒ 服务端保证**永远有 draft**
+//   （LLM 不可用时给模板兜底 + `fallback=true`，端上提示「这是模板，请自己改」）。
+// ───────────────────────────────────────────────────────────────────────────
+function MailReplyBox({ eventId }: { eventId: string }) {
+  const { toast } = useToast();
+  /** 回复正文（**用户可改**；Cody 起草的结果只是初始值）。 */
+  const [replyText, setReplyText] = useState("");
+  /** 可选意图（「婉拒」「约周三下午」）—— 不填也能起草。 */
+  const [intent, setIntent] = useState("");
+  const [drafting, setDrafting] = useState(false);
+  /** true = 服务端给的是模板草稿（LLM 不可用）。 */
+  const [fallback, setFallback] = useState(false);
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  const canDraft = hasDraftTarget({ eventId });
+
+  const handleDraft = useCallback(async () => {
+    if (drafting) return;
+    if (!canDraft) {
+      toast({ title: "这封邮件缺少标识，暂时不能起草回复", variant: "warning" });
+      return;
+    }
+    setDrafting(true);
+    setErrorText(null);
+    setFallback(false);
+    try {
+      // 请求体拼装走纯函数（`buildMailDraftBody`）—— 只放有值的键，
+      // intent 按码点收敛到 200 字（服务端 schema maxLength: 200）。
+      const body = buildMailDraftBody({ eventId, intent });
+      const result = await draftCodyMailReply({
+        eventId: typeof body.eventId === "string" ? body.eventId : undefined,
+        intent: typeof body.intent === "string" ? body.intent : undefined,
+      });
+      const text = draftToText(result);
+      if (text === "") {
+        // 服务端契约保证「永远有 draft」⇒ 走到这里说明上游异常。
+        // 不静默：告诉用户没拿到东西，让 ta 自己写。
+        setErrorText("没有拿到草稿，请自己写一段或稍后重试。");
+        return;
+      }
+      // ★ 覆盖语义（与安卓一致）：再来一次 = 重新生成，直接替换。
+      setReplyText(text);
+      setFallback(isFallbackDraft(result));
+      toast({ title: "草稿已填进回复框，可自行修改", variant: "success" });
+    } catch (err) {
+      const msg = err instanceof Error && err.message ? err.message : "";
+      setErrorText(msg || "起草失败，请稍后重试");
+      toast({ title: msg || "起草失败，请稍后重试", variant: "danger" });
+    } finally {
+      setDrafting(false);
+    }
+  }, [canDraft, drafting, eventId, intent, toast]);
+
+  return (
+    <CodySection title="回复">
+      {/* 模板兜底提示（服务端 LLM 不可用时） */}
+      {fallback ? (
+        <p className="mb-2 text-xs text-danger">
+          AI 暂时不可用，下面是模板草稿 —— 请按实际情况改一下再发。
+        </p>
+      ) : null}
+      {errorText ? <p className="mb-2 text-xs text-danger">{errorText}</p> : null}
+
+      {/* 可选意图 —— 一句就够（不强制；留空则按原邮件内容自行得体回复） */}
+      <input
+        type="text"
+        value={intent}
+        onChange={(e) => setIntent(e.target.value)}
+        placeholder="可选：想表达的意思（如「婉拒」「约周三下午」）"
+        maxLength={200}
+        className="w-full mb-2 rounded-md border border-border bg-bg-base px-3 py-2 text-sm text-fg placeholder:text-fg-muted focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        aria-label="回复意图"
+      />
+
+      <textarea
+        value={replyText}
+        onChange={(e) => setReplyText(e.target.value)}
+        rows={6}
+        placeholder="写点什么，或点下面的「让 Cody 帮我回」自动生成草稿…"
+        className="w-full rounded-md border border-border bg-bg-base px-3 py-2 text-sm text-fg placeholder:text-fg-muted focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring resize-y"
+        aria-label="回复正文"
+      />
+
+      <div className="mt-3 flex items-center gap-3">
+        <Button
+          variant="default"
+          size="sm"
+          loading={drafting}
+          disabled={drafting || !canDraft}
+          onClick={() => void handleDraft()}
+        >
+          {drafting ? "Cody 起草中…" : "让 Cody 帮我回"}
+        </Button>
+        {/* ⚠️ 发送按钮**本组件不做**（发信走邮箱账号 send 通道，不在详情页职责内）。
+            这里只把「这是草稿」说清楚，避免用户以为已经发出去了。 */}
+        <span className="text-xs text-fg-muted">
+          草稿不会自动发送 —— 复制或到邮箱里点发送才会真正寄出。
+        </span>
+      </div>
+    </CodySection>
   );
 }
 
