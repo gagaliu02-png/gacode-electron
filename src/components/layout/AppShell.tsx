@@ -126,6 +126,8 @@ function resolveTitle(pathname: string): string {
   if (pathname === "/profile") return "我的";
   if (pathname === "/profile/edit") return "编辑资料";
   if (pathname === "/profile/im-binding") return "IM 配对码";
+  // ★ [B6 · T-186-emailfd] 邮箱信源配置页 (标题跟安卓 ProfileTab 的菜单项同名)。
+  if (pathname === "/mail-accounts") return "邮箱信源";
   // ★ [批 G12 · 2026-11-04] 设置页跟 web 同路径 (web: /settings + /settings/change-password)
   if (pathname === "/settings") return "设置";
   if (pathname === "/settings/change-password") return "修改密码";
