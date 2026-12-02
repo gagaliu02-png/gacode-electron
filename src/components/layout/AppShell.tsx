@@ -122,8 +122,9 @@ function resolveTitle(pathname: string): string {
   //   (路由重定向到 "/", 顶栏标题不会再是「对话列表」)。
   if (pathname === "/library") return "知识库";
   if (pathname.startsWith("/library/")) return "知识库详情";
-  // ★ [B3 · 2026-12-02] Cody Today 聚合页。
+  // ★ [B3 · 2026-12-02] Cody Today 聚合页 + Cody 卡片详情页（T-292 口径）。
   if (pathname.startsWith("/cody-today")) return "Cody Today";
+  if (pathname.startsWith("/cody-detail")) return "Cody 详情";
   if (pathname === "/deliveries") return "交付中心";
   if (pathname.startsWith("/deliveries/")) return "交付详情";
   // 日程中心 (B3) — /schedule = 今日待办页; 日历页 (B4) / 看板页 (B5) / 详情页 (B6)

@@ -130,8 +130,15 @@
 
 appId: com.gaga.gacode
 productName: Gacode
-buildVersion: 0.7.37
+buildVersion: 0.7.74
 copyright: Copyright © 2026 gaga
+
+# ★ [T-122] 出包前现生成图标中间产物（build/icon-{16,32,48,64,128}.png）。
+#   这几个 PNG 是 **gitignore 的中间产物** ⇒ 新 clone / worktree 的 build/ 里本来就没有
+#   ⇒ extraResources 的 `from: build/icon-16.png` 缺源文件时 **electron-builder 只 warn 不 fail**
+#   ⇒ 历史上连着出了几个 **托盘图标是空的** 包（0.7.43 / 0.7.44 实测 resources/ 里都没有 icon-16.png）。
+#   ⇒ 改由构建链自己保证：beforePack 生成 + 生成失败直接打断出包（见 scripts/before-pack-icons.cjs）。
+beforePack: scripts/before-pack-icons.cjs
 
 afterPack: scripts/after-pack-rcedit.cjs
 
@@ -148,7 +155,14 @@ directories:
   # 0.7.39: 停止键只停当前轮 + 认亲透传 client_msg_id + 渲染层诊断日志 (T-044)
   # 0.7.39-fix1: 能力头竞态 ⇒ 不再「LLM 找不到 Claude Code 工具」
   # 0.7.41: 能力头用主进程那份 ⇒ pc_cc_* 下发
-  output: release-c38-v48
+  # 0.7.64: 端侧 D3 重启死锁自愈 + D4 长跑任务纳入「正在执行 N」(T-165)
+  # 0.7.65: T-166 D1(409 销账) + D2(MCP 幂等回报静默销账)
+  # 0.7.66: T-174-ccreport 回报结果块可靠性（多块精确识别 + 宽限按最近回话算 + 同结论去重）
+  # 0.7.67: T-179 CC→Cody 回报恒 401 修复（authFetch 双值 authorization 头）
+  # 0.7.68: T-180-pc 点开思考只有工具记录（懒加载缓存回填没进 useMemo 依赖）
+  # 0.7.69: T-181 计数 camelCase 兼容 + 服务端 /phases 500 修复
+  # 0.7.71: T-183 收敛首屏请求（历史 100→30 + 服务器轮询 4s→8s）
+  output: release-t207-v74
 
 files:
   - dist/**/*

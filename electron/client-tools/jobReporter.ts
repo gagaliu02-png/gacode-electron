@@ -37,11 +37,13 @@
 import * as fs from 'fs';
 import { getCliService } from './cliService.ts';
 import type { CliEvent, CliService } from './cliService.ts';
-import { listJobs, markJobReported, updateJob } from './localJobs.ts';
+import { listJobs, markJobReported, updateJob, isTerminalJobStatus } from './localJobs.ts';
 import type { LocalJob } from './localJobs.ts';
 import { pollJob } from './jobRunner.ts';
 import { markDispatchReported } from './dispatchLedger.ts';
 import { emitJobsChanged } from './jobView.ts';
+import { setPersistentSessionJob } from './ccPersistentSession.ts';
+import { sweepIdleBackgroundSessions } from './claudeBgSession.ts';
 
 /** 巡检间隔（毫秒）—— 5~10 秒之间（题面要求）。 */
 export const JOB_SWEEP_INTERVAL_MS = 7000;
@@ -182,9 +184,18 @@ export function buildJobReport(
  *    「用户喊停」的作业状态是 `cancelled`（不是 `reported`），
  *    但它已经被回传过了（`stopTask` 报的是「作业已被用户停止」）
  *    ⇒ 用 `reportedAt` 兜住，**免得报两遍**。
+ *
+ * ★ [T-088] 终态（`return_failed` / `cancelled_by_user` / `lost` / `settled` /
+ *    `succeeded` / `failed`）一律不再巡检 —— 横幅消失、巡检也不再重试。
  */
 export function jobsPendingReport(): LocalJob[] {
-  return listJobs().filter((j) => j && j.status !== 'reported' && !j.reportedAt);
+  return listJobs().filter(
+    (j) =>
+      j &&
+      !isTerminalJobStatus(j.status) &&
+      j.status !== 'reported' &&
+      !j.reportedAt,
+  );
 }
 
 // ===========================================================================
@@ -223,6 +234,9 @@ export class JobReporter {
    * @returns 这一拍回传了几条
    */
   async tick(report?: JobReportFn): Promise<number> {
+    // ★ [T-128-fix] 空闲 5 分钟自动关闭原生 bg 会话（与作业巡检共用 7s 定时器）。
+    //   判据 = 该 bg 会话**最后活动时间**距今超过 TTL ⇒ `claude stop`。
+    void sweepIdleBackgroundSessions();
     if (this.busy) return 0;
     const reportFn = report || this.report;
     this.busy = true;
@@ -263,6 +277,8 @@ export class JobReporter {
         // ⑤ 标「已上报」⇒ 这条派单彻底完事（重连补推也不会再起一个）。
         markJobReported(polled.job.id, payload.stdout || payload.error || undefined);
         markDispatchReported(polled.job.id, payload.error || null);
+        // ★ [T-128] 作业完成并上报 ⇒ 常驻会话从「忙」转回空闲计时。
+        if (polled.job.ccPersistentSessionId) setPersistentSessionJob(polled.job.ccPersistentSessionId, null);
         reported += 1;
       }
     } finally {

@@ -190,6 +190,16 @@ test('GC-CC-09b · 会话不在本机运行 ⇒ 如实报 session_not_live', asy
   assert.equal(r.reason, 'session_not_live');
 });
 
+test('GC-CC-09c · [T-069] sendPeerControl 支持显式 from 覆盖（源码级断言）', () => {
+  const src = fs.readFileSync(path.join(process.cwd(), 'electron/client-tools/claudeCodePeer.ts'), 'utf8');
+  // opts.from 参数存在
+  assert.match(src, /opts:\s*\{\s*from\?:/);
+  // 显式设置到 frame.from（不破坏 rename/peer_message_status：只在有值时才设）
+  assert.match(src, /if \(opts\.from !== undefined && opts\.from !== null\) frame\.from = opts\.from/);
+  // from 只在显式传入时设置 ⇒ rename/peer_message_status 默认不带 from
+  assert.match(src, /const frame: Record<string, unknown> = \{ type: 'control', action, \.\.\.extra \}/);
+});
+
 test('GC-CC-10 · 能力串：声明 claude-code=1 才多一个键（老串逐字不变）', () => {
   assert.equal(
     buildCapabilityString({ pty: true, job: true, browser: true }),
@@ -208,6 +218,19 @@ test('GC-CC-10 · 能力串：声明 claude-code=1 才多一个键（老串逐�
 
 test('GC-CC-11 · 能力判据：有会话登记目录才声明 claude-code', () => {
   assert.equal(hasClaudeCodeSessions(), true, '夹具建了目录 ⇒ 应为 true');
+});
+
+// ── [T-092] CLI help 指引 ───────────────────────────────────────────────
+
+test('T092-CC-1 ★ gaclaw-msg help 含 report_when_idle 主动回报指引，不新增通道', () => {
+  const cli = fs.readFileSync(path.join(process.cwd(), 'electron/client-tools/gaclaw-msg.mjs'), 'utf8');
+  const usage = cli.slice(cli.indexOf('const USAGE'), cli.indexOf('function fail'));
+  assert.match(usage, /notify_intent="report_when_idle"/);
+  assert.match(usage, /\*\*必须\*\*调用 gaclaw-msg send 按 reply_to 主动回报结论/);
+  assert.match(usage, /不要猜 session_id/);
+  assert.match(usage, /notify 本身不代表已回报/);
+  assert.match(usage, /--to-session \/ --reply-to/, '复用已有 send 参数，不新增通道');
+  assert.match(usage, /gaclaw-msg -> \/devices\/cc\/messages -> session-inbox/, '业务回传链路写清');
 });
 
 // ── 工具 ───────────────────────────────────────────────────────────────

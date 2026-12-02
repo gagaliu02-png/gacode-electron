@@ -15,11 +15,19 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const {
   RESULT_BLOCK_START, RESULT_BLOCK_END,
-  parseGaclawResultBlock, extractClaudeResult, buildReportingContract,
+  parseGaclawResultBlock, parseGaclawResultBlocks,
+  extractClaudeResult, buildReportingContract,
 } = await import('../electron/client-tools/claudeResultFormat.ts');
+const { buildPeerMessageContent } =
+  await import('../electron/client-tools/claudeCodePeer.ts');
 const { parseClaudeLine, summarizeClaude } =
   await import('../electron/client-tools/claudeOutput.ts');
 
@@ -128,6 +136,74 @@ test('GC-CRF-7 · ★ 汇报协议模板含两个标记', () => {
   assert.ok(c.includes('status:'), '模板要说清 status');
   assert.ok(c.includes('summary:'), '模板要说清 summary');
   assert.ok(c.includes('result:'), '模板要说清 result');
+  assert.ok(!c.includes('task_id:'), '老调用（无 taskId）不写 task_id 行');
+});
+
+test('GC-CRF-9 · ★ task_id 强绑定：模板带 task_id，解析器兼容新老格式', () => {
+  const c = buildReportingContract('task-123');
+  const s = c.indexOf(RESULT_BLOCK_START);
+  const e = c.indexOf(RESULT_BLOCK_END);
+  const blockText = c.slice(s, e);
+  assert.match(blockText, /task_id: task-123/);
+  assert.ok(blockText.indexOf('status:') < blockText.indexOf('task_id:'), 'task_id 放 status 后');
+  assert.ok(blockText.indexOf('task_id:') < blockText.indexOf('result:'), 'task_id 放 result 前');
+
+  // 新格式解析出 task_id
+  const withId = parseGaclawResultBlock([
+    RESULT_BLOCK_START,
+    'status: completed',
+    'task_id: task-123',
+    'summary: 做完',
+    'result: |',
+    '  正文',
+    RESULT_BLOCK_END,
+  ].join('\n'));
+  assert.equal(withId.task_id, 'task-123');
+  assert.equal(withId.status, 'completed');
+
+  // 老格式（没有 task_id）⇒ 空串，不误判
+  assert.equal(parseGaclawResultBlock(block()).task_id, '');
+  // fallback / empty 路径也要有 task_id 字段（缺省空串）
+  assert.equal(extractClaudeResult([result('直接结论')]).task_id, '');
+  assert.equal(extractClaudeResult([]).task_id, '');
+});
+
+test('GC-CRF-10 · ★ [T-086] 汇报协议带 reply-to 使用指引，老格式兼容', () => {
+  const withReply = buildReportingContract('task-123', {
+    business_session_id: 'biz-sess-1',
+    cc_session_id: 'cc-sess-2',
+    channel: 'pc',
+  });
+  assert.match(withReply, /使用 reply_to 提供的 session_id \/ channel/, '明确要求使用 reply_to');
+  assert.match(withReply, /不要猜 session_id/, '明确禁止猜 session_id');
+  assert.match(withReply, /reply_to_business_session_id="biz-sess-1"/);
+  assert.match(withReply, /reply_to_cc_session_id="cc-sess-2"/);
+  assert.match(withReply, /reply_channel="pc"/);
+  assert.ok(withReply.includes(RESULT_BLOCK_START) && withReply.includes(RESULT_BLOCK_END), '结果块协议不变');
+  assert.match(withReply, /task_id: task-123/, 'task_id 行仍在');
+
+  const noReply = buildReportingContract('task-123');
+  assert.ok(!noReply.includes('reply_to'), '老调用（无 replyTo）不带 reply-to 文案');
+  assert.match(noReply, /task_id: task-123/, '老调用兼容 task_id');
+  assert.strictEqual(
+    parseGaclawResultBlock([
+      RESULT_BLOCK_START, 'status: completed', 'task_id: task-123',
+      'summary: 结论', 'result: |', '  正文', RESULT_BLOCK_END,
+    ].join('\n')).task_id,
+    'task-123',
+    '带 reply-to 指引不影响结果块解析',
+  );
+});
+
+test('T086-24h · ★ pc_cc_send 工作队列窗口 = 24h（无 540000/10min 残留）', () => {
+  const exec = fs.readFileSync(path.join(ROOT, 'electron/client-tools/executor.ts'), 'utf8');
+  const codeOnly = exec.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^[ \t]*\/\/.*$/gm, '');
+  assert.match(codeOnly, /pc_cc_send:\s*24 \* 60 \* 60 \* 1000/, 'pc_cc_send 默认 24h');
+  assert.ok(!codeOnly.includes('540000'), '无 9 分钟残留');
+  assert.ok(!/pc_cc_send[\s\S]{0,200}600000/.test(codeOnly), 'pc_cc_send 无 10 分钟残留');
+  const dev = fs.readFileSync(path.join(ROOT, 'electron/client-tools/deviceClient.ts'), 'utf8');
+  const devCode = dev.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^[ \t]*\/\/.*$/gm, '');
+  assert.match(devCode, /const PEER_JOB_DEADLINE_MS = 24 \* 60 \* 60 \* 1000/, 'peer job 24h deadline');
 });
 
 test('GC-CRF-8 · ★ summarizeClaude 老行为不破', () => {
@@ -135,4 +211,110 @@ test('GC-CRF-8 · ★ summarizeClaude 老行为不破', () => {
   // 出错且没正文 ⇒ 仍要说清 subtype
   const bad = result('', true);
   assert.ok(summarizeClaude([bad]).includes('error'), '没正文时要说清 subtype');
+});
+
+// ── [T-092] notify 契约消息格式 ────────────────────────────────────────
+
+test('T092-CRF-1 ★ notify_intent 契约消息：属性齐全 + 主动回报正文 + task_id 结果块', () => {
+  const content = buildPeerMessageContent(
+    '完成当前工作后回报结论',
+    'msg-123',
+    {
+      business_session_id: 'biz-1',
+      cc_session_id: 'cc-9',
+      channel: 'inbox',
+    },
+    'report_when_idle',
+  );
+  assert.match(content, /^<cross-session-message from="uds:gaclaw" task_id="msg-123" notify_intent="report_when_idle" reply_to_business_session_id="biz-1" reply_to_cc_session_id="cc-9" reply_channel="inbox">/);
+  assert.match(content, /mcp__gaclaw__send/);
+  assert.match(content, /端侧会自动采集兜底/);
+  assert.match(content, /不要猜 session_id/);
+  assert.match(content, /notify 本身不代表已回报/);
+  assert.match(content, /task_id: msg-123/);
+  assert.ok(content.endsWith('</cross-session-message>'));
+});
+
+test('T092-CRF-2 ★ 老调用格式兼容：无 notifyIntent 时不写 notify_intent / 不改老结果块', () => {
+  const legacy = buildPeerMessageContent('老任务', 'task-a', {
+    business_session_id: 'biz-a',
+    channel: 'pc',
+  });
+  assert.match(legacy, /task_id="task-a"/);
+  assert.match(legacy, /reply_to_business_session_id="biz-a"/);
+  assert.ok(!legacy.includes('notify_intent'));
+  assert.ok(!legacy.includes('report_when_idle'));
+  assert.match(legacy, /task_id: task-a/);
+
+  const bare = buildPeerMessageContent('裸任务');
+  assert.match(bare, /^<cross-session-message from="uds:gaclaw">/);
+  assert.ok(!bare.includes('task_id='));
+  assert.ok(!bare.includes('reply_to'));
+});
+
+// ── T-174-ccreport · 一条消息里多个结果块（生产实证 2026-11-27） ──────────
+//
+// 事故：目标会话在**同一条 assistant 消息**里补投了两个 task_id 的结果块
+//   （c3dc4245… + 659db392…）。老解析器只取第一个块 ⇒ 后一个任务永远匹配不上
+//   ⇒ 120s 后走 no-block 收口报 error，尽管结论早就在 transcript 里。
+
+/** 造一段「一条消息里两个结果块」的正文。 */
+function multiBlock(taskA, taskB) {
+  return [
+    '先把两个任务的结果一起补上。',
+    RESULT_BLOCK_START,
+    'status: completed',
+    `task_id: ${taskA}`,
+    'summary: A 的结论',
+    'result: |',
+    '  A 的正文',
+    RESULT_BLOCK_END,
+    '',
+    RESULT_BLOCK_START,
+    'status: partial',
+    `task_id: ${taskB}`,
+    'summary: B 的结论',
+    'result: |',
+    '  B 的正文',
+    RESULT_BLOCK_END,
+  ].join('\n');
+}
+
+test('T174-CRF-1 ★ 多块正文 ⇒ parseGaclawResultBlocks 全部解析（顺序不变）', () => {
+  const blocks = parseGaclawResultBlocks(multiBlock('task-A', 'task-B'));
+  assert.equal(blocks.length, 2, '两个闭合块都要出来');
+  assert.equal(blocks[0].task_id, 'task-A');
+  assert.equal(blocks[1].task_id, 'task-B');
+  assert.equal(blocks[1].status, 'partial', '第二个块自己的 status 不许被第一个覆盖');
+  assert.match(blocks[1].result, /B 的正文/);
+});
+
+test('T174-CRF-2 ★ 老接口 parseGaclawResultBlock 仍只取第一个（单块场景逐字段不变）', () => {
+  const one = parseGaclawResultBlock(multiBlock('task-A', 'task-B'));
+  assert.ok(one, '老接口必须仍返回结果');
+  assert.equal(one.task_id, 'task-A', '只取第一个 ⇒ 与改动前完全一致');
+  const single = parseGaclawResultBlock(block());
+  assert.equal(single.task_id, '');
+  assert.equal(single.status, 'completed');
+  assert.equal(single.parse_mode, 'structured_block');
+});
+
+test('T174-CRF-3 ★ 按 task_id 精确挑块 ⇒ 后一个任务也拿得到自己的结论', () => {
+  const text = multiBlock('task-A', 'task-B');
+  const pickB = parseGaclawResultBlocks(text).find((b) => b.task_id === 'task-B');
+  assert.ok(pickB, '排在第二个的 task_id 必须能被挑出来（老逻辑永远挑不到）');
+  assert.match(pickB.result, /B 的正文/);
+  assert.equal(parseGaclawResultBlocks(text).find((b) => b.task_id === 'nope'), undefined);
+});
+
+test('T174-CRF-4 ★ 未闭合块/空块不影响其它块的解析', () => {
+  const text = [
+    RESULT_BLOCK_START, 'status: completed', 'task_id: good-1', 'summary: s1', 'result: |', '  ok1', RESULT_BLOCK_END,
+    RESULT_BLOCK_START, 'status: completed', 'task_id: dangling',
+  ].join('\n');
+  const blocks = parseGaclawResultBlocks(text);
+  assert.equal(blocks.length, 1, '未闭合的块一律忽略');
+  assert.equal(blocks[0].task_id, 'good-1');
+  const empty = `${RESULT_BLOCK_START}\ntask_id: empty\n${RESULT_BLOCK_END}`;
+  assert.deepEqual(parseGaclawResultBlocks(empty), [], '空块（无 result / 无 summary）不算');
 });

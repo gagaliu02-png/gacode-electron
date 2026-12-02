@@ -81,6 +81,10 @@ import {
   deleteSessions,
   getChats,
   getHistory,
+  loadOlderMessages,
+  // ★ [T-175] 按需拉思考/工具明细（首屏不下载思考正文）。
+  fetchMessagePhases,
+  parsePhasesOnce,
   renameChat,
   setSessionPin,
   autoTitleSession,
@@ -111,8 +115,16 @@ import { usePersistentSubscribe } from "../lib/chat-subscribe";
 import {
   claimPersistentFrame,
   emptyPersistentTurnState,
+  isMachineTurnOrigin,
+  readFrameOrigin,
   type PersistentTurnState,
 } from "../lib/sse/turn-identity";
+// ★ [T-052 · T-114] **按段序归位**（判据住在共享层 · web 是原件端 ⇒ PC 端逐字抄那一份）。
+//   本机「切开」出来的段用**本机时钟**、服务端补写的注入行用**服务端时钟**
+//   ⇒ 同毫秒谁大谁小看运气 ⇒ 「LLM 气泡跑到用户气泡上面」。
+//   服务端给注入行写 `metadata.turnKey = tk_xxx#N`（段号锚点）⇒ 按段号定序。
+// ★ [T-144] PC 专属排序口径（共享层 `src/lib/sse/**` 是 web/PC 逐字节共享 ⇒ 不改它）。
+import { orderByTurnSegmentForPC as orderByTurnSegment } from "../lib/turn-segment-order";
 import { notifyAiReplyArrived } from "../lib/chat-notifications";
 // ★ [订正 30 · 2026-11-15] 「服务端起轮了」的端内广播（观众侧）。
 import { subscribeTurnStarted } from "../lib/turn-started";
@@ -148,10 +160,13 @@ import {
 import {
   listInbox,
   flushInboxMessage,
+  foldInboxMessage,
+  interruptAndSendInboxMessage,
   consumeInboxMessage,
   deleteInboxMessage,
   listPendingWork,
   enqueueUserMessage,
+  isUserLetter,
   type InboxAttachments,
   type InboxItem,
   type PendingWorkItem,
@@ -159,6 +174,7 @@ import {
 import { QueueBar, type QueueEntry } from "../components/chat/QueueBar";
 import { BackgroundWorkBanner } from "../components/chat/BackgroundWorkBanner";
 import type { LocalJobInfo } from "../../shared/types";
+import { TERMINAL_BACKGROUND_STATUSES } from "../../shared/types";
 import {
   PlusActionsSheet,
   type PlusActionKind,
@@ -625,9 +641,15 @@ interface LocalQueueEntry {
   inboxId?: string | null;
 }
 
-/** 队列轮询间隔（毫秒）。 */
-const QUEUE_POLL_MS = 4000;
-/** 本机作业轮询间隔（毫秒）。 */
+/**
+ * 队列轮询间隔（毫秒）。★ [T-183] 4000 → 8000。
+ *
+ * 这两个轮询（`inbox` + `pending-work`）打的是**服务端 HTTP**，在当前公网链路上
+ * 每轮要 0.3~1.2s ⇒ 4 秒一轮等于持续占用连接、还拖慢首屏其它请求。
+ * 8 秒仍能及时发现插队/后台回报，但把请求量减半。
+ */
+const QUEUE_POLL_MS = 8000;
+/** 本机作业轮询间隔（毫秒）—— 纯本机 IPC，不走公网，保持原值。 */
 const LOCAL_JOBS_POLL_MS = 5000;
 /** 乐观队列项多久没被服务端确认 ⇒ 标「未送达」（毫秒）。 */
 const QUEUE_UNCONFIRMED_MS = 8000;
@@ -746,6 +768,16 @@ export function ChatDetail() {
   const persistentTurnRef = useRef<PersistentTurnState>(
     emptyPersistentTurnState(),
   );
+  /**
+   * ★ [T-089] 常驻流「机器起轮 ⇒ 刷一次 history」的**同轮去重**表。
+   *
+   *   键：`${chatId}|${turnKey}` —— 手机端普通用户轮在常驻流里被反推判成
+   *   `work_unit_result` 时，旧逻辑切轮刷一次、done 终态又刷一次 ⇒ 两次 history
+   *   invalidate 叠在一起（用户看到整轮列表闪两次 / 顺序错乱）。
+   *   ⚠️ 只在这里记「机器切轮刷新」这一路；终态帧那次刷新是必需路径，照常走。
+   *   ⚠️ 切 chatId ⇒ 整表清空（跨会话身份不能复用）。
+   */
+  const machineHistoryRefreshRef = useRef<Set<string>>(new Set());
 
   // ══════════════════════════════════════════════════════════════════
   // ★ [2026-11-14 · 订正 28 · W5] **会话收件箱（队列）** + **按钮状态机**
@@ -788,10 +820,74 @@ export function ChatDetail() {
   const [queueExpanded, setQueueExpanded] = useState(false);
   /** 服务端说的「本会话还有没跑完的后台活」。 */
   const [pendingWork, setPendingWork] = useState<PendingWorkItem[]>([]);
+
+  // ══════════════════════════════════════════════════════════════════
+  // ★ [T-175] **思考/工具明细按需加载**（首屏不下载思考正文）。
+  //
+  //   ## 为什么
+  //
+  //     思考正文单条可达几十 KB（服务端 `phases_json` 上限 64KB/条）
+  //     ⇒ 首屏 100 条 = 几 MB 下载 + JSON.parse ⇒ 开长会话卡（真机反馈）。
+  //     ⇒ 服务端在 `include_phases=0` 时**剥掉 thinking 段**（保留 tool 段 ⇒
+  //       交付物卡片不受影响）⇒ 首屏只拿**计数**。
+  //     ⇒ 用户点开折叠区 ⇒ 这里按 messageId 拉明细 ⇒ 回填。
+  //
+  //   ## 状态
+  //
+  //     · `phasesDetailCache` —— messageId → { phases, richEvents }（已拉过的缓存）；
+  //     · `phasesLoadingIds` —— 正在拉的那些（防重复请求）。
+  // ══════════════════════════════════════════════════════════════════
+  /** 已按需拉到的明细（messageId → 解析结果）。 */
+  const [phasesDetailCache, setPhasesDetailCache] = useState<
+    Record<string, { phases: ExecutionPhase[]; richEvents: RichEventBase[] }>
+  >({});
+  /** 正在拉明细的 messageId（防并发重复请求）。 */
+  const [phasesLoadingIds, setPhasesLoadingIds] = useState<Set<string>>(new Set());
+
+  /**
+   * ★ [T-175] **按需拉某条消息的思考/工具明细**（用户点开折叠区时调）。
+   *
+   * · 拉到的明细**缓存**在 `phasesDetailCache` ⇒ 再展开同一条不再请求；
+   * · 正在拉的 id 记在 `phasesLoadingIds` ⇒ 并发点两次也只发一个请求；
+   * · 失败**静默**（不弹错）—— 明细拉不到不影响聊天（跟队列条同款降级）。
+   */
+  const loadPhasesFor = useCallback(async (messageId: string) => {
+    if (!messageId) return;
+    if (phasesDetailCache[messageId]) return;                 // 已拉过
+    if (phasesLoadingIds.has(messageId)) return;              // 正在拉
+    setPhasesLoadingIds((prev) => {
+      const next = new Set(prev);
+      next.add(messageId);
+      return next;
+    });
+    try {
+      const res = await fetchMessagePhases(messageId);
+      const parsed = parsePhasesOnce(res.phases_json);
+      setPhasesDetailCache((prev) => ({
+        ...prev,
+        [messageId]: {
+          phases: parsed.phases ?? [],
+          richEvents: parsed.richEvents ?? [],
+        },
+      }));
+    } catch (e) {
+      console.warn("[T-175] 拉思考明细失败:", e);
+    } finally {
+      setPhasesLoadingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(messageId);
+        return next;
+      });
+    }
+  }, [phasesDetailCache, phasesLoadingIds]);
+
   /** 本机的后台作业（老端没有这张表 ⇒ 空数组，不影响别的）。 */
   const [localJobs, setLocalJobs] = useState<LocalJobInfo[]>([]);
   /** 正在插队的那一条（防重复点）。 */
   const [flushingId, setFlushingId] = useState<string | null>(null);
+  // ★ [T-118 · 段二/段三] 两个新动作各自的在途标记（防连点）
+  const [foldingId, setFoldingId] = useState<string | null>(null);
+  const [interruptingId, setInterruptingId] = useState<string | null>(null);
   /** 正在删除的那一条（防重复点 —— 删除请求在飞时按钮转「处理中」）。 */
   const [deletingId, setDeletingId] = useState<string | null>(null);
   /** 正在停后台活（防重复点）。 */
@@ -843,6 +939,78 @@ export function ChatDetail() {
   });
 
   /**
+   * ★ [T-156] **增量历史** —— historyQuery 首屏只有最近 100 条；
+   *   `nextCursor` 非空 ⇒ 还有更早的，滚到顶 / 点「加载更早」才去取。
+   *
+   *   ## 为什么单独放 state 而不是塞进 query 缓存
+   *
+   *   historyQuery 会在终态 / 动作后被 `invalidateQueries` 重刷（几十处），
+   *   重刷拿回来的仍是**最近 100 条** ⇒ 之前加载的老消息会被整批抹掉。
+   *   ⇒ 把「已加载的老消息」单独存起来，按 server id 去重后 prepend 到基底上
+   *     ⇒ 任意次 history 重刷都不丢老消息（session 1134 的教训）。
+   */
+  const [olderMessages, setOlderMessages] = useState<ChatMessage[]>([]);
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const olderLoadingRef = useRef(false);
+  const [olderScrollAnchor, setOlderScrollAnchor] = useState<{
+    firstId: string | null;
+    scrollHeight: number | null;
+  } | null>(null);
+
+  // 切会话 ⇒ 老消息缓存必须跟着清（否则 A 会话的老消息跑到 B 会话）。
+  useEffect(() => {
+    setOlderMessages([]);
+    setOlderCursor(null);
+    setLoadingOlder(false);
+    olderLoadingRef.current = false;
+    setOlderScrollAnchor(null);
+  }, [chatId]);
+
+  // history 首屏到齐 ⇒ 用它的 nextCursor 初始化增量加载游标。
+  useEffect(() => {
+    setOlderCursor(historyQuery.data?.nextCursor ?? null);
+  }, [historyQuery.data?.nextCursor]);
+
+  const loadOlder = useCallback(async () => {
+    if (!chatId || olderLoadingRef.current || !olderCursor) return;
+    olderLoadingRef.current = true;
+    setLoadingOlder(true);
+    try {
+      const firstId = historyQuery.data?.messages?.[0]?.id ?? null;
+      const scroller = document.querySelector<HTMLElement>('[aria-label="消息列表"]');
+      setOlderScrollAnchor({
+        firstId,
+        scrollHeight: scroller?.scrollHeight ?? null,
+      });
+      const result = await loadOlderMessages(
+        chatId,
+        olderCursor,
+        firstId ?? "",
+      );
+      if (result.messages.length > 0) {
+        setOlderMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          // 跟首屏也去重（增量页可能带首屏最老那条 ⇒ 别显示两遍）。
+          const initialIds = new Set(historyQuery.data?.messages?.map((m) => m.id) ?? []);
+          return [
+            ...result.messages.filter(
+              (m) => !seen.has(m.id) && !initialIds.has(m.id),
+            ),
+            ...prev,
+          ];
+        });
+      }
+      setOlderCursor(result.nextCursor);
+    } catch (err) {
+      console.warn("[T-156] 加载更早消息失败:", err);
+    } finally {
+      olderLoadingRef.current = false;
+      setLoadingOlder(false);
+    }
+  }, [chatId, olderCursor, historyQuery.data]);
+
+  /**
    * ★ [2026-11-13] 一轮的**计时**（本地时钟兜底口径）。
    *
    *   · `startedAt`  —— 本轮开始（本地时钟，ms epoch）
@@ -870,7 +1038,13 @@ export function ChatDetail() {
 
   // 服务端 history → 本地模型, isStreaming 标志由 streamingAssistantId 控制
   const baseMessages: ChatMessageModel[] = useMemo(() => {
-    const raw = historyQuery.data?.messages ?? [];
+    // ★ [T-156] 已加载的老消息 prepend 在首屏前面（按 id 去重，防 history 重刷重复）。
+    const initial = historyQuery.data?.messages ?? [];
+    const initialIds = new Set(initial.map((m) => m.id));
+    const raw = [
+      ...olderMessages.filter((m) => !initialIds.has(m.id)),
+      ...initial,
+    ];
     // ★ [2026-11-13] 给历史行**补上这一轮的计时**（本地时钟兜底口径）。
     //   背景: 终态帧一到, `clearLocalRow()` 把**流式行**撤掉 ⇒ 屏幕上换成了
     //   服务端历史行 ⇒ 而历史行没有 startedAt/elapsedMs ⇒ 秒表（「已执行 N 秒」）
@@ -917,11 +1091,20 @@ export function ChatDetail() {
         recalled: m.recalled ?? false,
         recalledAt: m.recalledAt ?? null,
         // 历史消息的思考/工具时间线 (M5 批): api.getHistory 已把服务端 phases_json 解析成 ExecutionPhase[]
-        phases: m.phases,
+        // ★ [T-175] 首屏服务端剥掉了 thinking 段 ⇒ `m.phases` 只有 tool 段；
+        //   思考**明细**等用户点开时按需拉（`loadPhasesFor`）⇒ 这里优先用缓存里的完整明细。
+        //   ★ [T-180] 缓存键必须跟拉取/展开那一侧一致 —— 那边传的是
+        //     `m.serverId`（= 本行 m.id，见上面的 `serverId: m.id`）；
+        //     `ChatMessageModel.id` 对注入行却是合成 id `supplement:<inbox_id>` ⇒ 不能用它查缓存。
+        phases: phasesDetailCache[m.id]?.phases ?? m.phases,
         // ★ 任务书 P-4 —— 历史消息的**富事件** (工具卡片 / 文件 / 图片 / 审批回执)
         //   也得还原出来, 否则刷新后历史里的工具卡片全没了。
         //   api.getHistory 已按 web 定稿版口径从 phases_json 里解析 (只认 type==="tool")。
-        richEvents: m.richEvents,
+        // ★ [T-175] 拉回来的完整明细里也有富事件 ⇒ 有缓存时用它（更全）。
+        richEvents: phasesDetailCache[m.id]?.richEvents ?? m.richEvents,
+        // ★ [T-175] 折叠态显示用的计数（服务端从完整 phases_json 数好给的）。
+        thinkingCount: m.thinkingCount ?? null,
+        toolCallCount: m.toolCallCount ?? null,
         // ★ v2 (契约订正 16): 这一行的**轮次身份** (metadata.turnKey) ——
         //   与流式行的 turnKey 同值 ⇒ 可精确判「是不是同一轮」。
         turnKey: m.turnKey ?? null,
@@ -940,12 +1123,84 @@ export function ChatDetail() {
       };
     });
     return list;
+    // ★ [T-180] `phasesDetailCache` 必须进依赖 —— 否则「点开 → 拉到明细 → setState」
+    //   只会让组件重渲染，这个 useMemo 却因依赖没变直接复用旧数组
+    //   ⇒ 回填的 thinking 永远到不了气泡 ⇒ 用户点开只有工具记录（本次报障根因）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [historyQuery.data, chatId]);
+  }, [historyQuery.data, olderMessages, chatId, phasesDetailCache]);
 
   // 流式期间累积 (content + events). MessageList 用 streamingContent 渲染最后一条.
   const [streamingAssistantId, setStreamingAssistantId] = useState<string | null>(null);
   const [streamingContent, setStreamingContent] = useState("");
+
+  // ══════════════════════════════════════════════════════════════════
+  // ★ [T-175] 流式正文的 rAF 提交闸门（治「帧风暴卡黑屏」的端侧那半）。
+  //
+  //   ## 病根
+  //
+  //     服务端常驻订阅回放曾经**无上限**（session 1193 实证 82,976 帧）。
+  //     虽然 React 18 的 createRoot 对原生 Promise 回调**已经自动批处理**
+  //     （不是 8 万次渲染），但每帧仍然会构造一个新的 `prev + chunk.content`
+  //     字符串 ⇒ 8 万次全串复制 ⇒ **O(n²)** ⇒ 渲染线程长期占满 ⇒ 黑屏。
+  //
+  //   ## 修法
+  //
+  //     帧到达只写 `streamingContentRef.current`（rope 拼接，amortized O(1)），
+  //     用 `requestAnimationFrame` 把**同一帧内的所有 chunk** 合并成一次
+  //     `setStreamingContent(ref.current)` ⇒ 每屏幕刷新周期最多一次提交。
+  //
+  //   ## 终态 / 切边界必须同步 flush
+  //
+  //     `flushStreamingContent()` 是**幂等**的：有 pending 才提交。终态帧、
+  //     `applySupplementBoundary`、`clearLocalRow` 之前都必须调一次，
+  //     否则最后一帧正文会留在 rAF 队列里没写入 ref 之外的 state。
+  // ══════════════════════════════════════════════════════════════════
+  const flushRafRef = useRef<number | null>(null);
+  const flushStreamingContent = useCallback(() => {
+    if (flushRafRef.current != null) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
+    setStreamingContent(streamingContentRef.current);
+  }, []);
+  const scheduleStreamingFlush = useCallback(() => {
+    if (flushRafRef.current != null) return; // 同一帧只排一次
+    flushRafRef.current = requestAnimationFrame(() => {
+      flushRafRef.current = null;
+      setStreamingContent(streamingContentRef.current);
+    });
+  }, []);
+  // 卸载 / 切会话时清掉未提交的 rAF（否则可能把上一会话的正文写进新会话）。
+  useEffect(() => () => {
+    if (flushRafRef.current != null) cancelAnimationFrame(flushRafRef.current);
+  }, []);
+  /**
+   * ★ [T-138] **终态冻结行** —— 终态帧到达时不撤本地内容，而是把它冻在这里，
+   * 直到服务端 history 里同 turnKey 的行**正文到齐**才撤掉。
+   *
+   * ## 病根（真机 2026-11-24）
+   * 服务端是**增量落库**：先落一个 `len=0` 的助手行，约 1.6s 后才 UPDATE 正文；
+   * 而 PC 在终态帧就 `clearLocalRow()` ⇒ 本地那一份唯一的内容被删掉
+   * ⇒ 2s 延迟刷新恰好在正文到达**之前**拉到空行 ⇒ 气泡内容突然消失
+   * ⇒ 之后无人再刷 ⇒ 必须退出重进才拉得回来。
+   *
+   * ⇒ 安卓同款场景**不会闪**：它 done 时不清本地 Room 行，归并取**较长正文**，
+   *   迟到的空服务端行盖不空本地行。这里把同样的思路搬到 PC：
+   *   冻结行一直渲染，直到服务端行正文长度 ≥ 冻结行（= 正文到齐）才撤。
+   */
+  const [frozenAssistantRow, setFrozenAssistantRow] = useState<{
+    id: string;
+    content: string;
+    richEvents: RichEventBase[];
+    phases: ExecutionPhase[];
+    turnKey: string | null;
+    startedAt: number | null;
+    finishedAt: number | null;
+    elapsedMs: number | null;
+    toolCallCount?: number;
+    thinkingCount?: number;
+    terminalReason?: string | null;
+  } | null>(null);
   // ★ 契约判别联合 (契约 §2) —— 流式富事件的类型是**冻结**的, ⛔ 不再是
   //   `Record<string, unknown>` (那样按 type 收窄就拿不到字段名检查)。
   const [streamingEvents, setStreamingEvents] = useState<RichEventBase[]>([]);
@@ -1069,6 +1324,30 @@ export function ChatDetail() {
     attachedFileNames?: Array<{ fileId: string; name: string }>;
     createdAt: string;
   } | null>(null);
+  // ★ [T-114 · 2026-11-23] **乐观行的「已认亲」标记**（一次性）。
+  //
+  //   ## 病根（生产实证 · PC 端 diag.log 2026-11-23 00:51）
+  //
+  //     `认亲 same=true` → `same=false` → `same=true` **来回翻转**，
+  //     而 `optCid` 跨 8 小时**始终是同一条**（16:09 那条）⇒
+  //     **`pendingUserMsg` 这个 state 从来没被清过**（`setPendingUserMsg(null)` 全仓无结果）。
+  //
+  //   ## 为什么会「闪现一下然后消失」
+  //
+  //     `messages` 组装里 `withPendingUser` 的判据是「history 里**此刻**有没有那条 user 行」：
+  //       · 有 ⇒ 乐观行撤掉（显示服务端行）；
+  //       · 没有 ⇒ 乐观行被**加回**列表。
+  //     而「有没有」随 history 每次 refetch 而变（切会话 / 分页 / 过滤）：
+  //     ⇒ 同一条消息在屏幕上**反复出现又消失** = 用户看到的「闪一下就没了」。
+  //
+  //   ## 修法
+  //
+  //     乐观行的使命是「服务端那一行还没到时先占位」⇒ **一旦认亲成功就该退休**。
+  //     ⇒ 用一个**一次性标记**记住「它已经认过亲了」，之后无论 history 怎么变，
+  //       都**不再**把这条乐观行加回列表（服务端行才是真值）。
+  //     ⛔ 不是简单 `setPendingUserMsg(null)` —— 那会让「服务端行还没到」的窗口里
+  //       乐观行**提前消失**（消息看着像没发出去）⇒ 保留 state，只冻结「不再加回」。
+  const [pendingUserAdopted, setPendingUserAdopted] = useState(false);
   // 流式 error 状态 (network / sse / server). 仅在被动失败时显示; USER_STOP 不显示.
   const [streamError, setStreamError] = useState<{
     kind: StreamingErrorKind;
@@ -1086,6 +1365,13 @@ export function ChatDetail() {
   const turnAcRef = useRef<AbortController | null>(null);
   // ★ [批 G8] 「等服务端落库完再刷一次会话列表」的定时器 (bug1) —— 换轮/卸载时要清。
   const chatsRefreshTimerRef = useRef<number | null>(null);
+  /**
+   * ★ [T-138] 终态后「刷到正文到齐」的递增重试：
+   *   [1000, 3000, 6000, 10000] ms 各刷一次 history，直到该 turnKey 的助手正文非空
+   *   （= 服务端把增量落库补完）⇒ 撤掉冻结行。
+   *   ⚠️ 只刷 history，不刷 chats（那个交给原来的 2s 定时器）。
+   */
+  const terminalRefreshTimersRef = useRef<number[]>([]);
 
   // 0.7.5 增量 — 知识库挂载 (chat-id-30) /
   //   流式起始时间戳 (chat-id-20) / call tree (chat-id-12) / phases 合并 (chat-id-35)
@@ -1226,11 +1512,14 @@ export function ChatDetail() {
   // 是否处于"等待首帧" 的状态 — 用来显示"正在思考" 占位
   const [waitingFirstFrame, setWaitingFirstFrame] = useState(false);
 
-  // 切 chat → 换 session ⇒ 待审批列表也跟着换 (旧 session 的 pending 不带到新 session).
+  // ★ [T-083/T-088 · 2026-11-20] chatId 变化 = 换 session ⇒ 清掉**所有**本轮 / 本会话内存态。
+  //   ⚠️ ChatDetail 在 /chat/:id 路由间不重挂载 ⇒ 任何漏掉的 state/ref 都会串到下一个 session。
+  //   典型事故: 上个 session 的 pendingUserMsg / cutRows 被 messages useMemo 无条件拼进去
+  //   ⇒ 新 session 的 history 里根本没有那条 user 行, 却显示出旧用户的乐观气泡。
   //
-  // ⚠️ 任务书 P-6: 本 session 的 pending 要从**本机落盘**里 hydrate 回来 ——
-  //   不是清空。刷新页面后正在等裁决的工具调用必须还在 banner 上,
-  //   否则用户永远不知道自己还有一条没批。
+  //   ⛔ 落盘数据不在这里清:
+  //     · pendingApprovals 按 chatId 从 localStorage hydrate (刷新后仍可裁决);
+  //     · sse-turn-record 是 per-session localStorage, 由 followController/turnRecordStore 自己管。
   useEffect(() => {
     setPendingApprovals(chatId ? loadPendingApprovals(chatId) : []);
     setStreamingAssistantId(null);
@@ -1239,31 +1528,83 @@ export function ChatDetail() {
     setStreamingPhases([]);
     setStreamError(null);
     setWaitingFirstFrame(false);
-    // ★ [批 G13-4 · 2026-11-08] **轮次身份 + stalled 标记也必须复位** (原来漏了这两个)。
-    //
-    //   ① `streamingStalled` 漏复位 ⇒ 新会话的流式行带着上一个会话的「未收到服务端回复」标记
-    //      ⇒ `isStreaming = !!streamingAssistantId && !streamingStalled`
-    //      ⇒ **停止键不亮** (gaga 2026-11-08 报障: 「暂停按钮状态都不会变」)。
-    //      ⚠️ 只有「上一个会话续传接不回来」过才会置 true ⇒ 所以是**偶发**,
-    //         第一次点会话是好的 —— 跟「只有第一次」那个症状长得一样, 但根因不同。
-    //   ② `streamingTurnKey` 漏复位 ⇒ 新会话建行时带上**上一个会话的轮次身份**
-    //      ⇒ 历史合并把这一行配到**别的轮次**上 ⇒ 空气泡 (web 端同款根因)。
-    //
-    //   ⚠️ state 与 ref 镜像**一起**复位 (跟 [clearLocalRow] 同一口径) ——
-    //      只复位 state ⇒ 下一帧的 ref 镜像还是旧值 ⇒ 旧身份又冒回来了。
     setStreamingStalled(false);
     setStreamingTurnKey(null);
     streamingTurnKeyRef.current = null;
     setStreamingTurnMeta(EMPTY_STREAMING_TURN_META);
     streamingTurnMetaRef.current = EMPTY_STREAMING_TURN_META;
+    // ★ [T-138] 换会话 ⇒ 清掉上一会话的终态冻结行与递增刷新定时器。
+    setFrozenAssistantRow(null);
+    terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
+    terminalRefreshTimersRef.current = [];
+    // ── 本轮「切开」气泡 + 补充幂等 ──
+    setCutRows([]);
+    turnWasSplitRef.current = false;
+    handledSupplementIdsRef.current.clear();
+
+    // ── 乐观上屏 / 队列 / 重试上下文: 只属于当前会话 ──
+    setPendingUserMsg(null);
+    // ★ [T-114 · 2026-11-23] **冻结标记也要复位**（跨会话残留）。
+    //
+    //   ## 病根（生产实证 · PC 端 diag.log 2026-11-23 00:51）
+    //
+    //     切会话后 `pendingUserMsg` **仍是上一个会话那条**（`optCid` 跨会话不变）
+    //     ⇒ 新会话的 history 里没有那条 ⇒ 认亲判据 `same=false`
+    //     ⇒ **上一个会话的消息被加进新会话的列表** ⇒ 屏幕上「闪一下就没了」。
+    //
+    //   ⚠️ 与上面那句 `setPendingUserMsg(null)` 是**一对**：乐观行清了 ⇒ 它的冻结标记
+    //     也必须清（否则新会话的第一条消息的乐观行会被旧标记挡住）。
+    setPendingUserAdopted(false);
+    setPendingUserImageUrls([]);
+    setLocalQueue([]);
+    setProcessedInboxIds(new Set());
+    setInboxItems([]);
+    setPendingWork([]);
+    setFlushingId(null);
+    setDeletingId(null);
+    setStoppingBackground(false);
+    lastUserTextRef.current = "";
+    lastUserAttachmentsRef.current = [];
+
+    // ── 本轮计时 + 本机流式行身份 ──
+    setStreamingTiming(null);
+    streamingTimingRef.current = null;
+    localRowIdRef.current = null;
+    streamingContentRef.current = "";
+    streamingPhasesRef.current = [];
+    streamingEventsRef.current = [];
+    turnTimingRef.current.clear();
+    lastTurnTimingRef.current = null;
+
+    // ── 队列泵 / 流占用信号灯: 旧会话的在跑标志不能带进新会话 ──
+    streamBusyRef.current = false;
+    myTurnRef.current = false;
+    pumpBusyRef.current = false;
+    pumpedItemIdRef.current = null;
+    ownTurnKeysRef.current.clear();
+    // ownTurnSessionIdRef 是 session-scoped 的: 换 session 后旧归属必须失效。
+    ownTurnSessionIdRef.current = null;
+    attachLiveRef.current = false;
+
+    // ── 常驻订阅的轮次身份 ──
+    persistentTurnRef.current = emptyPersistentTurnState();
+    machineHistoryRefreshRef.current.clear();
     return () => {
       // 卸载时只清**内存态** —— 本机落盘的那份要留着 (跨刷新存活, 任务书 P-6)。
       setPendingApprovals([]);
     };
   }, [chatId]);
 
+  // ★ [T-114 · 2026-11-23] **历史基底（去重 + 滤切开段）+ 认亲判定** —— 提到组件级。
+  //
+  //   ## 为什么要提上来
+  //
+  //     `historyHasSameUser`（认亲判定）原先是 `messages` useMemo 里的一个**局部变量**
+  //     ⇒ 外面（effect）拿不到 ⇒ 「认亲成功 ⇒ 冻结乐观行」这个状态推进无处安放。
+  //     ⇒ 提上来后：**判据只有一份**（messages 与 effect 共用）⇒ 不会两处漂移。
+
   // 拼装最终 messages: 历史 + 流式那条占位
-  const messages: ChatMessageModel[] = useMemo(() => {
+  const { baseWithoutSplitTurn, historyHasSameUser } = useMemo(() => {
     // ★ 任务书 P-8 · 旧协议双写去重 (契约 L-14 ~ L-18)。
     //   服务端同一次工具产出可能既推新协议 `file`/`image`, 又推旧协议
     //   `tool_done[file]`/`tool_done[image]` ⇒ 同一张卡片渲两遍。
@@ -1334,27 +1675,57 @@ export function ChatDetail() {
         }
         return m.content === pendingUserMsg.content;
       });
+    return { baseWithoutSplitTurn, historyHasSameUser };
+  }, [baseMessages, cutRows, deletedDeliverableIds, pendingUserMsg]);
+
+  const messages: ChatMessageModel[] = useMemo(() => {
+    // ★ [T-114] 历史基底（去重 + 滤切开段）与认亲判定已提到**组件级**
+    //   （见本组件上方的 useMemo）⇒ 这里直接用，不再内联第二份判据。
+    // ★ [T-114 · 2026-11-23] 认亲判定提升到**组件级**（见下面的 `historyHasSameUser` useMemo）。
+    //   ⚠️ 这里不再内联判据 —— 判据**只有一份**（`historyHasSameUser`），避免两处漂移。
+    // ★ [T-114 · 2026-11-23] **认亲成功 ⇒ 这条乐观行退休**（冻结，不再被加回）。
+    //
+    //   ## 病根（生产实证 · PC 端 diag.log 2026-11-23 00:51:32–00:51:47）
+    //
+    //     `认亲 same=true` → `same=false` → `same=true` **来回翻转**，
+    //     而 `optCid=2ASA0200003KNQ4PY22HCBZZAR` 跨 8 小时**始终是同一条**
+    //     ⇒ `pendingUserMsg` 这个 state **从来没被清过**（`setPendingUserMsg(null)` 全仓无结果）。
+    //     `same=false` 的那几帧 `histCid=-`（history 里**一条 user 行都没有**）
+    //     ⇒ 乐观行被**加回**列表 ⇒ 同一条消息在屏幕上**闪一下就没了**。
+    //
+    //   ## 修法（为什么不是简单地 `setPendingUserMsg(null)`）
+    //
+    //     · 乐观行的使命 = 「服务端那一行**还没到**时先占位」⇒ 认亲成功 ⇒ 使命完成。
+    //     · ⛔ 直接置 null 会让「服务端行还没到」的窗口里乐观行**提前消失**
+    //       ⇒ 消息看着像「没发出去」（这正是它当初被加进来的原因）⇒ 不能那么做。
+    //     ⇒ **保留 state，只冻结「不再加回」**：`pendingUserAdopted` 一旦为 true，
+    //       无论 history 之后怎么变（切会话 / 分页 / 过滤）都**不再**把这条乐观行加回。
+    //       服务端行才是真值（它已经落库了）。
+    //
+    //   ⚠️ 「认亲成功」这个**事实**由 `pendingUserAdopted` 记住 ⇒ 它不随 history 抖动。
+    const pendingUserVisible =
+      !!pendingUserMsg && !historyHasSameUser && !pendingUserAdopted;
     // ★ [T-044 · 2026-11-18] **认亲结果落盘**（打包版没有 devtools ⇒ 看不到 console.log）——
     //   重复用户气泡的根因就在这条判据上（client_msg_id 没透传 ⇒ 乐观行撤不掉）。
-    diagLog(
-      'merge',
-      `认亲 same=${historyHasSameUser} optimistic=${pendingUserMsg?.id ?? '-'} ` +
-        `optCid=${pendingUserMsg?.clientMsgId ?? '-'} ` +
-        `histCid=${baseWithoutSplitTurn.find((m) => m.role === 'user')?.clientMsgId ?? '-'}`,
-    );
+    // ★ [T-175] **认亲结果的落盘挪到下面的 effect** ——
+    //   原先这条 `diagLog` 写在 **useMemo 里** ⇒ 每帧 SSE 都重算一次 useMemo
+    //   ⇒ 每帧打一条日志 ⇒ 主进程每次都做一次**同步**磁盘写（`appendFileSync`）
+    //   ⇒ 机器回合跑着时（199 帧/秒）把主进程 IO 打死 ⇒ **窗口黑屏**
+    //   （生产实证 2026-11-27：`diag.log` 里 `[merge]` 写了 49,552 条）。
+    //   ⇒ 现在只在「认亲状态**变化**」时打一次（见下面的 `useEffect`）。
     const withPendingUser: ChatMessageModel[] =
-      pendingUserMsg && !historyHasSameUser
+      pendingUserVisible
         ? [
             ...baseWithoutSplitTurn,
             {
-              id: pendingUserMsg.id,
+              id: pendingUserMsg!.id,
               role: "user",
-              content: pendingUserMsg.content,
-              clientMsgId: pendingUserMsg.clientMsgId ?? null,
-              imageUrls: pendingUserMsg.imageUrls,
-              attachedFileIds: pendingUserMsg.attachedFileIds,
-              attachedFileNames: pendingUserMsg.attachedFileNames,
-              createdAt: pendingUserMsg.createdAt,
+              content: pendingUserMsg!.content,
+              clientMsgId: pendingUserMsg!.clientMsgId ?? null,
+              imageUrls: pendingUserMsg!.imageUrls,
+              attachedFileIds: pendingUserMsg!.attachedFileIds,
+              attachedFileNames: pendingUserMsg!.attachedFileNames,
+              createdAt: pendingUserMsg!.createdAt,
             },
           ]
         : baseWithoutSplitTurn;
@@ -1369,6 +1740,8 @@ export function ChatDetail() {
               role: r.role,
               content: r.content,
               createdAt: r.createdAt,
+              // ★ [T-144] 直播补充行带段序锚点 ⇒ 排序按段号，不比墙钟。
+              turnKey: r.turnKey ?? null,
             }
           : {
               id: r.id,
@@ -1384,31 +1757,46 @@ export function ChatDetail() {
             },
       ),
     ];
-    if (!streamingAssistantId) return withCutRows;
+    // ★ [T-052 · T-114] **按段序归位**（跨轮保持原顺序 · 同一轮内按段号排）。
+    //   ⛔ 稳定排序 ⇒ 不带段号锚点的行（老数据 / 老服务端）位置**逐字不变**。
+    // ★ [T-138] 终态冻结行 — 终态帧清掉流式行后，用冻结的那一份继续渲染，
+    //   直到服务端同 turnKey 的正文到齐（见下方「正文到齐 ⇒ 撤冻结行」）。
+    const liveRow = streamingAssistantId
+      ? {
+          id: streamingAssistantId,
+          content: streamingContent,
+          richEvents: dedupeRichEvents(streamingEvents),
+          phases: streamingPhases,
+          turnKey: streamingTurnKey ?? null,
+          startedAt: streamingTiming?.startedAt ?? streamingTurnMeta.startedAt ?? null,
+          finishedAt: streamingTiming?.finishedAt ?? null,
+          elapsedMs: streamingTurnMeta.elapsedMs ?? streamingTiming?.elapsedMs ?? null,
+          toolCallCount: streamingTurnMeta.toolCallCount,
+          thinkingCount: streamingTurnMeta.thinkingCount,
+          terminalReason: streamingTurnMeta.terminalReason,
+        }
+      : frozenAssistantRow;
+    if (!liveRow) return orderByTurnSegment(withCutRows);
     const streamingMsg: ChatMessageModel = {
-      id: streamingAssistantId,
+      id: liveRow.id,
       role: "assistant",
-      content: streamingContent,
-      richEvents: dedupeRichEvents(streamingEvents),
+      content: liveRow.content,
+      richEvents: liveRow.richEvents,
       // A2-D4-02 · 思考 / 工具时间线随消息下传 → ExecutionTimeline
-      phases: streamingPhases,
+      phases: liveRow.phases,
       // ★ RC-5: 续传接不回来 ⇒ 这一行只到中断前 ⇒ 气泡上标「未收到服务端回复」。
       //   ⛔ 与 `terminalReason` **不是一回事** (安卓同款 `messages_local.stalled`)。
-      stalled: streamingStalled || undefined,
+      stalled: !streamingAssistantId ? undefined : streamingStalled || undefined,
       // ★ [批 G13-4 · 2026-11-08] 这一行的**轮次身份** —— 与历史行的 `metadata.turnKey`
       //   同值 ⇒ 「是不是同一轮」可以精确命中 (web 端同款: buildAttachRow 带 turnKey)。
       //   没有 ⇒ null ⇒ 回落老的启发式, 行为不变。
-      turnKey: streamingTurnKey ?? null,
-      // ★ [2026-11-13] 四要素 + 计时 ⇒ 气泡上的「已执行 N 秒 / 共执行 N 秒」。
-      //   ⚠️ 旧写法这里**一个都没挂** ⇒ `streamingTurnMeta` 那个 state 收集了
-      //     服务端的四要素却**从不被读** ⇒ 秒表永远不出现（PC 端「气泡缺执行时间」
-      //     的根因）。现在这行把它们真正接到气泡上。
-      startedAt: streamingTiming?.startedAt ?? streamingTurnMeta.startedAt ?? null,
-      finishedAt: streamingTiming?.finishedAt ?? null,
-      elapsedMs: streamingTurnMeta.elapsedMs ?? streamingTiming?.elapsedMs ?? null,
-      toolCallCount: streamingTurnMeta.toolCallCount,
-      thinkingCount: streamingTurnMeta.thinkingCount,
-      terminalReason: streamingTurnMeta.terminalReason,
+      turnKey: liveRow.turnKey,
+      startedAt: liveRow.startedAt,
+      finishedAt: liveRow.finishedAt,
+      elapsedMs: liveRow.elapsedMs,
+      toolCallCount: liveRow.toolCallCount,
+      thinkingCount: liveRow.thinkingCount,
+      terminalReason: liveRow.terminalReason,
     };
     // ★ a4 契约 v1 · W-3 · 气泡收敛 —— **流式路径**也要滤掉「已被服务端删除的交付物」。
     //   ⛔ 判据在 `lib/deliverable-visibility.ts` (H-9) —— 这里**只接线**, 不 inline 判据。
@@ -1454,13 +1842,13 @@ export function ChatDetail() {
           (sameTurn.phases?.length ?? 0) > (streamingMsg.phases?.length ?? 0)
             ? sameTurn.phases
             : streamingMsg.phases;
-        return [
+        return orderByTurnSegment([
           ...withCutRows.filter((m) => m !== sameTurn),
           streamingMsg,
-        ];
+        ]);
       }
     }
-    return [...withCutRows, streamingMsg];
+    return orderByTurnSegment([...withCutRows, streamingMsg]);
   }, [
     baseMessages,
     streamingAssistantId,
@@ -1469,15 +1857,100 @@ export function ChatDetail() {
     streamingPhases,
     streamingTurnKey,
     streamingStalled,
+    // ★ [T-138] 终态冻结行（终态帧清掉流式行后靠它继续渲染）
+    frozenAssistantRow,
     deletedDeliverableIds,
     // ★ [批 G8] 乐观上屏那一行
     pendingUserMsg,
+    // ★ [T-114] 认亲冻结标记（进了 deps ⇒ 冻结的那一刻会重算一次 messages）
+    pendingUserAdopted,
     // ★ [订正 28 · L-28r] 本轮被补充切开的那些气泡
     cutRows,
     // ★ [2026-11-13] 四要素 + 计时 —— 不进 deps 的话，气泡拿不到它们
     //   （「PC 端气泡缺执行时间」的根因之一）。
     streamingTurnMeta,
     streamingTiming,
+    // ★ [T-180] 显式订阅缓存（baseMessages 引用也会随它变）—— 防未来有人改
+    //   baseMessages 的派生方式时把「点开拉明细回填」再次弄丢。
+    phasesDetailCache,
+  ]);
+
+
+  // ★ [T-114 · 2026-11-23] **认亲成功 ⇒ 冻结这条乐观行**（不再被加回列表）。
+  //
+  //   ## 为什么放 effect（不放 useMemo 里）
+  //
+  //     useMemo **不许有副作用**（React 可能重算它、StrictMode 会调两次）
+  //     ⇒ 状态推进放 effect，判据（`pendingUserVisible`）在 useMemo 里只读。
+  //
+  //   ## 触发时机
+  //
+  //     history 里出现了 client_msg_id **逐字相等**的那条 user 行 ⇒ 服务端那一行到了
+  //     ⇒ 乐观行使命完成 ⇒ 冻结（此后 history 再怎么变都不会把它加回）。
+  //     ⚠️ 只在「**真的认到亲**」时冻结 ⇒ 服务端行还没到的窗口里，乐观行照常占位。
+  // ★ [T-114 · 2026-11-23] **认亲成功 ⇒ 冻结这条乐观行**（不再被加回列表）。
+  //
+  //   ## 为什么放 effect（不放 useMemo 里）
+  //
+  //     useMemo **不许有副作用**（React 可能重算它、StrictMode 会调两次）
+  //     ⇒ 状态推进放 effect，判据（`pendingUserVisible`）在 useMemo 里只读。
+  //
+  //   ## 触发时机 + 复位（两件事在**同一个 effect**里做，顺序才是对的）
+  //
+  //     · **认亲成功** ⇒ 冻结（history 里出现了 client_msg_id 逐字相等的那条 user 行
+  //       ⇒ 服务端那一行到了 ⇒ 乐观行使命完成 ⇒ 此后 history 再怎么变都不再加回它）。
+  //     · **乐观行换了新的一条**（client_msg_id 变）⇒ 上一条的冻结标记对新条无意义
+  //       ⇒ 复位。
+  //     ⚠️ **必须同一个 effect**：分成两个 ⇒ 复位那个后执行 ⇒ 会把「刚冻结上」的标记又抹掉
+  //       ⇒ 新消息的乐观行在服务端行回来之前不显示 ⇒ 用户看着像「这条没发出去」。
+  //     ⚠️ 用 **client_msg_id** 做判据（不是整条乐观行对象）⇒ 同一轮里 history 抖动
+  //       不会误复位（老消息的乐观行仍保持冻结）。
+  const adoptedClientMsgIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const cid = pendingUserMsg?.clientMsgId ?? null;
+    // 换了新的一条 ⇒ 复位（上一条的冻结标记对新条无意义）。
+    if (adoptedClientMsgIdRef.current !== cid) {
+      adoptedClientMsgIdRef.current = cid;
+      setPendingUserAdopted(false);
+    }
+    // 认亲成功 ⇒ 冻结（服务端那一行已经落库 ⇒ 它才是真值）。
+    if (historyHasSameUser) setPendingUserAdopted(true);
+  }, [historyHasSameUser, pendingUserMsg?.clientMsgId]);
+
+  // ★ [T-175] **认亲结果落盘**（打包版没有 devtools ⇒ 看不到 console.log）——
+  //   重复用户气泡的根因就在这条判据上（client_msg_id 没透传 ⇒ 乐观行撤不掉）。
+  //
+  //   ## 为什么放在 effect（而不是 useMemo 里）
+  //
+  //     useMemo **不许有副作用**（React 可能重算它、StrictMode 会调两次）。
+  //     而 `messages` 那个 useMemo 的依赖含 `streamingContent` / `streamingEvents` /
+  //     `streamingPhases` ⇒ **每帧 SSE 都重算它** ⇒ 写在里面的 `diagLog` 就是
+  //     **每帧打一条日志** ⇒ 主进程每条做一次**同步**磁盘写 ⇒ 主进程 IO 被打死
+  //     ⇒ **窗口黑屏**（生产实证 2026-11-27：`diag.log` 的 `[merge]` 写了 49,552 条，
+  //     其中**一秒 199 条**）。
+  //
+  //   ## 现在的口径
+  //
+  //     只在「认亲状态**变化**」时打 ⇒ 一条消息最多打两次（认亲前 + 认亲后）
+  //     ⇒ 信息量不减（还是能看出认亲成功没成功），但日志量从「每帧」降到「每次变化」。
+  const lastMergeLogKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const optCid = pendingUserMsg?.clientMsgId ?? "-";
+    const histCid =
+      baseWithoutSplitTurn.find((m) => m.role === "user")?.clientMsgId ?? "-";
+    const key = `${historyHasSameUser}|${optCid}|${histCid}`;
+    if (lastMergeLogKeyRef.current === key) return;
+    lastMergeLogKeyRef.current = key;
+    diagLog(
+      "merge",
+      `认亲 same=${historyHasSameUser} optimistic=${pendingUserMsg?.id ?? "-"} ` +
+        `optCid=${optCid} histCid=${histCid}`,
+    );
+  }, [
+    historyHasSameUser,
+    pendingUserMsg?.id,
+    pendingUserMsg?.clientMsgId,
+    baseWithoutSplitTurn,
   ]);
 
   /**
@@ -1637,50 +2110,11 @@ export function ChatDetail() {
     lastTurnTimingRef.current = { chatId: chatId ?? null, timing };
   }, [chatId]);
 
-  /**
-   * ★ [批 G13-4 · 2026-11-08] **切会话 ⇒ 本机的「流式行 id」必须复位**。
-   *
-   * ## 病根 (gaga 2026-11-08 真机报障)
-   *
-   * > 「PC端则是只有第一次点击 session 会加载 SSE 内容，后面的 SSE 内容进来了不会变」
-   * > 「PC端和 web 端的暂停按钮状态都不会变」
-   *
-   * `localRowIdRef` 是**组件级 ref** —— 上面的 chatId effect (:792-804) 复位了 6 个
-   * useState, 却**没复位这个 ref**。而 `ensureRow()` (:1099-1104) 第一行就是
-   * `if (localRowIdRef.current) return;` ⇒
-   *
-   *   切到**第二个**会话时, ref 还是上个会话的 `attach-<旧id>` ⇒
-   *   `ensureRow()` 永远早退 ⇒ **`setStreamingAssistantId` 永远不调**
-   *   ⇒ 内容写进了 state 却**没有行可挂** (:853 `if (!streamingAssistantId) return`)
-   *   ⇒ 界面纹丝不动;
-   *   ⇒ `isStreaming` (:2153 `!!streamingAssistantId && !streamingStalled`) 恒 false
-   *   ⇒ **停止按钮永远不亮**。
-   *
-   * ⇒ **两个症状是同一个 bug**。
-   *
-   * ⚠️ 为什么「只有第一次」会中招: 侧栏点会话走 `navigate('/chat/'+id)`,
-   *   `/chat/:id` 那条路由**没有 key** ⇒ ChatDetail **不重挂载** ⇒ ref 跨会话存活。
-   *   (web 没这个 bug: 它把行 id 收在 attach effect 每轮重建的局部对象里。)
-   */
-  useEffect(() => {
-    localRowIdRef.current = null;
-    // ⚠️ 这两个 ref 同样跨会话存活 ⇒ 新会话的正文会**接在旧会话的正文后面**。
-    streamingContentRef.current = "";
-    streamingPhasesRef.current = [];
-    // ★ [订正 28 · L-28r] 切会话 ⇒ 「切开的气泡」也复位（否则上一会话的气泡
-    //   会挂在新会话下面）。新会话的内容由历史重拉给出。
-    setCutRows([]);
-    turnWasSplitRef.current = false;
-    handledSupplementIdsRef.current = new Set();
-    streamingEventsRef.current = [];
-    // ★ [2026-11-16] 切会话 ⇒ **常驻流的轮次身份也要复位**（它跨会话存活）。
-    //   不复位 ⇒ 新会话的第一帧会被判成「切轮」（turnKey 与上一会话的不同）
-    //   ⇒ 认领状态带着上一会话的 seq ⇒ 落点行 id 不唯一。
-    persistentTurnRef.current = emptyPersistentTurnState();
-  }, [chatId]);
+  // [T-083/T-088] 原「第二个 chatId effect」的 localRowIdRef / cutRows / ref 镜像复位
+  // 已合并进上面的统一 reset effect；这里不再重复，避免多 effect 的执行顺序决定结果。
 
   /**
-   * ★ 渲染「接入流」那一行的**快照内容** (架构 §5.2 / G-4 / 缺陷 D-1)。
+   * ★ [T-205] 渲染「接入流」那一行的**快照内容** (架构 §5.2 / G-4 / 缺陷 D-1)。
    *
    *   两个来源:
    *     ① 本机轮次记录 (刷新 / 重开页面后, 端上已经渲染过的那部分);
@@ -1688,9 +2122,34 @@ export function ChatDetail() {
    *
    *   ⚠️ 快照与后续帧是**接续**的 (快照在前, 增量在后) ⇒ 这里的赋值是
    *     「把累计正文**置成**快照」, 后续帧继续往上加。
+   *
+   *   ★ [T-205] **旧回复闪现的两道闸**（Android 早就有，PC 原来漏了）：
+   *     ① 目标气泡已经有正文 ⇒ 不回填（否则把新回复/当前轮内容整段覆盖成旧快照）；
+   *     ② 快照 turnKey 与当前轮 turnKey 都在且不同 ⇒ 不回填（跨轮旧记录不配认亲）。
+   *     ⚠️ 老服务端 / 老记录没有 turnKey ⇒ 不因缺字段而阻断，继续靠第①道闸防守。
    */
   const renderAttachSnapshot = useCallback(
-    (content: string, phases: ExecutionPhase[]) => {
+    (content: string, phases: ExecutionPhase[], snapshotTurnKey?: string | null) => {
+      const currentTurnKey = streamingTurnKeyRef.current;
+      if (
+        snapshotTurnKey &&
+        currentTurnKey &&
+        snapshotTurnKey !== currentTurnKey
+      ) {
+        diagLog(
+          "attach-snapshot",
+          `skip reason=turn-key-mismatch snap=${snapshotTurnKey} current=${currentTurnKey}`,
+        );
+        return;
+      }
+      // ★ 目标气泡已有正文 ⇒ 这份快照不是"刷新后空白回填"，而是旧内容重放。
+      if (streamingContentRef.current.trim() !== "") {
+        diagLog(
+          "attach-snapshot",
+          `skip reason=target-has-content len=${streamingContentRef.current.length} snap=${snapshotTurnKey ?? "-"} current=${currentTurnKey ?? "-"}`,
+        );
+        return;
+      }
       // 建行 (第一次有内容才建 —— 控制帧不带内容, 建早了会挂一个空气泡)。
       if (!localRowIdRef.current) {
         localRowIdRef.current = `attach-${chatId}`;
@@ -1700,6 +2159,10 @@ export function ChatDetail() {
       setStreamingContent(content);
       streamingPhasesRef.current = phases;
       setStreamingPhases(phases);
+      diagLog(
+        "attach-snapshot",
+        `render len=${content.length} snap=${snapshotTurnKey ?? "-"} current=${currentTurnKey ?? "-"}`,
+      );
     },
     [chatId],
   );
@@ -1807,6 +2270,15 @@ export function ChatDetail() {
           turnKey: streamingTurnKeyRef.current,
         },
       });
+      // ★ [T-144] 续答气泡（A2）也要带上段号锚点 #N（N = 服务端本次切段后的段数）
+      //   ⇒ 与补充行同段号、与服务端历史行同锚点 ⇒ orderByTurnSegment 第一次就排对。
+      //   ⚠️ **N=1 时不改**（`offset=0` ⇒ 第一段本来就切不开 ⇒ 服务端只有一段、锚点 `#1`）
+      //   ⇒ 续答行保持原基键 ⇒ 与服务端那一行认得亲（否则会多出一条气泡）。
+      if (sb.segmentIndex != null && sb.segmentIndex >= 2 && streamingTurnKeyRef.current) {
+        const base = String(streamingTurnKeyRef.current).replace(/#\d+$/, "");
+        streamingTurnKeyRef.current = `${base}#${sb.segmentIndex}`;
+        setStreamingTurnKey(streamingTurnKeyRef.current);
+      }
       // ① 收尾的那一段 + ② 插进来的补充（按出现顺序 ⇒ [A1][补充]）
       //   ⚠️ 补充来得太早（agent 还没吐出任何东西）⇒ 前半截是**空的**
       //   ⇒ 不生成空气泡，只插补充那条。
@@ -1918,6 +2390,9 @@ export function ChatDetail() {
       //     （不许把 `supplementBoundary.content` 当正文累积!).
       const supplement = parseSupplementBoundary(chunk);
       if (supplement) {
+        // ★ [T-175] 切气泡前先同步提交正文 —— 否则 rAF 队列里的 content
+        //   会晚于「切开」动作写入，导致上一段气泡正文缺失 / 错位。
+        flushStreamingContent();
         applySupplementBoundary(supplement);
         return;
       }
@@ -1945,8 +2420,13 @@ export function ChatDetail() {
 
       if (chunk.content) {
         ensureRow();
+        // ★ [T-175] **只写 ref，不每帧 setState 字符串拼接**。
+        //   `streamingContentRef.current += chunk.content` 是 O(1) amortized（JS 字符串 rope），
+        //   而旧的 `setStreamingContent(prev => prev + chunk.content)` 每帧都构造一个新字符串
+        //   ⇒ 一轮 8 万帧（服务端回放无上限时）就是 8 万次全串复制 ⇒ O(n²) ⇒ 渲染线程卡死。
+        //   ⇒ 由下方 `scheduleStreamingFlush()` 在 rAF 里一次性提交。
         streamingContentRef.current += chunk.content;
-        setStreamingContent((prev) => prev + chunk.content);
+        scheduleStreamingFlush();
       }
       // ★ T-16 · 思考链 → phases —— 按**服务端的分段决定**落位 (端侧零推算)。
       //   「该合成几条」是**服务端**的决定 (v2 落库的 phases_json 已是合并形态);
@@ -2075,6 +2555,8 @@ export function ChatDetail() {
         for (const ev of chunk.events) dispatch(ev);
       }
       if (isTerminalDone(chunk)) {
+        // ★ [T-175] 终态前同步提交正文 —— 最后一帧不能留在 rAF 队列里。
+        flushStreamingContent();
         // 终态 → 用 server messageId 替换本地临时 id (由 history 认亲)
         const serverId = chunk.messageId!;
         // C4-08 · 「AI 回复到达」系统通知 ——
@@ -2095,16 +2577,97 @@ export function ChatDetail() {
         }
         // ★ [2026-11-13] 收表（**必须在 clearLocalRow 之前** —— 它会清 turnKey）。
         finishTurnTiming();
+        // ★ [T-138] **先冻结本地流式内容，再清流式行** —— 安卓同款做法：
+        //   服务端增量落库先写空正文行（约 1.6s 后才补正文）⇒ 这段窗口里
+        //   只渲染冻结行（= 用户刚看到的完整内容）⇒ 气泡不再闪/消失。
+        //   ⚠️ 必须**逐字段从 ref/state 读**（clearLocalRow 之后 state 就空了）。
+        const frozenTk = streamingTurnKeyRef.current;
+        if (streamingContentRef.current) {
+          setFrozenAssistantRow({
+            id: localRowIdRef.current || `frozen-${Date.now()}`,
+            content: streamingContentRef.current,
+            richEvents: streamingEventsRef.current,
+            phases: streamingPhasesRef.current,
+            turnKey: frozenTk,
+            startedAt: streamingTimingRef.current?.startedAt ?? null,
+            finishedAt: Date.now(),
+            elapsedMs: streamingTimingRef.current?.elapsedMs ?? null,
+            toolCallCount: streamingTurnMetaRef.current.toolCallCount ?? undefined,
+            thinkingCount: streamingTurnMetaRef.current.thinkingCount ?? undefined,
+            terminalReason: streamingTurnMetaRef.current.terminalReason,
+          });
+        }
         clearLocalRow();
-        // 刷新 history + chats (server 落库后 title 改了)
-        queryClient.invalidateQueries({ queryKey: ["history", chatId] });
+        // 刷新 chats (server 落库后 title 改了)
+        // ★ [T-175] **不再在这里刷 history** —— 终态帧这一刻服务端**还没落库**
+        //   ⇒ 这次刷新**必然拉回旧列表**（纯浪费：长会话 = 全量重渲染一遍）。
+        //   ⇒ 落库后的刷新交给下面 T-138 的递增重试（2s/4s/8s）。
+        //   ⚠️ 期间用户看到的是**冻结行**（= 刚看到的流式内容）⇒ 视觉上无感。
         queryClient.invalidateQueries({ queryKey: ["chats"] });
+        // ★ [T-138 · B] 递增重试：1s/3s/6s/10s 各刷一次 history，
+        //   直到服务端同 turnKey 的助手正文非空（落库补完）⇒ 撤冻结行。
+        {
+          // ★ [T-175] 原 [1000,3000,6000,10000] → **[3000,6000,12000]**：
+          //   · **服务端正文实测 2279ms 才到**（T138-UI-4 的注释原话）
+          //     ⇒ 1s 那次**必然踩空**（白拉一次全量）；
+          //   · 4 次全量拉 ⇒ 长会话就是 4 × N 条全量重渲染 ⇒ 卡顿主因之一。
+          //   ⇒ 3 次足够（3s 命中落库；6s/12s 兜底网络抖 / 老服务端）。
+          //   ⚠️ **第一枪不能早于 2279ms** —— 早了就白拉（T138-UI-4 钉的就是这个）。
+          const delays = [3000, 6000, 12000];
+          terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
+          terminalRefreshTimersRef.current = delays.map((ms, i) =>
+            window.setTimeout(() => {
+              void (async () => {
+                await queryClient.invalidateQueries({ queryKey: ["history", chatId] });
+                // 服务端正文到齐 ⇒ 撤掉冻结行（保守：只在能确认时撤）
+                const data = queryClient.getQueryData<{ messages: Array<{ role: string; turnKey?: string | null; content: string }> }>(["history", chatId]);
+                const serverRow = data?.messages?.find(
+                  (m) => m.role === "assistant" && frozenTk && m.turnKey === frozenTk,
+                );
+                if (serverRow && serverRow.content.trim().length > 0) {
+                  setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur));
+                  terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
+                  terminalRefreshTimersRef.current = [];
+                } else if (i === delays.length - 1) {
+                  // 兜底：最后一次仍没确认到正文（老服务端没 turnKey / 网络抖）
+                  // ⇒ 也撤掉冻结行，避免它永久粘着（此时 history 已经是权威）。
+                  setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur));
+                }
+              })();
+            }, ms),
+          );
+        }
         // ★ [批 G8 · 2026-11-02] 终态帧这一刻, 服务端**还没落库**(webhook 还要 ~1s),
         //   ⇒ 上面那次 invalidate 拉回来的仍是旧列表 ⇒ 新会话不出现 (bug1)。
         //   ⇒ 再补一次**延迟**刷新 (等服务端落库完)。web 的同款做法是把 invalidate
         //   放在 auto-title 的 800ms 定时器里 (web chat/[id]/page.tsx:763)。
+        //
+        // ★★ [T-121 · 2026-11-23] **这里原来只刷 `["chats"]` ⇒ 漏了 `["history"]`**
+        //   ⇒ **用户气泡在流走完后消失，退出重进才出现**。
+        //
+        //   ## 病根（生产实证 · PC 端 diag.log 2026-11-23 22:11）
+        //
+        //     `认亲 same=true optimistic=pending-user-… optCid=8SJBB4000003VBBVXR4VCE0Q09`
+        //     ⇒ **乐观行认亲成功过一次** ⇒ `pendingUserAdopted=true`（T-114 的冻结标记）
+        //     ⇒ 乐观行**再也不加回**了（T-114 的设计：认亲成功后它就该退休）。
+        //
+        //     而**服务端那一行**此刻还**不在 PC 手上的 history 里**（终态帧那一刻
+        //     服务端还没落库 ⇒ 上面那次 invalidate 拉回的是旧列表）
+        //     ⇒ `historyHasSameUser` 变 false ⇒ 乐观行不加回、服务端行又没来
+        //     ⇒ **屏幕上那条气泡凭空消失**。
+        //     ⇒ 退出重进 ⇒ `getHistory` 重新拉全量 ⇒ 服务端行回来了 ⇒ 气泡出现。
+        //     **与用户现象逐字吻合。**
+        //
+        //   ## 修法
+        //     延迟刷新**必须也刷 `["history"]`** —— 上面的注释自己都写了「服务端还没落库」，
+        //     那这次延迟刷新就是**专门为等落库**准备的 ⇒ 只刷 chats 等于白等。
+        //     ⇒ 落库完成后再刷一次 history ⇒ 服务端行到位 ⇒ 气泡在（不用退出重进）。
         chatsRefreshTimerRef.current = window.setTimeout(() => {
           queryClient.invalidateQueries({ queryKey: ["chats"] });
+          // ★ [T-121] 一起刷 history（等服务端把这一轮落库完 ⇒ 服务端行到位）。
+          //   ⚠️ **不许删** —— T-121 的死因就是「只刷 chats ⇒ 服务端行永远不进
+          //     PC 的 history ⇒ 认亲冻结 + 服务端行没来 ⇒ 气泡凭空消失」。
+          queryClient.invalidateQueries({ queryKey: ["history", chatId] });
         }, 2000);
         // ══════════════════════════════════════════════════════════════
         // ★ [2026-11-14 · 订正 28 · W5] **出队（泵队列）· 收掉已发出去的那条**
@@ -2132,12 +2695,16 @@ export function ChatDetail() {
         return;
       }
       if (isCancelFrame(chunk)) {
+        // ★ [T-175] 取消前也 flush —— 用户按停止时屏幕上应停在中断前的正文。
+        flushStreamingContent();
         // 取消帧 — 直接关闭, 不调 ack (互斥路径 finally 会判)
         finishTurnTiming();
         clearLocalRow();
         return;
       }
       if (chunk.error) {
+        // ★ [T-175] 错误帧同样 flush（天眼那条会自己重置 ref，这里幂等无害）。
+        flushStreamingContent();
         if (attachments) {
           setStreamError({
             kind: "server",
@@ -2161,6 +2728,9 @@ export function ChatDetail() {
       // ★ [订正 28 · L-28r] 补充边界（切气泡）
       applySupplementBoundary,
       closeTailSegment,
+      // ★ [T-175] rAF 提交闸门（flush 是幂等的，引用稳定）
+      flushStreamingContent,
+      scheduleStreamingFlush,
     ],
   );
   // ★ [订正 32] 常驻流 effect 通过 ref 拿最新的帧处理器（effect 只挂一次，不随回调重建）。
@@ -2553,6 +3123,7 @@ export function ChatDetail() {
               renderAttachSnapshot(
                 snap.content,
                 snap.phases as unknown as ExecutionPhase[],
+                session.record.turnKey ?? session.turnKey ?? null,
               );
             }
             queryClient.invalidateQueries({ queryKey: ["history", chatId] });
@@ -2771,11 +3342,24 @@ export function ChatDetail() {
             streamingTurnKeyRef.current = claim.state.turnKey;
             setStreamingTurnKey(claim.state.turnKey);
           }
-          // 机器起的一轮（后台作业回报）⇒ 服务端**自己写了**一条 user 行
-          //   （系统注记）⇒ 刷一次历史让那行立刻出现。
+          // 服务端起的一轮（后台作业回报 / agent 消息 / 定时任务）⇒ 服务端**自己写了**
+          //   一条 user 行（系统注记）⇒ 刷一次历史让那行立刻出现。
           //   ⛔ 端侧**不合成**它（契约 §4.2 · 只渲染服务端写的那行）。
-          if (claim.origin === "work_unit_result") {
-            queryClient.invalidateQueries({ queryKey: ["history", chatId] });
+          //   ⛔ `agent_message` **不触发**后台任务横幅 / 计数（那是 pending-work API 驱动的）。
+          //
+          // ★ [T-089] ⛔ **只认帧顶层显式 `origin`**（服务端权威）——
+          //   手机端普通用户轮在常驻流里没带帧 origin，反推会把它判成
+          //   `work_unit_result` ⇒ 误刷 history；再叠加上 done 终态那次 ⇒ 整轮闪两遍。
+          //   判据：`isMachineTurnOrigin(claim.origin)` 保留共享层口径（含 agent_message / cron），
+          //   但**必须**同时 `readFrameOrigin(chunk) !== null`（帧显式给了 origin ⇒ 不是反推）。
+          //   帧没带 origin（老服务端 / 手机端普通轮）⇒ 一律不在这里刷 history。
+          const explicitOrigin = readFrameOrigin(chunk);
+          if (isMachineTurnOrigin(claim.origin) && explicitOrigin !== null) {
+            const refreshKey = `${chatId}|${claim.state.turnKey}`;
+            if (!machineHistoryRefreshRef.current.has(refreshKey)) {
+              machineHistoryRefreshRef.current.add(refreshKey);
+              queryClient.invalidateQueries({ queryKey: ["history", chatId] });
+            }
           }
         }
         // ⛔ 常驻观众不拥有轮次 ⇒ 用 "attach" 渲染语义（不建发起方本地行）。
@@ -2784,6 +3368,17 @@ export function ChatDetail() {
       onError: (err) => {
         // 服务端不支持 / 多次断线 ⇒ 回落老路径（静默，不弹错）。
         console.warn("[订正32] 常驻订阅不可用 ⇒ 回落老路径:", err.message);
+        // ★ [T-157] **断流也要补拉 history** —— 正常 done 路径有 T-121/T-138 的
+        //   「延迟刷 history 等服务端落库」补丁，但断流（Socket closed / read loop error）
+        //   那条路径整个不经过 done 分支 ⇒ 乐观 user 行已被认亲冻结退休、服务端行又没刷回来
+        //   ⇒ 用户气泡凭空消失（真机 session 1191：22:29:23 断流 / 22:29:31 服务端落库）。
+        //   ⇒ 这里延迟刷两次（1s/3s），跟 T-138 的节奏一致，不碰冻结行（history 自己就是权威）。
+        for (const delay of [1000, 3000]) {
+          const timer = window.setTimeout(() => {
+            void queryClient.invalidateQueries({ queryKey: ["history", chatId] });
+          }, delay);
+          terminalRefreshTimersRef.current.push(timer);
+        }
         setPersistentOn(false);
         persistentSub.abort("navigate");
         try {
@@ -2984,6 +3579,7 @@ export function ChatDetail() {
             renderAttachSnapshot(
               snap.content,
               snap.phases as unknown as ExecutionPhase[],
+              rec.turnKey ?? null,
             );
           },
           // 帧 —— 幂等结论由状态机给 (重复帧 / 跳号帧**不会**走到这里)。
@@ -3008,6 +3604,7 @@ export function ChatDetail() {
               renderAttachSnapshot(
                 snap.content,
                 snap.phases as unknown as ExecutionPhase[],
+                session.record.turnKey ?? session.turnKey ?? null,
               );
             }
             queryClient.invalidateQueries({ queryKey: ["history", chatId] });
@@ -3350,6 +3947,17 @@ export function ChatDetail() {
     }
     for (const j of localJobs) {
       if (!j || !j.id) continue;
+      // ★ [T-088] 已结束 / 终态（failed/return_failed/cancelled_by_user/lost/settled/
+      //   succeeded）一律不计横幅 —— 历史作业列表仍可见，但"还在跑"里必须消失。
+      //   ⚠️ 老账本里 `reported`/`cancelled` 也是终态（统一状态机里归一成
+      //      succeeded / cancelled_by_user），这里兼容两种名字。
+      const normalizedStatus =
+        j.status === "reported"
+          ? "succeeded"
+          : j.status === "cancelled"
+            ? "cancelled_by_user"
+            : j.status;
+      if (TERMINAL_BACKGROUND_STATUSES.has(normalizedStatus)) continue;
       if (j.status !== "running" && j.status !== "queued") continue;
       // ⚠️ 只算**本会话**的（老作业没有 sessionId ⇒ 不算）。
       if (!j.sessionId || j.sessionId !== chatId) continue;
@@ -3362,16 +3970,23 @@ export function ChatDetail() {
 
   /** 队列条要显示的条目（服务端行 + 端侧乐观行）。 */
   const queueEntries: QueueEntry[] = useMemo(() => {
-    const server: QueueEntry[] = inboxItems.map((it) => ({
-      id: it.id,
-      content: it.content || "",
-      createdAt: it.createdAt,
-      injectable: !!it.injectable,
-      local: null,
-      // ★ [P2-2] 服务端 ack 过的那条 ⇒ 标「已处理」（键 = **inboxId** = 服务端行 id）。
-      processed: processedInboxIds.has(it.id),
-      attachments: it.attachments ?? null,
-    }));
+    // ★ [T-118 · N1] **机器信不进「N 条排队中」**（老服务端不会挡 ⇒ 端侧再挡一层）。
+    //   判据用 `kind`（**不用** `fromKind` —— 后者可能是错的：unified 的 deliverMessage
+    //   默认 `fromKind='user'`，机器信没显式传就标成 user ⇒ 按 fromKind 判会漏）。
+    //   ⇒ 机器回报 / 其他 agent 的来信一旦混进来，用户点它的按钮就等于
+    //     **把机器的话当成自己的话发出去** ⇒ 模型会当成用户的新指令去执行。
+    const server: QueueEntry[] = inboxItems
+      .filter((it) => isUserLetter(it.kind))
+      .map((it) => ({
+        id: it.id,
+        content: it.content || "",
+        createdAt: it.createdAt,
+        injectable: !!it.injectable,
+        local: null,
+        // ★ [P2-2] 服务端 ack 过的那条 ⇒ 标「已处理」（键 = **inboxId** = 服务端行 id）。
+        processed: processedInboxIds.has(it.id),
+        attachments: it.attachments ?? null,
+      }));
     const local: QueueEntry[] = localQueue.map((l) => ({
       id: l.id,
       content: l.content,
@@ -3650,6 +4265,66 @@ export function ChatDetail() {
   );
 
   /**
+   * ★ [T-118 · 段二/段三 · 2026-11-23] 三段式的两个新动作。
+   *
+   *   · **插入本轮**（fold）—— **不打断**：服务端只把这条标成可注入
+   *     ⇒ 正在跑的那一轮在**下一个工具边界**取走它 ⇒ 并进**当前轮**（模型在当前轮里读到）。
+   *   · **打断并发送**（interrupt）—— **硬停**当前轮（秒级）+ 立刻起新轮带这条。
+   *
+   * ⚠️ **文案必须如实**（这是本条的重点）：
+   *   · fold 返回 `folded:false, reason:'no_active_turn'` ⇒ **不能说"已插入本轮"**
+   *     （那一刻没有轮在跑 ⇒ 它还排在队里）⇒ 要说"当前没有正在跑的对话，已按排队处理"。
+   *   · interrupt 返回 `stopped:false` ⇒ **不能说"已打断"**（旧轮还在收尾）⇒
+   *     要说"已发出，但上一轮还在收尾"。
+   */
+  const foldQueueItem = useCallback(
+    async (id: string, action: "fold" | "interrupt") => {
+      if (!chatId) return;
+      if (id.startsWith("local:")) return;   // 端侧乐观行没有服务端 id
+      if (action === "fold") setFoldingId(id);
+      else setInterruptingId(id);
+      try {
+        if (action === "fold") {
+          const r = await foldInboxMessage(chatId, id);
+          toast({
+            message:
+              // ★ [T-139] 服务端在「没有活跃轮」时**自动降级为第三段**（硬停 + 起新轮）
+              //   ⇒ 如实说「已停轮并发出」，**不能**说「已插入本轮」（那就是撒谎）。
+              r?.escalated
+                ? "已停掉当前这一轮并把这条发出去了"
+                : r?.folded === false
+                  ? "当前没有正在跑的对话，已按排队处理"
+                  : "已插入本轮：agent 会在下一次工具调用时看到",
+            variant: "default",
+          });
+        } else {
+          const r = await interruptAndSendInboxMessage(chatId, id);
+          const it = r?.interrupt;
+          toast({
+            message:
+              it?.started === false
+                ? "打断失败，消息已退回队列"
+                : it?.stopped === false
+                  ? "已发出，但上一轮还在收尾"
+                  : "已打断并发出",
+            variant: "default",
+          });
+        }
+        void refreshInbox();
+      } catch (e) {
+        toast({
+          message: `${action === "fold" ? "插入本轮" : "打断并发送"}失败: ${e instanceof Error ? e.message : String(e)}`,
+          variant: "danger",
+        });
+      } finally {
+        if (action === "fold") setFoldingId(null);
+        else setInterruptingId(null);
+      }
+    },
+    [chatId, refreshInbox, toast],
+  );
+
+  /**
    * ★ **删掉一条排队消息**（★ 2026-11-14 · 队列删除 · 服务端 `ded3da2`）。
    *
    *   服务端行 ⇒ `DELETE /yinian/sessions/:sessionId/inbox/:messageId`
@@ -3893,6 +4568,36 @@ export function ChatDetail() {
     //
     //   ⚠️ 「只有后台活在跑、**没有**当前轮」时，**红色停止键根本不出现**
     //     （`resolveChatAction` 只看 `turnRunning`）⇒ 那个按钮是**置灰的发送键**。
+    // ★ [T-175] **常驻订阅模式下的特殊处理**（修「停止按钮点了没反应」）。
+    //
+    //   ## 病根（gaga 2026-11-27 报障）
+    //
+    //     `stream.abort("user")` 的第一行是
+    //       `const active = activeRef.current ?? attachRef.current; if (!active) return;`
+    //     而**常驻订阅模式**（`persistentStreamEnabled()` 默认开 ⇒ 现网绝大多数用户走这条）
+    //     下**没有本地流** ⇒ `activeRef`/`attachRef` 都是 null
+    //     ⇒ `abort()` **直接 return，什么都不做** ⇒ **停止按钮点了跟没点一样**。
+    //
+    //   ## 修法
+    //
+    //     常驻模式下**直接发** `STOP_TURN`（服务端 `yinian.chat.routes.js` 的
+    //     `STOP_TURN_INTENT_ALIASES` + `cancelIntentKind === 'stop_turn'`
+    //     ⇒ **只**掐当前这一轮）。
+    //     ⚠️ **停的是「轮」，不是「常驻流」** —— 常驻流继续活着等下一轮
+    //        （这正是常驻流的设计：跨轮存活、终态不下线）。
+    //     ⚠️ 常驻流**不能** abort（那会把整条订阅断掉 ⇒ 后面所有轮次都收不到）。
+    if (persistentOn) {
+      if (chatId) sendCancelDelete(chatId, "STOP_TURN");
+      // 本地流式态收口（服务端会推终态帧，这里先乐观收掉，避免按钮一直红着）。
+      finishTurnTiming();
+      clearLocalRow();
+      diagLog(
+        'stop',
+        `红色停止键（常驻模式）⇒ intent=STOP_TURN（只停当前轮，常驻流继续）` +
+          ` pendingWork=${sessionBackgroundWork.length}`,
+      );
+      return;
+    }
     stream.abort("user");
     // ★ [T-044 · 2026-11-18] 落盘：红色停止键发了什么、后端还有几件后台活。
     diagLog(
@@ -3900,7 +4605,7 @@ export function ChatDetail() {
       `红色停止键 ⇒ intent=STOP_TURN（只停当前轮）pendingWork=${sessionBackgroundWork.length} ` +
         `streaming=${turnAcRef.current != null}`,
     );
-  }, [chatId, stream, stopLocalClientTools, toast]);
+  }, [chatId, stream, stopLocalClientTools, toast, persistentOn, sessionBackgroundWork.length, finishTurnTiming, clearLocalRow]);
 
   const handleRetry = useCallback(() => {
     if (!streamError) return;
@@ -4013,6 +4718,10 @@ export function ChatDetail() {
         window.clearTimeout(chatsRefreshTimerRef.current);
         chatsRefreshTimerRef.current = null;
       }
+      // ★ [T-138] 终态递增刷新定时器 + 冻结行清理（卸载后不许再 setState）。
+      terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
+      terminalRefreshTimersRef.current = [];
+      setFrozenAssistantRow(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -4426,12 +5135,23 @@ export function ChatDetail() {
         ) : (
           <MessageList
             messages={messages}
+            // ★ [T-175] 切会话判据 —— 首帧「瞬时钉底」只在换会话时做一次。
+            chatId={chatId ?? null}
             streamingAssistantId={streamingAssistantId}
             onMessageAction={handleMessageAction}
             stripImageUrls={userImageUrls}
             // ★ [B9] 会话内「交给 Cody 的卡片」⇒ 真卡片渲染（与聚合页视觉同源）。
             cardRefMap={cardRefMap}
             onCardRefClick={handleCardRefClick}
+            // ★ [T-156] 增量历史 —— 滚到顶 / 点按钮加载更早的消息。
+            onLoadOlder={loadOlder}
+            hasOlder={!!olderCursor}
+            loadingOlder={loadingOlder}
+            previousFirstId={olderScrollAnchor?.firstId ?? null}
+            previousScrollHeight={olderScrollAnchor?.scrollHeight ?? null}
+            // ★ [T-175] 展开时按需拉思考/工具明细（首屏不下载思考正文）。
+            onExpandPhases={(messageId) => void loadPhasesFor(messageId)}
+            phasesLoadingIds={phasesLoadingIds}
           />
         )}
       </div>
@@ -4469,18 +5189,23 @@ export function ChatDetail() {
         items={queueEntries}
         expanded={queueExpanded}
         onToggle={() => setQueueExpanded((v) => !v)}
-        onFlush={(id) => {
-          void flushQueueItem(id);
-        }}
+        // ★ [T-139] 「⏫ 立即发送」按钮取消（与安卓对齐）⇒ 不再传 onFlush / flushingId.
         onRemove={(id) =>
           setLocalQueue((prev) => prev.filter((l) => l.id !== id))
         }
-        flushingId={flushingId}
         // ★ 队列删除：服务端行 ⇒ DELETE 端点；`local:` 乐观行 ⇒ 端侧直接收掉。
         onDelete={(id) => {
           void deleteQueueItem(id);
         }}
         deletingId={deletingId}
+        // ★ [T-118 · 段二/段三] 三段式的两个新动作
+        //   ⚠️ 放在 onDelete/deletingId **之后**：既有断言「<QueueBar 之后 600 字符内要有
+        //   onDelete={」靠的是**位置** ⇒ 把新 props 插在前面会把那个窗口顶掉。
+        onFold={(id, action) => {
+          void foldQueueItem(id, action);
+        }}
+        foldingId={foldingId}
+        interruptingId={interruptingId}
       />
 
       {/* gagaOS §② — 知识库挂载 chip — 对齐 web chat/[id]/page.tsx:1311-1331:

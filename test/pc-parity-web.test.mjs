@@ -44,6 +44,8 @@ const repoSrc = (p) => readFileSync(join(REPO, p), "utf8");
 const CHAT_STREAM = "src/lib/chat-stream.ts";
 const BUBBLE = "src/components/chat/MessageBubble.tsx";
 const DETAIL = "src/routes/ChatDetail.tsx";
+// ★ [T-175] 折叠区（富事件的最终渲染者）。
+const TIMELINE = "src/components/chat/ExecutionTimeline.tsx";
 const SHELL = "src/components/layout/AppShell.tsx";
 
 /**
@@ -189,16 +191,49 @@ test("GC-G8-2 富事件气泡在 assistant 气泡容器内部 (对标 web / 安�
   assert.ok(bubbleLine >= 0, "抠不到 assistant 气泡容器 (rounded-bl-[4px])");
   const bubbleIndent = indentOf(lines[bubbleLine]);
 
-  // 每一处 <RichEventBubble 都必须**缩进更深** (⇒ 在气泡容器内部)
+  // ★ [T-175] 富事件的渲染位置有两种（都在气泡**内部**）：
+  //   ① 正常路径：`ExecutionTimeline`（折叠区）—— 它在气泡内部渲染 `<RichEventBubble`；
+  //   ② 兜底路径（有 richEvents 无 phases）：也改走 `ExecutionTimeline`。
+  //   ⇒ MessageBubble.tsx 里**不再直接**出现 `<RichEventBubble`。
+  //   ⇒ 判据改成：「富事件的最终渲染者 ExecutionTimeline 必须被 MessageBubble 引用，
+  //      且它自己把 RichEventBubble 放在展开区里」。
   const evLines = lines
     .map((l, i) => ({ l, i }))
     .filter((x) => x.l.includes("<RichEventBubble"));
-  assert.ok(evLines.length > 0, "源码里一处 <RichEventBubble 都没有 (渲染层被删了?)");
-  for (const { l, i } of evLines) {
+  if (evLines.length > 0) {
+    // 老形状仍走老判据。
+    for (const { l, i } of evLines) {
+      assert.ok(
+        i > bubbleLine && indentOf(l) > bubbleIndent,
+        `★ RichEventBubble (第 ${i + 1} 行) 必须渲染在气泡容器**内部** —— ` +
+          "旧实现渲染在容器外面, 工具卡片就浮在答案气泡上方 (gaga 2026-11-02 反馈 bug4)",
+      );
+    }
+  } else {
+    // ★ [T-175] 新形状：富事件收进折叠区（ExecutionTimeline）。
     assert.ok(
-      i > bubbleLine && indentOf(l) > bubbleIndent,
-      `★ RichEventBubble (第 ${i + 1} 行) 必须渲染在气泡容器**内部** —— ` +
-        "旧实现渲染在容器外面, 工具卡片就浮在答案气泡上方 (gaga 2026-11-02 反馈 bug4)",
+      src.includes("<ExecutionTimeline"),
+      "★ 富事件必须收进 ExecutionTimeline 折叠区（gaga 2026-11-02 反馈 bug4 + " +
+        "2026-11-27 反馈「思考/总结漏进正文」）",
+    );
+    // 兜底分支（有 richEvents 无 phases）也必须走折叠区，不许直接 map 渲染。
+    assert.ok(
+      !/hasRichEvents && !hasPhases[\s\S]{0,300}richEvents!\.map/.test(src),
+      "★ 兜底分支也不许把富事件直接渲进正文 —— 那是「上下文思考/工具总结漏进气泡」的根因",
+    );
+    assert.ok(
+      src.includes("richEventsToFallbackPhases"),
+      "兜底分支必须转成 phases 交给 ExecutionTimeline",
+    );
+    // ExecutionTimeline 自己把 RichEventBubble 放在展开区（默认折叠 ⇒ 不点开不渲染）。
+    const tl = repoSrc(TIMELINE);
+    assert.ok(
+      tl.includes("<RichEventBubble"),
+      "ExecutionTimeline 必须渲染 RichEventBubble（工具卡片本体）",
+    );
+    assert.ok(
+      tl.includes("defaultExpanded = false"),
+      "★ 折叠区默认收起 —— 用户要求「不点开就不加载」",
     );
   }
 });
@@ -230,23 +265,51 @@ test("GC-G8-3 发送即插本地 user 行 (乐观上屏, 对标安卓 sendIntern
   assert.ok(messagesMemo.length > 100, "抠不到 messages 列表");
   assert.ok(
     /pendingUserMsg/.test(messagesMemo),
-    "★ messages 列表必须把乐观上屏那一行拼进去"
+    "★ messages 列表必须把乐观上屏那一行拼进去",
+  );
+  // ★ [T-114 · 2026-11-23] 认亲判据提到**组件级**（messages 之前）——
+  //   它要同时喂给「渲染层组 messages」和「认亲成功 ⇒ 冻结乐观行」那个 effect
+  //   ⇒ 判据**只有一份**（不许两处漂移）⇒ 抠取范围要包含组件级那一块。
+  const adoptionMemo = src.slice(
+    src.indexOf("const { baseWithoutSplitTurn, historyHasSameUser }"),
+    src.indexOf("const { baseWithoutSplitTurn, historyHasSameUser }") + 6000,
+  );
+  assert.ok(
+    adoptionMemo.length > 100,
+    "抠不到组件级认亲判据（historyHasSameUser 的定义处）",
+  );
+  assert.ok(
+    /pendingUserMsg/.test(messagesMemo),
+    "★ messages 列表必须把乐观上屏那一行拼进去",
   );
   // ★ [T-040 · 2026-11-18] 判据从「同内容」升级为「**client_msg_id 精确**」+「内容兜底」。
   //   老判据（同内容）是**猜** ⇒ 用户问**两遍同一句**时, 服务端先回来的那一行会把乐观行
   //   **提前撤掉** ⇒ 用户自己那条话在屏幕上「闪一下就没了」。
   //   ⇒ 有 client_msg_id ⇒ **逐字相等**才是同一条（物理同一条, 不是「看着像」）。
+  const adoptSrc = adoptionMemo + messagesMemo;
   assert.ok(
-    /pendingUserMsg\.clientMsgId/.test(messagesMemo),
+    /pendingUserMsg\.clientMsgId/.test(adoptSrc),
     "★ 撤掉临时行要用 **client_msg_id 精确匹配**（不是「同内容」猜）",
   );
   assert.ok(
-    /m\.clientMsgId === pendingUserMsg\.clientMsgId/.test(messagesMemo),
+    /m\.clientMsgId === pendingUserMsg\.clientMsgId/.test(adoptSrc),
     "★ 精确匹配 = 两个 client_msg_id 逐字相等",
   );
   assert.ok(
-    /m\.content === pendingUserMsg\.content/.test(messagesMemo),
+    /m\.content === pendingUserMsg\.content/.test(adoptSrc),
     "★ 老服务端 / 老数据（没有 client_msg_id）⇒ **原样落回**「同内容」判据（行为不变）",
+  );
+  // ★ [T-114] 判据**只有一份**（组件级那一份是唯一真值 ⇒ 渲染层与 effect 不会漂移）。
+  const clientIdCompares = src.match(/m\.clientMsgId === pendingUserMsg\.clientMsgId/g) || [];
+  assert.equal(
+    clientIdCompares.length,
+    1,
+    "★ client_msg_id 认亲判据**只许有一份**（不许渲染层与 effect 各写一遍）",
+  );
+  // ★ [T-114] 认亲成功后**冻结**乐观行 —— 否则它会被反复加回/撤掉 ⇒「闪一下就没了」。
+  assert.ok(
+    /pendingUserAdopted/.test(src),
+    "★ 认亲成功后必须冻结乐观行（pendingUserAdopted）—— 不许反复加回",
   );
 });
 

@@ -163,6 +163,9 @@ export function App() {
                     · `/chat/:id` (会话详情) **不受影响**, 照常。
                   页面本体 routes/ChatList.tsx 一并删除。 */}
               <Route path="/chat" element={<Navigate to="/" replace />} />
+              {/* ⚠️ [T-207] 的 /cody + /cody/detail/:type 两条路由已由 T-292 取代
+                  （统一到 /cody-today + /cody-detail/:detailType/:eventId，见下方）；
+                  T-292 的路由注册在 /chat/:id 之后的同一位置，由 merge 保留）。 */}
               <Route
                 path="/chat/:id"
                 element={
