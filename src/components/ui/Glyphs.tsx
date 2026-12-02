@@ -3057,3 +3057,42 @@ export function RobotIcon({ className, size = 16, strokeWidth = 2 }: GlyphProps)
     </svg>
   );
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ★ [B7a · 2026-12-02] 「我的电脑」设备状态卡图标
+//
+//   安卓那张卡用 `Icons.Rounded.Computer`；PC 不引 lucide-react
+//   (AGENTS.md 红线：不许动 package.json) ⇒ 这里手写 path。
+//   path 逐字取自 lucide v0.407.0 `dist/esm/icons/computer.js`
+//   (取自 gacode-web/node_modules/lucide-react@v0.407.0 —— 仓内唯一的权威副本)。
+// ═══════════════════════════════════════════════════════════════════════════
+
+/**
+ * lucide `computer` — 20×20 / sw2
+ *
+ * 「我的电脑」设备状态卡的图标（安卓 `Icons.Rounded.Computer` 同款）。
+ * path 逐字取自 lucide v0.407.0 `dist/esm/icons/computer.js`:
+ *   rect(14×8, x=5, y=2, rx=2) · rect(20×8, x=2, y=14, rx=2) ·
+ *   "M6 18h2" · "M12 18h6"。
+ */
+export function ComputerIcon({ className, size = 20, strokeWidth = 2 }: GlyphProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <rect width="14" height="8" x="5" y="2" rx="2" />
+      <rect width="20" height="8" x="2" y="14" rx="2" />
+      <path d="M6 18h2" />
+      <path d="M12 18h6" />
+    </svg>
+  );
+}

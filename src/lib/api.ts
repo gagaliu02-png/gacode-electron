@@ -1796,6 +1796,78 @@ export function getProfile(): Promise<ProfileData> {
   return request<ProfileData>("/gacode/profile");
 }
 
+// =========================================================================
+// 「我的电脑」设备状态（GET /devices/me）
+//
+// ⛔ **这个端点返回裸对象**（不是本仓统一的 `{ok, data}` 信封）——
+//   服务端 `unified-api/src/modules/yinian/device.routes.js:1194` 直接
+//   `reply.code(200).send({ deviceId, deviceName, online, ... })`，
+//   跟 `getStreamState` 同款 ⇒ **走 `request<T>()` 会被当成失败**
+//   （`request` 判 `json.ok`，裸对象没有 `ok` 字段 ⇒ 直接 throw）。
+//   ⇒ 这里自带一次裸 fetch（同 `getStreamState` 的做法与理由）。
+//
+// ⛔ **没绑电脑时 `deviceId` / `deviceName` 是 `null`**（不是 404）
+//   ⇒ 端侧照常显示「还没绑定」，不要当错误。
+// ⛔ **「在线」只有一个真源** = 服务端判的「设备通道当前是否已建立」（L-25t）
+//   ⇒ 端侧**不得**拿 `lastSeenAt` 跟现在比差多少秒来自己判在线。
+// =========================================================================
+
+/** `GET /devices/me` 的响应体（裸对象，字段与服务端逐字对应）。 */
+export interface MyDeviceInfo {
+  deviceId: string | null;
+  deviceName: string | null;
+  online: boolean;
+  lastSeenAt: string | null;
+  replaced: boolean;
+  boundAt: string | null;
+}
+
+/**
+ * 查「这个账号绑了哪台电脑 / 在不在线」。
+ *
+ * @returns 设备信息；**问不到时返回 `null`**（网络失败 / 端点不存在 / 响应体读不出来）
+ *   ⇒ 调用方要能降级显示，**不许**把 `null` 当成「离线」。
+ */
+export async function getMyDevice(): Promise<MyDeviceInfo | null> {
+  let res: Response;
+  try {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    const token = getAccessToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    res = await fetch(`${API_BASE}/devices/me`, {
+      method: "GET",
+      headers,
+      credentials: "include",
+      cache: "no-store",
+    });
+  } catch (err) {
+    // 网络失败 ⇒ 问不到 ⇒ 返回 null（调用方降级显示，别显示成「离线」）。
+    console.warn("[devices/me] 查询失败:", err);
+    return null;
+  }
+  if (!res.ok) {
+    // 404 / 501 ⇒ 端点不存在（老服务端）⇒ 同样按「问不到」处理。
+    console.warn(`[devices/me] HTTP ${res.status} — 问不到设备状态`);
+    return null;
+  }
+  let raw: Partial<MyDeviceInfo> | null = null;
+  try {
+    raw = (await res.json()) as Partial<MyDeviceInfo>;
+  } catch {
+    console.warn("[devices/me] 响应体读不出来");
+    return null;
+  }
+  if (!raw || typeof raw !== "object") return null;
+  return {
+    deviceId: typeof raw.deviceId === "string" ? raw.deviceId : null,
+    deviceName: typeof raw.deviceName === "string" ? raw.deviceName : null,
+    online: raw.online === true,
+    lastSeenAt: typeof raw.lastSeenAt === "string" ? raw.lastSeenAt : null,
+    replaced: raw.replaced === true,
+    boundAt: typeof raw.boundAt === "string" ? raw.boundAt : null,
+  };
+}
+
 export interface UpdateProfileInput {
   /**
    * 空值语义 = **undefined** (不更新), 不是 null (清空) ——
