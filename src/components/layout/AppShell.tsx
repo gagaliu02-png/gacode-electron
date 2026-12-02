@@ -37,6 +37,7 @@ import {
   ArrowLeftIcon,
   BellIcon,
   BookOpenIcon,
+  BotIcon,
   CalendarIcon,
   ChevronRightIcon,
   ClockIcon,
@@ -121,6 +122,8 @@ function resolveTitle(pathname: string): string {
   //   (路由重定向到 "/", 顶栏标题不会再是「对话列表」)。
   if (pathname === "/library") return "知识库";
   if (pathname.startsWith("/library/")) return "知识库详情";
+  // ★ [B3 · 2026-12-02] Cody Today 聚合页。
+  if (pathname.startsWith("/cody-today")) return "Cody Today";
   if (pathname === "/deliveries") return "交付中心";
   if (pathname.startsWith("/deliveries/")) return "交付详情";
   // 日程中心 (B3) — /schedule = 今日待办页; 日历页 (B4) / 看板页 (B5) / 详情页 (B6)
@@ -163,6 +166,15 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
+  {
+    // ★ [B3 · 2026-12-02] **Cody Today** —— 聚合页（服务端推来的各种卡）。
+    //   位置 = **第一项**（安卓抽屉里它在知识库上面 —— 用户反馈#1/#7 把
+    //   「我的 Cody」挪到 ChatListSection 上方后，「Cody Today」留在 Nav 卡首位）。
+    //   图标 = 🤖 BotIcon（安卓 `Icons.Filled.SmartToy` 同款）。
+    label: "Cody Today",
+    to: "/cody-today",
+    icon: <BotIcon className="w-5 h-5" />,
+  },
   {
     label: "知识库",
     to: "/library",

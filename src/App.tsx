@@ -31,6 +31,8 @@ import { DeliveryDetail } from "./routes/DeliveryDetail";
 import { ScheduleToday } from "./routes/ScheduleToday";
 import { ScheduleCalendar } from "./routes/ScheduleCalendar";
 import { ScheduleBoard } from "./routes/ScheduleBoard";
+// ★ [B3 · 2026-12-02] Cody Today 聚合页（安卓同款，PC 端此前零实现）。
+import { CodyToday } from "./routes/CodyToday";
 import {
   ScheduleCronDetailRoute,
   ScheduleMilestoneDetailRoute,
@@ -197,6 +199,19 @@ export function App() {
                 element={
                   <Protected>
                     <DeliveryDetail />
+                  </Protected>
+                }
+              />
+              {/* ★ [B3 · 2026-12-02] Cody Today 聚合页 —— 服务端推来的各种卡
+                  （定时任务 / cron 异常 / 日程提醒 / 晨报 / 系统通知 / 会话回复 /
+                   邮件 / 股票 / 运动 / 睡眠）。安卓已有，PC 端此前零实现。
+                  ⚠️ 支持 `?tab=<分类>` 深链预选（安卓 T-246 同款：
+                  点系统通知进来要落到对应分类 tab，而不是详情页）。 */}
+              <Route
+                path="/cody-today"
+                element={
+                  <Protected>
+                    <CodyToday />
                   </Protected>
                 }
               />

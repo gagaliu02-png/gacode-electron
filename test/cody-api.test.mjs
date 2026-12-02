@@ -45,9 +45,24 @@ const apiUrl = writeModule(dir, "api", repoSrc("src/lib/api.ts"), {
 });
 const { API_BASE } = await import(apiUrl);
 
+// ★ [B3 · 2026-12-02] Cody 域传输层 —— 只有**审批端点**走它。
+//   原因：`api.ts` 的 `request<T>()` 抛错时把 `error.details` 整个丢掉
+//   ⇒ 拿不到服务端给的 `reason` ⇒ 契约 §5.1 要求的「审批失败区分四类原因」
+//   分不开（详见 `src/lib/cody-http.ts` 文件头）。
+//   ⚠️ 它 import 了 `api` + `client-capabilities` ⇒ 两边都要 rewrite。
+writeModule(dir, "cody-http", repoSrc("src/lib/cody-http.ts"), {
+  rewriteImports: [
+    ["api", "./api.mjs"],
+    ["client-capabilities", "./client-capabilities.mjs"],
+  ],
+});
+
 const codyApi = await import(
   writeModule(dir, "cody-api", repoSrc("src/lib/cody-api.ts"), {
-    rewriteImports: [["api", "./api.mjs"]],
+    rewriteImports: [
+      ["api", "./api.mjs"],
+      ["cody-http", "./cody-http.mjs"],
+    ],
   })
 );
 
