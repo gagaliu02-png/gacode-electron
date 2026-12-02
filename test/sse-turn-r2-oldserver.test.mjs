@@ -119,6 +119,10 @@ writeModule(dir, "client-capabilities", repoSrc("src/lib/client-capabilities.ts"
 writeModule(dir, "turn-identity", repoSrc("src/lib/sse/turn-identity.ts"));
 // ★ [2026-11-18 · T-039] api.ts 的 401 续期改为委托 `auth-refresh.ts`（单飞只有一份）
 writeModule(dir, "auth-refresh", repoSrc("src/lib/auth-refresh.ts"));
+// ★ [T-288 · 2026-12-01] api.ts 的**运行时**依赖多了一个 `./machine-notice`
+//   （机器信来源分类的读法 · notice_kind / notice_label / card_ref）。
+//   ⚠️ machine-notice.ts **零 import** ⇒ 拷贝链不用再带别的。
+writeModule(dir, "machine-notice", repoSrc("src/lib/machine-notice.ts"));
 const api = await import(
   writeModule(dir, "api", repoSrc("src/lib/api.ts"), {
     rewriteImports: [
@@ -128,6 +132,7 @@ const api = await import(
       ["notifications", "./notifications.mjs"],
       ["client-capabilities", "./client-capabilities.mjs"],
       ["sse/turn-identity", "./turn-identity.mjs"],
+      ["machine-notice", "./machine-notice.mjs"],
     ],
   })
 );

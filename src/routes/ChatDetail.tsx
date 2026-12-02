@@ -893,6 +893,11 @@ export function ChatDetail() {
         // ★ [2026-11-16]: 这一行是不是「服务端投递的系统注记」（判据在
         //   lib/sse/turn-identity.ts）⇒ 渲染成居中提示条，不是用户气泡。
         isSystemNotice: m.isSystemNotice ?? false,
+        // ★ [T-288 · 2026-12-01] 机器信来源分类 / 服务端抬头 / 卡片引用 ——
+        //   api.getHistory 已从 metadata 解析出来（口径见 lib/machine-notice.ts）。
+        noticeKind: m.noticeKind ?? null,
+        noticeLabel: m.noticeLabel ?? null,
+        cardRef: m.cardRef ?? null,
         // ★ [2026-11-13] 这一轮的执行时间（本地时钟兜底）—— 气泡上的「共执行 N 秒」。
         startedAt: timing?.startedAt ?? null,
         finishedAt: timing?.finishedAt ?? null,

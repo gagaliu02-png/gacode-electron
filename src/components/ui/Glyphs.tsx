@@ -2828,3 +2828,78 @@ export function CalendarDaysIcon({ className, size = 20, strokeWidth = 2 }: Glyp
   );
 }
 
+
+// ════════════════════════════════════════════════════════════
+// T-288 · 机器信来源分类图标 (2026-12-01)
+// ════════════════════════════════════════════════════════════
+//
+// 契约 `docs/design/machine-notice-render-contract-2026-12-01.md` §3 要求
+// 「按 notice_kind 选图标」：
+//
+//   · ⚡ Bolt   —— claude_code / background_task / machine_event
+//   · 🤖 Robot  —— my_cody / other_cody_session
+//   · ⏰ Clock —— cron  (复用既有的 `ClockIcon`)
+//
+// ⚠️ **抽取铁律照旧**：path 逐字取自 lucide v0.407.0，尺寸 / strokeWidth 各自独立
+//    （同名不同形 → 分开导出；这里两个是新形，不与既有图标合并）。
+
+/**
+ * lucide `zap` — 16×16 / sw2
+ *
+ * 机器信来源图标 · ⚡（claude_code / background_task / machine_event）。
+ *
+ * path 逐字取自 lucide v0.407.0 `dist/esm/icons/zap.js`:
+ *   "M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"。
+ */
+export function BoltIcon({ className, size = 16, strokeWidth = 2 }: GlyphProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z" />
+    </svg>
+  );
+}
+
+/**
+ * lucide `bot` — 16×16 / sw2
+ *
+ * 机器信来源图标 · 🤖（my_cody / other_cody_session）。
+ *
+ * path 逐字取自 lucide v0.407.0 `dist/esm/icons/bot.js`:
+ *   rect(4,2,16,16,rx2) · "M12 8v4" · "M8 12h.01" · "M16 12h.01" ·
+ *   "M2 13h2" · "M20 13h2" · "M4 6V4a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2"。
+ */
+export function RobotIcon({ className, size = 16, strokeWidth = 2 }: GlyphProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <rect width="16" height="16" x="4" y="2" rx="2" />
+      <path d="M12 8v4" />
+      <path d="M8 12h.01" />
+      <path d="M16 12h.01" />
+      <path d="M2 13h2" />
+      <path d="M20 13h2" />
+      <path d="M4 6V4a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v2" />
+    </svg>
+  );
+}
