@@ -92,6 +92,9 @@ import {
   type LibraryItem,
   type StreamState,
 } from "../lib/api";
+// ★ [B4 · PC 端补齐「我的 Cody」] 固定会话的标题判据 + 会话 id（深链兜底）。
+import { getCodySession } from "../lib/cody-api";
+import { codySessionTitle } from "../lib/cody-session";
 import { useToast } from "../components/ui/Toast";
 import { useChatStream } from "../lib/chat-stream";
 // ★ [订正 32 · 2026-11-15] 会话级「一条流」常驻订阅（GET /chat/subscribe）。
@@ -800,6 +803,34 @@ export function ChatDetail() {
     [chatsQuery.data, chatId],
   );
 
+  // ★ [B4 · PC 端补齐「我的 Cody」] 「我的 Cody」固定会话的 id。
+  //   `GET /assistant/cody/session` 幂等返回**每用户恰好一条**那条。
+  //   ⚠️ 与侧栏 `AppShell` 用**同一个 queryKey** ⇒ React Query 自动去重、
+  //      共享缓存 ⇒ 侧栏已经拉过的话这里**不再发请求**。
+  //   ⚠️ `staleTime` 长 + 不随窗口聚焦重拉 ⇒ 不打扰服务端。
+  //   ⛔ 失败不阻断渲染（`data` 为 undefined ⇒ 按普通会话处理）。
+  const codySessionQuery = useQuery({
+    queryKey: ["cody-session"],
+    queryFn: getCodySession,
+    staleTime: 5 * 60 * 1000,
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+  const codySessionId = codySessionQuery.data?.id ?? null;
+
+  /**
+   * ★ [B4] 顶栏标题 —— 「我的 Cody」会话显示**本地常量**「我的 Cody」。
+   *
+   *   ⚠️ 契约 §5.4：服务端 `title` 只作文档用途、**不渲染** ⇒ 命中 Cody 会话时
+   *      不读 `session.title`（服务端那条叫「Cody 助理」，用户要看到的是「我的 Cody」）。
+   *   ⚠️ 判据 = `kind === 'cody'` **或** id 等于 Cody 会话 id
+   *      （深链直进时 `currentChat` 还没加载出来 ⇒ 只能靠 id 兜底）。
+   */
+  const chatTitle = useMemo(
+    () => codySessionTitle(currentChat, codySessionId, currentChat?.title, chatId),
+    [currentChat, codySessionId, chatId],
+  );
+
   // ────────────── 消息列表 ──────────────
   const historyQuery = useQuery({
     queryKey: ["history", chatId],
@@ -1014,8 +1045,8 @@ export function ChatDetail() {
   // C4-08: 通知标题 = 会话标题 (取不到 → 「新对话」), 同样走 ref.
   const chatTitleRef = useRef<string>("新对话");
   useEffect(() => {
-    chatTitleRef.current = currentChat?.title || "新对话";
-  }, [currentChat]);
+    chatTitleRef.current = chatTitle;
+  }, [chatTitle]);
 
   // A2-D4-06 · 本轮上传的图 URL (还没落进 history) ——
   //   新对话场景下首次发图的 URL 漏在 history 之外, AI 流里引用它时不会被剥.
@@ -3972,7 +4003,8 @@ export function ChatDetail() {
     return <div className="p-8 text-fg-muted">无效的对话 id</div>;
   }
 
-  const title = currentChat?.title || "新对话";
+  // ★ [B4] 「我的 Cody」会话的标题是**本地常量**「我的 Cody」（不渲染服务端 title）。
+  const title = chatTitle;
   // ★ RC-5: `stalled` ⇒ 这一轮**已经不等了** ⇒ 不算「在流式」
   //   (输入框恢复可用, 不挂秒表「正在跑」态, 不挂 pulse 光标)。
   const isStreaming = !!streamingAssistantId && !streamingStalled;

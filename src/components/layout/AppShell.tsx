@@ -41,6 +41,7 @@ import {
   ChevronRightIcon,
   ClockIcon,
   GlobeIcon,
+  MessageSquareIcon,
   WrenchIcon,
   LogoutIcon,
   PackageOpenIcon,
@@ -55,6 +56,9 @@ import {
   setSessionPin,
   type ChatSession,
 } from "../../lib/api";
+// ★ [B4 · PC 端补齐「我的 Cody」] 侧栏固定条目 + 「置顶/最近」切分（排除 Cody 会话）。
+import { getCodySession } from "../../lib/cody-api";
+import { CODY_DISPLAY_NAME, splitSessionsForSidebar } from "../../lib/cody-session";
 // ★ [订正 30 · 2026-11-15] 「别的会话有后台任务回报」⇒ 给用户一个提示（观众侧）。
 //   `subscribeTurnStarted` = 端内广播通道（按 sessionId 派单）；
 //   `buildTurnStartedHint` = 纯逻辑（算提示文案 + 落点；不该提示时返回 null）。
@@ -302,8 +306,32 @@ export function AppShell({ children }: { children: ReactNode }) {
     }
   }, [allChats, pinnedSeeded]);
 
-  const pinned = allChats.filter((c) => pinnedIds.has(c.id));
-  const recent = allChats.filter((c) => !pinnedIds.has(c.id));
+  // ★ [B4 · PC 端补齐「我的 Cody」] 「我的 Cody」固定会话 ——
+  //   服务端 `GET /api/v1/assistant/cody/session` 幂等返回**每用户恰好一条**那条
+  //   （没有就建；`kind='cody'`；partial unique index 兜着并发）。
+  //   显示名是**端侧本地常量**「我的 Cody」（契约 §5.4：服务端 title 不渲染）。
+  //
+  //   ⛔ **不阻塞首屏**：React Query 是挂载后异步拉的，不 gate 渲染 ⇒ 侧栏立刻出。
+  //      staleTime 给长（5 分钟）+ 窗口聚焦不重拉 ⇒ 不会反复打扰服务端。
+  //      失败（网络问题）⇒ `isError` ⇒ **不显示这一条**（不画点不动的死条目），
+  //      也不弹错（用户没点任何东西，不该被一个后台请求打扰）。
+  const codySessionQuery = useQuery({
+    queryKey: ["cody-session"],
+    queryFn: getCodySession,
+    staleTime: 5 * 60 * 1000,
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+  const codySessionId = codySessionQuery.data?.id ?? null;
+
+  // ⚠️ Cody 会话**不参与**置顶/最近切分 ——
+  //   服务端那条会话 `pinned=true` ⇒ 不排除的话它会出现在「置顶」组里
+  //   ⇒ 用户看到**两个**「我的 Cody」（安卓用户实测报过这个，安卓已修，见
+  //   `lib/cody-session.ts` 文件头「为什么必须排除」）。
+  const { pinned, recent } = useMemo(
+    () => splitSessionsForSidebar(allChats, { pinnedIds, codySessionId }),
+    [allChats, pinnedIds, codySessionId],
+  );
 
   // notifications — 顶红点
   // C2-26 / C4-14 — 对齐 web `gacode-web/src/components/layout/Drawer.tsx:80-87`:
@@ -577,6 +605,10 @@ export function AppShell({ children }: { children: ReactNode }) {
             loading={chatsLoading}
             onPin={togglePin}
             hintedSessionIds={hintedSessionIds}
+            /* ★ [B4] 「我的 Cody」固定入口（顶部第一行，橙色）—— 判据/切据见 lib/cody-session.ts。
+               ⛔ 只在**拿到 id 之后**才渲染；加载中画一行骨架、失败则**不画**。 */
+            codySessionId={codySessionId}
+            codySessionLoading={codySessionQuery.isLoading}
           />
         </section>
 
@@ -663,6 +695,8 @@ function ChatListPanel({
   loading,
   onPin,
   hintedSessionIds,
+  codySessionId,
+  codySessionLoading,
 }: {
   pinned: ChatSession[];
   recent: ChatSession[];
@@ -675,6 +709,13 @@ function ChatListPanel({
    *   与服务端给的 `hasNewMessage` **取或**（红点只有一颗 ⇒ 不重复画）。
    */
   hintedSessionIds?: Set<string>;
+  /**
+   * ★ [B4] 「我的 Cody」固定会话 id（`GET /assistant/cody/session` 拿的）。
+   *   ⛔ 为 null ⇒ 不渲染这一条（还没拿到 / 拿失败 ⇒ 不画点不动的死条目）。
+   */
+  codySessionId?: string | null;
+  /** ★ [B4] Cody 会话还在加载中 ⇒ 画一行骨架占位（避免布局跳一下）。 */
+  codySessionLoading?: boolean;
 }) {
   const navigate = useNavigate();
   const [pinnedOpen, setPinnedOpen] = useState(true);
@@ -688,6 +729,39 @@ function ChatListPanel({
 
   return (
     <div>
+      {/* ── ★ [B4] 「我的 Cody」固定入口 ──────────────────────────────────
+          位置 = **整个会话列表最顶部**（在「置顶」组之前），比置顶会话高一级
+          ⇒ 排序三档：我的 Cody > 置顶会话 > 普通会话。
+          （对齐安卓 `ChatListSection.kt:126-165` 的用户反馈 #1 最终裁决。）
+
+          样式：对话气泡图标 + 品牌橙 + 粗体 —— 安卓 2026-11-27 用户反馈
+          「只有橙色文字、看不出可以点」⇒ 加了气泡图标并把字号提到 bodyLarge+Bold。
+          PC 用 `MessageSquareIcon`（对齐安卓 `Icons.AutoMirrored.Filled.Chat`）。
+
+          ⛔ **不画置顶按钮**：服务端对 `kind='cody'` 取消置顶会 409
+          （`CANNOT_UNPIN_CODY_SESSION`）⇒ 端侧不给这个入口。
+          ⚠️ 这条也**不在**置顶/最近两组里（切分时已排除）⇒ 侧栏里**只有一条**
+          「我的 Cody」（安卓用户实测报过「看到两个」的问题）。 */}
+      {codySessionId ? (
+        <button
+          type="button"
+          onClick={() => navigate(`/chat/${codySessionId}`)}
+          aria-current={currentChatId === codySessionId ? "page" : undefined}
+          className={[
+            "w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-left mb-1",
+            "transition-colors duration-150 hover:bg-bg-base",
+            currentChatId === codySessionId ? "bg-accent" : "",
+          ].join(" ")}
+        >
+          <MessageSquareIcon size={20} className="w-5 h-5 shrink-0 text-brand" />
+          <span className="text-base font-bold text-brand">{CODY_DISPLAY_NAME}</span>
+        </button>
+      ) : codySessionLoading ? (
+        <div className="px-3 py-2 mb-1" aria-hidden="true">
+          <div className="h-4 w-28 rounded bg-muted animate-pulse" />
+        </div>
+      ) : null}
+
       {loading && totalChats === 0 ? (
         <SkeletonLines />
       ) : (
