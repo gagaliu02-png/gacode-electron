@@ -116,6 +116,9 @@ import { clientCapabilityHeader } from "./client-capabilities";
 // ★ [2026-11-16] **「这一行是不是系统注记」的判据** —— web 是原件端，PC 端逐字抄那一份。
 //   ⛔ 本文件**不许**另写一份判据（两端漂了就对不上）。
 import { isSystemNoticeMetadata } from "./sse/turn-identity";
+// ★ [T-288 · 2026-12-01] **机器信来源分类的读法**（notice_kind / notice_label / card_ref）
+//   —— 口径只有一处（契约 `docs/design/machine-notice-render-contract-2026-12-01.md` §4）。
+import { readCardRef, readNoticeKind, readNoticeLabel } from "./machine-notice";
 
 export async function request<T>(
   path: string,
@@ -385,6 +388,39 @@ export interface ChatMessage {
    *     `isSystemNoticeMetadata()`（web 是原件端 · PC 端逐字抄那一份）。
    */
   isSystemNotice?: boolean;
+  /**
+   * ★ [T-288 · 2026-12-01] **机器信来源分类**（服务端 T-287 起写进 metadata）。
+   *
+   *   服务端把**所有** inbox 机器信都写成同一句说明 + 同一个 `metadata.source`
+   *   ⇒ 端侧只看到一个值 ⇒ 只能全渲染成「Claude Code 的协作信息」。
+   *   ⇒ 服务端起在 user 行 metadata 里写两个新键：
+   *       · `notice_kind`  —— 机器可读的来源分类（六档枚举）
+   *       · `notice_label` —— 服务端写好的中文抬头
+   *
+   *   ⚠️ **null ≠ "machine_event"**：null = 老消息（服务端没写这个键）
+   *      ⇒ 渲染走原有兜底，**逐字不变**（不突变）。
+   *   ⚠️ 未知分类已被端侧降级成 `machine_event`（不猜）。
+   *
+   *   判据与渲染决策见 `src/lib/machine-notice.ts`（契约 §4）。
+   */
+  noticeKind?: string | null;
+  /**
+   * ★ [T-288 · 2026-12-01] **服务端写好的中文抬头**（端侧**原样显示**，不合成）。
+   *
+   *   ⚠️ null = 服务端没给 ⇒ 端侧退回**裸机器信封**判据
+   *      （那是从机器信封解析出的类别标识，不是端侧编造的文案）。
+   */
+  noticeLabel?: string | null;
+  /**
+   * ★ [T-199 · 2026-11-28] **卡片引用 id** —— 这一行是「交给 Cody」转交的卡片。
+   *
+   *   服务端在 inbox 投递时把 `card_ref` 写进 user 行 metadata（如 `ml:<acc>:<uid>`）。
+   *   ⇒ 端侧据此把这条消息渲染成 **Cody 卡片**，而不是一串文字。
+   *
+   *   ⚠️ **判据顺序**：`card_ref` **先于**系统注记（契约 §4.2）——
+   *      卡片转交走 `agent_message` ⇒ 会被系统注记分支先拦掉（T-201 踩过）。
+   */
+  cardRef?: string | null;
   /**
    * ★ [订正 28 · L-28r] **收件箱行 id** —— 服务端在「补充」落库时写的
    *   `metadata.inbox_id`。
@@ -740,6 +776,12 @@ export async function getHistory(chatId: string): Promise<{
     //   · ⚠️ **判据只有一处**：`lib/sse/turn-identity.ts` 的 `isSystemNoticeMetadata()`
     //     （web 是原件端 · PC 端逐字抄那一份 ⇒ 两端不可能漂）。
     let isSystemNotice = false;
+    // ★ [T-288 · 2026-12-01] **机器信来源分类** + **服务端写好的抬头** + **卡片引用**。
+    //   三个键都由服务端写进 user 行 metadata ⇒ 端侧只读。
+    //   ⚠️ 判据/降级规则全在 `lib/machine-notice.ts`（口径只有一处）。
+    let noticeKind: string | null | undefined;
+    let noticeLabel: string | null | undefined;
+    let cardRef: string | null | undefined;
     // ★ [订正 28 · L-28r] **收件箱行 id** (`metadata.inbox_id`) ——
     //   「补充」那条 (服务端 flush 时写的 user 行) ⇒ 端侧算合成 id
     //   `supplement:<inbox_id>` ⇒ 跟直播时插的那条**是同一条** (不重复显示)。
@@ -757,6 +799,10 @@ export async function getHistory(chatId: string): Promise<{
         if (typeof meta?.turnKey === "string" && meta.turnKey) turnKey = meta.turnKey;
         // ★ [2026-11-16] 系统注记判据（唯一一份 · web 是原件端）。
         isSystemNotice = isSystemNoticeMetadata(meta);
+        // ★ [T-288 · 2026-12-01] 机器信来源分类 / 抬头 / 卡片引用（口径在 lib/machine-notice.ts）。
+        noticeKind = readNoticeKind(meta);
+        noticeLabel = readNoticeLabel(meta);
+        cardRef = readCardRef(meta);
         if (meta?.inbox_id != null && meta.inbox_id !== "") {
           inboxId = String(meta.inbox_id);
         }
@@ -792,6 +838,10 @@ export async function getHistory(chatId: string): Promise<{
       turnKey,
       // ★ [2026-11-16]: 这一行是不是系统注记（判据见 lib/sse/turn-identity.ts）。
       isSystemNotice,
+      // ★ [T-288 · 2026-12-01]: 机器信来源分类 / 服务端抬头 / 卡片引用。
+      noticeKind: noticeKind ?? null,
+      noticeLabel: noticeLabel ?? null,
+      cardRef: cardRef ?? null,
       // ★ [订正 28 · L-28r] 这一行是「补充」(会话收件箱) ⇒ 端侧按它算合成 id。
       inboxId,
       // ★ [T-040 · 2026-11-18] 客户端身份（顶层优先，metadata 兜底）.

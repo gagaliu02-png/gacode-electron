@@ -47,6 +47,8 @@ import { TtsButton } from "./TtsButton";
 import { ExecutionTimeline, type ExecutionPhase } from "./ExecutionTimeline";
 import { CallTreeCard, type CallTreeNode } from "./CallTreeCard";
 import { FileIcon } from "../ui/Glyphs";
+// ★ [T-288 · 2026-12-01] **机器回报信的渲染条**（按 notice_kind 选图标 / 显示服务端抬头）。
+import { MachineNoticeStrip } from "./MachineNoticeStrip";
 // ★ 重构轮 R2-PC (T-12): 终态分类的**表现形态**归到 sse/ 那一套 ——
 //   `presentTerminal` 是**唯一**的「终态 ⇒ 端侧文案/语气/要不要撤正文」判据。
 // ★ RC-5: 「未收到服务端回复」的文案也取**共享层**那一份 (G-3: 一处真值) ——
@@ -177,6 +179,24 @@ export interface MessageBubbleProps {
    *   ⚠️ 正文由**服务端**写 ⇒ 端侧只**显示**，**绝不本地合成**（契约 §4.2）。
    */
   isSystemNotice?: boolean;
+  /**
+   * ★ [T-288 · 2026-12-01] **机器信来源分类**（服务端 T-287 起写进 metadata）。
+   *
+   *   六档：`claude_code` / `background_task` / `my_cody` /
+   *   `other_cody_session` / `cron` / `machine_event`（降级档）。
+   *   null = 老消息 ⇒ 渲染走原有兜底，**逐字不变**。
+   */
+  noticeKind?: string | null;
+  /**
+   * ★ [T-288 · 2026-12-01] **服务端写好的中文抬头**（端侧**原样显示**，不合成）。
+   */
+  noticeLabel?: string | null;
+  /**
+   * ★ [T-199 · 2026-11-28] **卡片引用 id** —— 这一行是「交给 Cody」转交的卡片。
+   *
+   *   ⚠️ 判据顺序：**先于**系统注记（契约 §4.2）—— 卡片转交走 `agent_message`。
+   */
+  cardRef?: string | null;
   /** chat-id-40: server metadata.quoted_message_id / quoted_content */
   quotedMessageId?: string | null;
   quotedContent?: string | null;
@@ -764,21 +784,45 @@ export function MessageBubble(props: MessageBubbleProps & { messageId: string })
     stripImageUrls,
     callTree,
     isSystemNotice,
+    noticeKind,
+    noticeLabel,
+    cardRef,
     ...rest
   } = props;
-  // ★ [2026-11-16] **系统注记**（服务端投递的机器事件行）—— 不是用户说的话。
-  //   · 服务端起轮（订正 30）时落的 role='user' 行，metadata 带
-  //     `source='work_unit_result'` / `skip_transcript=true`
-  //     （判据见 `src/lib/sse/turn-identity.ts` 的 `isSystemNoticeMetadata`）。
-  //   ⇒ 渲染成**居中浅色提示条**，**不是**橙色用户气泡；
-  //   ⇒ **不出现**撤回 / 删除 这类**用户消息专属**操作（早返回 ⇒ 整个 ⋮ 菜单不渲染）。
+  // ★ [T-288 · 2026-12-01] **机器回报信的渲染决策**（契约 §4.2 的三条判据顺序）。
+  //
+  //   ```
+  //   ① card_ref 有值     → 渲染成 Cody 卡片（**最先判**）
+  //   ② isSystemNotice    → 渲染成系统注记条（抬头 + 图标按 notice_kind）
+  //   ③ 其它              → 普通气泡
+  //   ```
+  //
+  //   ⚠️ ① 必须在 ② 之前 —— T-201 踩过这个坑：卡片转交走 `agent_message`
+  //      ⇒ 会被系统注记分支先拦掉。
+  //
   //   ⚠️ 正文由**服务端**写 ⇒ 端侧只**显示**，**绝不本地合成**（契约 §4.2）。
+  if (cardRef) {
+    // ★ [T-199] 「交给 Cody」转交的卡片 —— **占位**版（B3 批次会接真卡片内容）。
+    //   上下文里只有卡片 ID（用户明确要求）⇒ 这里只能显示 id。
+    return (
+      <div className="flex justify-center" data-testid="cody-card-notice">
+        <div className="max-w-[80%] rounded-lg border border-border bg-bg-sunken/60 px-3 py-1.5 text-xs text-fg-muted">
+          Cody 卡片：{cardRef}
+        </div>
+      </div>
+    );
+  }
   if (isSystemNotice) {
     return (
+      // ⚠️ testid 挂在**这一层**（渲染分支的宿主）——
+      //   `test/pc-turn-identity.test.mjs` 的 E6 断言「系统注记要有自己的 testid」
+      //   是对着 MessageBubble 源码查的（渲染层可断言）。
       <div className="flex justify-center" data-testid="system-notice">
-        <div className="max-w-[80%] rounded-lg border border-border bg-bg-sunken/60 px-3 py-1.5 text-xs text-fg-muted">
-          {rest.content}
-        </div>
+        <MachineNoticeStrip
+          text={rest.content}
+          noticeKind={noticeKind}
+          noticeLabel={noticeLabel}
+        />
       </div>
     );
   }

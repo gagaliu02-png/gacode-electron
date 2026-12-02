@@ -634,3 +634,83 @@ data: {"events":[{"type":"user_message_processed","inboxId":"123","processedAt":
 - `npm run build` ⇒ 三段通过
 - ★ **真机** `node test/e2e-single-instance.mjs` ⇒ **PASS**
   （A 拿锁 / B 让位退出 code=0 / 聚焦请求被消费 / A 存活）
+
+---
+
+## 订正 T-288 · **机器回报信按来源分类渲染**（2026-12-01 · PC 端）
+
+> 契约权威源：根目录 `docs/design/machine-notice-render-contract-2026-12-01.md`（根目录 `docs/` **不是 git 仓** ⇒ 条款复述在本文件）。
+> 服务端真相源：`unified-api/src/modules/yinian/machine-notice.js`（`NOTICE_KIND` / `NOTICE_LABEL`，**已上线** T-287）。
+> 安卓参考实现：`yinian-android/.../ui/chat/NoticeRender.kt`（`NoticeRender.plan`）+ `SupplementBoundary.kt`（`SystemNoteRules`）。
+
+### 问题（用户原话）
+
+> 「我们 inbox 入口进来的消息，现在有很多不同的机器语言，但是渲染气泡统一都是 Claude Code 的协作信息 XXX，这个渲染气泡需要根据不同来源进行渲染。」
+
+病根：服务端把**所有** inbox 机器信都写成同一句说明 + 同一个 `metadata.source` ⇒ 端侧只看到一个值 ⇒ 只能全渲染成「Claude Code」。
+
+### 服务端给的权威分类
+
+服务端在 user 行 `metadata` 里写**两个新键**（老字段 `source` / `skip_transcript` **全部保留** ⇒ 「这一行是不是系统注记」的判据**不变**）：
+
+```json
+{ "source": "agent_message", "skip_transcript": true,
+  "notice_kind": "my_cody", "notice_label": "来自我的 Cody" }
+```
+
+| 键 | 端侧怎么用 |
+|---|---|
+| `notice_kind`（六档枚举） | 选**图标 / 配色** |
+| `notice_label`（人话抬头） | **原样显示**（端侧**不合成**文案） |
+
+### 六档分类与渲染目标（契约 §3）
+
+| `notice_kind` | 含义 | 抬头（服务端写） | 图标 | 配色 |
+|---|---|---|---|---|
+| `claude_code` | PC 上的 Claude Code 自报 | 来自 Claude Code 的消息 | ⚡ Bolt | 蓝灰（弱化） |
+| `background_task` | 后台任务 / 子 agent 回报 | 后台任务已完成 | ⚡ Bolt | 蓝灰（弱化） |
+| `my_cody` | 「我的 Cody」 | 来自我的 Cody | 🤖 SmartToy | **品牌橙** |
+| `other_cody_session` | 另一个 Cody 会话 | 来自另一个 Cody 会话 | 🤖 SmartToy | 紫灰 |
+| `cron` | 定时任务触发的一轮 | 定时任务已执行 | ⏰ Schedule | 蓝灰（弱化） |
+| `machine_event` | 认不出来源（**降级档**，不猜） | 系统事件 | ⚡ Bolt | 蓝灰（弱化） |
+
+### ⛔ 端侧**不合成**文案（契约 §4.2）
+
+- 抬头的**唯一来源**是服务端的 `notice_label`；
+- 服务端没给（老消息 / 老服务端）⇒ 退回**原有的裸机器信封判据**（从机器信封里解析出的类别标识，**不是**端侧编造的正文）；
+- ⛔ 本仓**故意没有**「按 kind 查文案」的兜底表 —— 曾经有，被删了（那正是端侧合成文案 ⇒ 两端说法不一致时用户看到两套说法）。
+
+### ⚠️ 渲染顺序（契约 §4.2）—— ① 必须先于 ②
+
+```
+① card_ref 有值     → 渲染成 Cody 卡片（**最先判**）
+② isSystemNotice    → 渲染成系统注记条（抬头 + 图标按 notice_kind）
+③ 其它              → 普通气泡
+```
+
+⚠️ ① 必须在 ② 之前 —— T-201 踩过这个坑：卡片转交走 `agent_message` ⇒ 会被系统注记分支先拦掉。
+
+### 落点
+
+| 文件 | 改动 |
+|---|---|
+| `src/lib/machine-notice.ts`（新） | **纯逻辑**（零 import）：六档常量 / `readNoticeKind` / `readNoticeLabel` / `readCardRef` / `parseMachineEnvelope` / `planNotice`（渲染决策）/ `iconKindFor` |
+| `src/components/chat/MachineNoticeStrip.tsx`（新） | 渲染条（居中描边胶囊 = 图标 + 抬头 + 可选副文本 + 可展开详情）；配色按来源分类 |
+| `src/components/ui/Glyphs.tsx` | 加 `BoltIcon`（lucide `zap`）/ `RobotIcon`（lucide `bot`）；`ClockIcon` 既有复用 |
+| `src/lib/api.ts` | `ChatMessage` 加 `noticeKind` / `noticeLabel` / `cardRef`；`getHistory()` 的 metadata 解析读出三个键 |
+| `src/components/chat/MessageList.tsx` | 透传三个字段 |
+| `src/components/chat/MessageBubble.tsx` | ① `cardRef` 分支（占位）② `isSystemNotice` 分支改走 `MachineNoticeStrip`（**早返回仍在 `<MessageMenu` 之前** ⇒ 不出现撤回/删除） |
+| `src/routes/ChatDetail.tsx` | 历史映射透传三个字段 |
+| `test/machine-notice-render.test.mjs`（新） | 9 例：契约 §6 自查清单全部 7 条 + 裸信封解析 + 接线 + 配色 |
+
+### ⚠️ 老消息零回归
+
+老消息（**没有** `notice_kind`）⇒ 走原有的裸信封 / 正文判据 ⇒ 渲染与改动前**逐字一致**（同一句正文、同一个居中浅条）—— 不突变。
+`test/pc-turn-identity.test.mjs` 的 E6（testid 归属）+ F1/F2（⛔ 不许合成文案）**继续有效**。
+
+### 验证（已跑）
+
+- `node --test test/machine-notice-render.test.mjs` ⇒ **9/9**
+- `npm test` ⇒ **647/648**（唯一失败 `RC-W7 md5` 是**既有**基线问题：主仓 `src/lib/sse/merge-history.ts` 有未提交的 T-052 改动，与本批无关）
+- `npx tsc --noEmit -p tsconfig.web.json --composite false` ⇒ **0 错**
+- `npx tsc --noEmit -p tsconfig.node.json --composite false` ⇒ **0 错**

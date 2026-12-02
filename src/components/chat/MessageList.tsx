@@ -75,6 +75,25 @@ export interface ChatMessageModel {
    *   **系统注记**（居中浅色提示条），**不出现**用户消息专属操作。
    */
   isSystemNotice?: boolean;
+  /**
+   * ★ [T-288 · 2026-12-01] **机器信来源分类**（服务端 T-287 起写进 metadata）。
+   *
+   *   null = 老消息（服务端没写这个键）⇒ 渲染走原有兜底，**逐字不变**。
+   *   六档：`claude_code` / `background_task` / `my_cody` /
+   *   `other_cody_session` / `cron` / `machine_event`（降级档）。
+   *   判据见 `src/lib/machine-notice.ts`。
+   */
+  noticeKind?: string | null;
+  /**
+   * ★ [T-288 · 2026-12-01] **服务端写好的中文抬头**（端侧**原样显示**，不合成）。
+   */
+  noticeLabel?: string | null;
+  /**
+   * ★ [T-199 · 2026-11-28] **卡片引用 id** —— 这一行是「交给 Cody」转交的卡片。
+   *
+   *   ⚠️ 判据顺序：**先于**系统注记（契约 §4.2）—— 卡片转交走 `agent_message`。
+   */
+  cardRef?: string | null;
   /** chat-id-40: server metadata.quoted_message_id / quoted_content */
   quotedMessageId?: string | null;
   quotedContent?: string | null;
@@ -226,6 +245,10 @@ export function MessageList({
               knowledgeRefs={m.knowledgeRefs}
               // ★ [2026-11-16] 系统注记（服务端投递的机器事件行）⇒ 渲染成居中提示条。
               isSystemNotice={m.isSystemNotice}
+              // ★ [T-288 · 2026-12-01] 机器信来源分类 / 服务端抬头 / 卡片引用。
+              noticeKind={m.noticeKind}
+              noticeLabel={m.noticeLabel}
+              cardRef={m.cardRef}
               quotedMessageId={m.quotedMessageId}
               quotedContent={m.quotedContent}
               phases={m.phases}
