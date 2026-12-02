@@ -17,6 +17,8 @@ import type { RichEvent } from "./RichEventBubble";
 import type { MessageAction } from "./MessageMenu";
 import type { CallTreeNode } from "./CallTreeCard";
 import type { ExecutionPhase } from "./ExecutionTimeline";
+// ★ [B9] `card_ref` 真渲染所需的缓存类型（纯逻辑层，零 import 可单测）。
+import type { CardRefMap, CardRefEventLike } from "../../lib/card-ref";
 
 export interface ChatMessageModel {
   id: string;
@@ -173,6 +175,15 @@ interface Props {
    * 占位气泡自动出现, 软删的行彻底从 list 消失).
    */
   onMessageAction?: (msg: ChatMessageModel, action: MessageAction, ok: boolean) => void;
+  /**
+   * ★ [B9 · 2026-12-02] **`card_ref` → 事件的缓存**（会话级，含标题/摘要/状态）。
+   *
+   *   上下文里只有卡片 ID ⇒ ChatDetail 独立拉 `GET /assistant/events` 建表后透传；
+   *   命中渲染真卡片，未命中/未拉到 ⇒ 退回占位（老行为，逐字不变）。
+   */
+  cardRefMap?: CardRefMap | null;
+  /** ★ [B9] 点整张卡片（跳详情 / 会话）；不传 ⇒ 卡片不可点（纯展示）。 */
+  onCardRefClick?: (ev: CardRefEventLike) => void;
 }
 
 export function MessageList({
@@ -180,6 +191,8 @@ export function MessageList({
   streamingAssistantId,
   onMessageAction,
   stripImageUrls,
+  cardRefMap,
+  onCardRefClick,
 }: Props) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
@@ -249,6 +262,9 @@ export function MessageList({
               noticeKind={m.noticeKind}
               noticeLabel={m.noticeLabel}
               cardRef={m.cardRef}
+              // ★ [B9] 卡片真渲染所需的缓存 + 点击回调（会话级，由 ChatDetail 建）。
+              cardRefMap={cardRefMap}
+              onCardRefClick={onCardRefClick}
               quotedMessageId={m.quotedMessageId}
               quotedContent={m.quotedContent}
               phases={m.phases}

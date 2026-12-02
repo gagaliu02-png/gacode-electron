@@ -111,7 +111,6 @@ import { Tabs } from "../components/ui/Tabs";
 import {
   AlertTriangleIcon,
   BedtimeIcon,
-  BotIcon,
   CalendarIcon,
   CircleCheckIcon,
   CircleIcon,
@@ -125,6 +124,8 @@ import {
   SearchIcon,
   StockIcon,
 } from "../components/ui/Glyphs";
+// ★ [B9] 分类图标抽成单一真源 —— 聚合页与会话内卡片（CardRefBubble）**视觉同源**。
+import { CodySourceIcon } from "../components/cody/CodySourceIcon";
 
 // ───────────────────────────────────────────────────────────────────────────
 // 常量
@@ -835,42 +836,6 @@ function accentText(accent: "success" | "danger" | "brand"): string {
 // ───────────────────────────────────────────────────────────────────────────
 // 卡片图标
 // ───────────────────────────────────────────────────────────────────────────
-
-function CodySourceIcon({ source }: { source: string }) {
-  switch (source) {
-    case "schedule":
-      return <CalendarIcon size={20} className={accentIconClass(source)} />;
-    case "morning":
-    case "reply":
-    case "email":
-      return <DocumentIcon size={20} className={accentIconClass(source)} />;
-    case "cron":
-      return <CircleCheckIcon size={20} className={accentIconClass(source)} />;
-    case "cron_failed":
-      return (
-        <AlertTriangleIcon size={20} className={accentIconClass(source)} />
-      );
-    case "stock":
-      return <StockIcon size={20} className={accentIconClass(source)} />;
-    case "health_workout":
-      return <RunIcon size={20} className={accentIconClass(source)} />;
-    case "health_sleep":
-      return <BedtimeIcon size={20} className={accentIconClass(source)} />;
-    default:
-      return <BotIcon size={20} className={accentIconClass(source)} />;
-  }
-}
-
-function accentIconClass(source: string): string {
-  switch (cardAccent(source)) {
-    case "success":
-      return "text-success";
-    case "danger":
-      return "text-danger";
-    default:
-      return "text-brand";
-  }
-}
 
 /** tab 条的图标（按 B2 的 `CodyTabIcon` 分类）。 */
 function CodyTabIcon({ kind }: { kind: string }) {
