@@ -49,6 +49,10 @@ import { CallTreeCard, type CallTreeNode } from "./CallTreeCard";
 import { FileIcon } from "../ui/Glyphs";
 // ★ [T-288 · 2026-12-01] **机器回报信的渲染条**（按 notice_kind 选图标 / 显示服务端抬头）。
 import { MachineNoticeStrip } from "./MachineNoticeStrip";
+// ★ [B9 · 2026-12-02] 会话里「交给 Cody 的卡片」⇒ 按 `card_ref` 查缓存渲染**真卡片**。
+//   缓存与查表逻辑在 `lib/card-ref.ts`（零 import 纯逻辑，可单测）；视觉与聚合页同源。
+import { CardRefBubble } from "./CardRefBubble";
+import { resolveCardRef, type CardRefMap, type CardRefEventLike } from "../../lib/card-ref";
 // ★ 重构轮 R2-PC (T-12): 终态分类的**表现形态**归到 sse/ 那一套 ——
 //   `presentTerminal` 是**唯一**的「终态 ⇒ 端侧文案/语气/要不要撤正文」判据。
 // ★ RC-5: 「未收到服务端回复」的文案也取**共享层**那一份 (G-3: 一处真值) ——
@@ -197,6 +201,23 @@ export interface MessageBubbleProps {
    *   ⚠️ 判据顺序：**先于**系统注记（契约 §4.2）—— 卡片转交走 `agent_message`。
    */
   cardRef?: string | null;
+  /**
+   * ★ [B9 · 2026-12-02] **`card_ref` → 事件的缓存**（会话级，由 ChatDetail 维护）。
+   *
+   *   上下文里只有卡片 ID，卡片内容（标题/摘要/状态）不在消息里 ⇒
+   *   端侧独立拉一份 `GET /assistant/events`（与 Cody Today 聚合页同一份数据）
+   *   建这张表；命中就渲染**真卡片**，未命中退回占位。
+   *
+   *   ⚠️ 为 undefined/null（还没拉回来 / 拉失败）⇒ 全部走占位（老行为，逐字不变）。
+   */
+  cardRefMap?: CardRefMap | null;
+  /**
+   * ★ [B9] 点整张卡片（跳对应详情页 / 会话）。
+   *
+   *   不传 ⇒ 卡片不可点（纯展示）。安卓命中卡片后由 `CodyCardTarget.parse`
+   *   决定落点，PC 侧把决策交给上层（ChatDetail 有 navigate 能力）。
+   */
+  onCardRefClick?: (ev: CardRefEventLike) => void;
   /** chat-id-40: server metadata.quoted_message_id / quoted_content */
   quotedMessageId?: string | null;
   quotedContent?: string | null;
@@ -787,6 +808,8 @@ export function MessageBubble(props: MessageBubbleProps & { messageId: string })
     noticeKind,
     noticeLabel,
     cardRef,
+    cardRefMap,
+    onCardRefClick,
     ...rest
   } = props;
   // ★ [T-288 · 2026-12-01] **机器回报信的渲染决策**（契约 §4.2 的三条判据顺序）。
@@ -802,8 +825,32 @@ export function MessageBubble(props: MessageBubbleProps & { messageId: string })
   //
   //   ⚠️ 正文由**服务端**写 ⇒ 端侧只**显示**，**绝不本地合成**（契约 §4.2）。
   if (cardRef) {
-    // ★ [T-199] 「交给 Cody」转交的卡片 —— **占位**版（B3 批次会接真卡片内容）。
-    //   上下文里只有卡片 ID（用户明确要求）⇒ 这里只能显示 id。
+    // ★ [B9 · 2026-12-02] **真卡片渲染**（用户原话：「把 Cody Today 里的样式搬到
+    //   user 发的消息里，只不过真实的上下文其实只是任务 ID，不过前端渲染的时候
+    //   渲染的是完整的卡片内容」）。
+    //
+    //   上下文里只有卡片 ID ⇒ 端侧按 id 查 `GET /assistant/events` 的缓存
+    //   （`lib/card-ref.ts` 的 `buildCardRefMap` / `resolveCardRef`，会话级缓存由
+    //   `routes/ChatDetail.tsx` 维护并透传下来）。
+    //   · 命中 ⇒ 渲染完整卡片（`CardRefBubble`，与聚合页视觉同源）
+    //   · 未命中 ⇒ 保留**占位**（老行为，逐字不变）—— 缓存可能还没回来、
+    //     或那张卡已被删除 ⇒ 不能让这一行凭空消失。
+    const hit = cardRefMap ? resolveCardRef(cardRef, cardRefMap) : null;
+    if (hit) {
+      return (
+        <div className="flex justify-center" data-testid="cody-card-notice">
+          <div className="w-full max-w-[80%]">
+            <CardRefBubble
+              ev={hit}
+              onClick={
+                onCardRefClick ? () => onCardRefClick(hit) : undefined
+              }
+            />
+          </div>
+        </div>
+      );
+    }
+    // ★ [T-199] 占位版 —— 缓存未命中时的降级（与改动前逐字一致）。
     return (
       <div className="flex justify-center" data-testid="cody-card-notice">
         <div className="max-w-[80%] rounded-lg border border-border bg-bg-sunken/60 px-3 py-1.5 text-xs text-fg-muted">

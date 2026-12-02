@@ -93,7 +93,11 @@ import {
   type StreamState,
 } from "../lib/api";
 // ★ [B4 · PC 端补齐「我的 Cody」] 固定会话的标题判据 + 会话 id（深链兜底）。
-import { getCodySession } from "../lib/cody-api";
+import { getCodySession, listCodyEvents } from "../lib/cody-api";
+// ★ [B9 · 2026-12-02] 会话里「交给 Cody 的卡片」⇒ 按 `card_ref` 查缓存渲染真卡片。
+//   纯逻辑（建表/查表/分支判据）在 `lib/card-ref.ts`；卡片视觉与聚合页同源。
+import { buildCardRefMap, type CardRefEventLike } from "../lib/card-ref";
+import { parseCardTarget } from "../lib/cody-events";
 import { codySessionTitle } from "../lib/cody-session";
 import { useToast } from "../components/ui/Toast";
 import { useChatStream } from "../lib/chat-stream";
@@ -1475,6 +1479,68 @@ export function ChatDetail() {
     streamingTurnMeta,
     streamingTiming,
   ]);
+
+  /**
+   * ★ [B9 · 2026-12-02] **会话里「交给 Cody 的卡片」的渲染缓存**。
+   *
+   *   上下文只存卡片 ID（用户明确要求）⇒ 卡片内容（标题/摘要/状态）必须另行拉。
+   *   数据源与 Cody Today 聚合页**同一份**：`GET /assistant/events?scope=all&limit=50`。
+   *
+   *   ⚠️ **只在渲染用**，不进编辑上下文（安卓 `ChatDetailViewModel` 口径）。
+   *   ⚠️ **拉取失败静默** —— 缓存为空 ⇒ 全部走占位分支，与改动前逐字一致；
+   *      用户还没要求看卡片，不该因为辅助数据拉不到就弹错或让对话崩。
+   *   ⚠️ 会话级缓存：换会话 ⇒ queryKey 变 ⇒ 重拉（卡片会随时间变化，
+   *      全局永久缓存会显示过期卡片）。
+   *   ⚠️ 只在**确有 `card_ref` 行**时才拉 —— 用 `enabled` 控住，
+   *      避免每个会话都多打一次接口。
+   */
+  const hasCardRef = useMemo(
+    () => messages.some((m) => !!(m as { cardRef?: string | null }).cardRef),
+    [messages],
+  );
+  const cardRefQuery = useQuery({
+    queryKey: ["cody-events", "card-ref", chatId],
+    queryFn: () => listCodyEvents({ limit: 50, scope: "all" }),
+    enabled: !!chatId && hasCardRef,
+    staleTime: 60 * 1000,
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+  const cardRefMap = useMemo(
+    () => buildCardRefMap(cardRefQuery.data?.items ?? []),
+    [cardRefQuery.data],
+  );
+
+  /**
+   * ★ [B9] 点卡片 ⇒ 按 `action.value` 的意图跳转（与聚合页同一套判据）。
+   *
+   *   复用 `parseCardTarget()`（B2 落地，与安卓 `CodyCardTarget.parse` 逐字同款）：
+   *   · `session:<id>` → 跳那个会话
+   *   · `schedule:<id>` → 跳日程详情
+   *   · `detail:<type>` → 跳 Cody 详情页
+   *   · 其它 / 解析不出 → 不跳（卡片就是当前上下文，跳走反而丢上下文）
+   */
+  const handleCardRefClick = useCallback(
+    (ev: CardRefEventLike) => {
+      const target = parseCardTarget(ev);
+      switch (target.kind) {
+        case "session":
+          navigate(`/chat/${target.sessionId}`);
+          break;
+        case "schedule":
+          navigate(`/schedule/schedule/${target.scheduleId}`);
+          break;
+        case "detail":
+          navigate(`/cody-detail/${target.detailType}/${ev.id}`);
+          break;
+        default:
+          // handoff / approval / none：会话内不重复提供动作入口
+          // （动作属于 Cody Today 聚合页），这里保持不跳。
+          break;
+      }
+    },
+    [navigate],
+  );
 
   // ★ [2026-11-04 · gaga 拍板删除] 原 chat-id-19 的 `canRerun`:
   //   「不在流式 + 最后一条是 assistant」⇒ 每轮答完就把输入框右侧的发送键顶成 ↺ 重试键,
@@ -4363,6 +4429,9 @@ export function ChatDetail() {
             streamingAssistantId={streamingAssistantId}
             onMessageAction={handleMessageAction}
             stripImageUrls={userImageUrls}
+            // ★ [B9] 会话内「交给 Cody 的卡片」⇒ 真卡片渲染（与聚合页视觉同源）。
+            cardRefMap={cardRefMap}
+            onCardRefClick={handleCardRefClick}
           />
         )}
       </div>
