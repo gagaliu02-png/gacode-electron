@@ -42,6 +42,8 @@ import { Notifications } from "./routes/Notifications";
 import { Profile } from "./routes/Profile";
 import { ProfileEdit } from "./routes/ProfileEdit";
 import { IMBinding } from "./routes/IMBinding";
+// ★ [B6 · T-186-emailfd] 邮箱信源配置页 (安卓同款)。
+import { MailAccounts } from "./routes/MailAccounts";
 import { Settings } from "./routes/Settings";
 import { SettingsChangePassword } from "./routes/SettingsChangePassword";
 import { Browser } from "./routes/Browser";
@@ -310,6 +312,18 @@ export function App() {
                 element={
                   <Protected>
                     <IMBinding />
+                  </Protected>
+                }
+              />
+              {/* ★ [B6 · T-186-emailfd] 邮箱信源配置页 — 跟安卓同款。
+                  「做信源, 不做邮件客户端」: 绑邮箱 → 只接收新邮件并交给 AI 处理。
+                  ⚠️ 入口在「我的」页 (Profile.tsx) 里, 不占侧栏主菜单位
+                     —— 邮箱是低频配置项, 塞侧栏跟安卓不一致。 */}
+              <Route
+                path="/mail-accounts"
+                element={
+                  <Protected>
+                    <MailAccounts />
                   </Protected>
                 }
               />

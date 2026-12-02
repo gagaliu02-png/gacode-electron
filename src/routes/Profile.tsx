@@ -44,6 +44,9 @@ import {
   PackageOpenIcon,
 } from "../components/ui/Glyphs";
 import { recordDeletedDeliverables } from "../lib/deliverable-deleted-store";
+// ★ [B6 · T-186-emailfd] 邮箱域自己的信封图标 (不进全站共享的 Glyphs.tsx,
+//   理由见 src/components/mail/MailGlyphs.tsx 的文件头)。
+import { MailIcon } from "../components/mail/MailGlyphs";
 
 const GENDER_LABEL: Record<string, string> = {
   male: "男",
@@ -154,6 +157,15 @@ export function Profile() {
             title="IM 配对码"
             subtitle="去微信/元宝绑定本账号"
             onClick={() => navigate("/profile/im-binding")}
+          />
+          {/* ★ [B6 · T-186-emailfd] 邮箱信源配置 — 安卓 ProfileTab 同款
+              (安卓 `ProfileTab.kt:261` 的第三张卡, 顺序也一样: 交付中心 → IM 配对码 → 邮箱信源)。
+              副标题要说清「只交给 AI 处理」, 免得用户以为这儿能看邮件。 */}
+          <ProfileMenuItem
+            icon={<MailIcon className="w-5 h-5" />}
+            title="邮箱信源"
+            subtitle="绑定邮箱，新邮件交给 AI 处理"
+            onClick={() => navigate("/mail-accounts")}
           />
         </div>
 
