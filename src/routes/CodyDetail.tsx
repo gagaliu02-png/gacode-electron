@@ -33,7 +33,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
   getCodyBodyDetail,
@@ -49,6 +49,18 @@ import {
   hasDraftTarget,
   isFallbackDraft,
 } from "../lib/mail-draft-ui";
+// ★ [B11] 邮件详情页「发送」的纯逻辑（拆 id / 判据 / 拼 body / 失败文案）。
+import {
+  afterSendSuccess,
+  buildSendInput,
+  canSend,
+  mailSendErrorText,
+  parseMailEventId,
+  replySubject,
+} from "../lib/mail-send-ui";
+// ★ [B11] 发信 + 取单封正文（邮箱域已有实现，直接复用，不新造传输层）。
+import { fetchMailDetail, sendMail, type MailDetail } from "../lib/mail-api";
+import { describeMailApiError, mailErrorCode } from "../lib/mail-error";
 import { detailTitleFor } from "../lib/cody-events";
 import {
   bodyMetricList,
@@ -82,6 +94,8 @@ import {
 import { useHeaderTitle } from "../components/layout/AppShell";
 import { Button } from "../components/ui/Button";
 import { Badge } from "../components/ui/Badge";
+// ★ [B11] 发信不可撤回 ⇒ 发送前二次确认。
+import { ConfirmDialog } from "../components/ui/ConfirmDialog";
 import { useToast } from "../components/ui/Toast";
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -608,6 +622,19 @@ function BodyDetail({ eventId }: { eventId: string }) {
 // ───────────────────────────────────────────────────────────────────────────
 
 function EmailDetail({ eventId }: { eventId: string }) {
+  // ★ [B11] 卡片 id 形如 `ml:<accountId>:<uid>` ⇒ 拆出来才能取正文 / 发信。
+  const parts = useMemo(() => parseMailEventId(eventId), [eventId]);
+
+  // 单封正文（发件人 / 主题从这儿来；取不到也不阻塞发信 —— 由 UI 禁用按钮）。
+  const mailQuery = useQuery({
+    queryKey: ["cody-mail-detail", parts?.accountId ?? "", parts?.uid ?? 0],
+    queryFn: () => fetchMailDetail(parts!.accountId, parts!.uid),
+    enabled: parts !== null,
+    retry: false,
+    staleTime: 60_000,
+  });
+
+  // 日报（未读概览）—— 与正文互不影响。
   const query = useQuery({
     queryKey: ["cody-daily-brief"],
     queryFn: () => getCodyDailyBrief(),
@@ -615,31 +642,7 @@ function EmailDetail({ eventId }: { eventId: string }) {
     staleTime: 60_000,
   });
 
-  if (query.isLoading) {
-    return (
-      <CodyDetailContainer>
-        <CodyDetailSkeleton />
-      </CodyDetailContainer>
-    );
-  }
-
-  if (query.isError) {
-    return (
-      <CodyDetailContainer>
-        <CodyEmpty
-          title="加载失败"
-          subtitle="邮件信息暂时拿不到，请稍后重试。"
-          action={
-            <Button variant="outline" size="sm" onClick={() => void query.refetch()}>
-              重试
-            </Button>
-          }
-        />
-      </CodyDetailContainer>
-    );
-  }
-
-  const brief = query.data;
+  const mail: MailDetail | null = mailQuery.data ?? null;
 
   return (
     <CodyDetailContainer>
@@ -647,23 +650,53 @@ function EmailDetail({ eventId }: { eventId: string }) {
         title={detailTitleFor("email")}
         subtitle={eventId ? `卡片 ${eventId}` : null}
       />
-      <CodySection title="邮件">
-        <CodyRow label="未读邮件" value={String(brief?.mail?.unread ?? 0)} />
-        <CodyRow label="已绑定邮箱" value={String(brief?.mail?.accountCount ?? 0)} />
-        {brief?.mail?.failedAccounts ? (
-          <CodyRow
-            label="连接失败的邮箱"
-            value={<span className="text-danger">{brief.mail.failedAccounts}</span>}
-          />
-        ) : null}
-      </CodySection>
-      <CodyEmpty
-        title="这封邮件的正文还没有接上"
-        subtitle="服务端还没推这一封的正文（邮件信源仍在接入中）。等信源接上，这里会自动显示，不需要再改端侧。"
-      />
-      {/* ★ [B10] 回复区：让 Cody 起草 → 填进输入框 → **用户自己点发送**。
-          ⚠️ 本组件**不发信**（发送走邮箱账号的 send 通道，不在详情页职责内）。 */}
-      <MailReplyBox eventId={eventId} />
+
+      {/* 邮件正文 —— 取不到就给空态（不造 mock） */}
+      {mailQuery.isLoading ? (
+        <CodyDetailSkeleton />
+      ) : mail ? (
+        <CodySection title="邮件">
+          <CodyRow label="发件人" value={mail.from || "—"} />
+          <CodyRow label="主题" value={mail.subject || "（无主题）"} />
+          {mail.date ? <CodyRow label="时间" value={humanTime(mail.date)} /> : null}
+          <div className="mt-3 whitespace-pre-wrap break-words text-sm leading-relaxed text-fg">
+            {mail.bodyText || "（这封邮件没有正文）"}
+          </div>
+        </CodySection>
+      ) : (
+        <CodyEmpty
+          title="这封邮件的正文还没有取到"
+          subtitle={
+            parts
+              ? "正文暂时取不到（邮箱可能已断开）。可以先「测试连接」看看凭据是否还有效。"
+              : "这张卡的标识不是邮件卡（应为 ml:<账号>:<序号>），取不到正文。"
+          }
+          action={
+            parts ? (
+              <Button variant="outline" size="sm" onClick={() => void mailQuery.refetch()}>
+                重试
+              </Button>
+            ) : undefined
+          }
+        />
+      )}
+
+      {/* 未读概览（原日报数据，保留） */}
+      {query.isLoading ? null : query.isError ? null : (
+        <CodySection title="邮箱概览">
+          <CodyRow label="未读邮件" value={String(query.data?.mail?.unread ?? 0)} />
+          <CodyRow label="已绑定邮箱" value={String(query.data?.mail?.accountCount ?? 0)} />
+          {query.data?.mail?.failedAccounts ? (
+            <CodyRow
+              label="连接失败的邮箱"
+              value={<span className="text-danger">{query.data.mail.failedAccounts}</span>}
+            />
+          ) : null}
+        </CodySection>
+      )}
+
+      {/* ★ [B11] 回复区：让 Cody 起草 → 用户可改 → **点发送真正寄出**。 */}
+      <MailReplyBox eventId={eventId} mail={mail} />
     </CodyDetailContainer>
   );
 }
@@ -685,18 +718,35 @@ function EmailDetail({ eventId }: { eventId: string }) {
 //   现在调 `POST /assistant/mail-draft` ⇒ 服务端保证**永远有 draft**
 //   （LLM 不可用时给模板兜底 + `fallback=true`，端上提示「这是模板，请自己改」）。
 // ───────────────────────────────────────────────────────────────────────────
-function MailReplyBox({ eventId }: { eventId: string }) {
+function MailReplyBox({ eventId, mail }: { eventId: string; mail: MailDetail | null }) {
   const { toast } = useToast();
+  const navigate = useNavigate();
   /** 回复正文（**用户可改**；Cody 起草的结果只是初始值）。 */
   const [replyText, setReplyText] = useState("");
   /** 可选意图（「婉拒」「约周三下午」）—— 不填也能起草。 */
   const [intent, setIntent] = useState("");
   const [drafting, setDrafting] = useState(false);
+  /** ★ [B11] 发信进行中（防连点重复寄信）。 */
+  const [sending, setSending] = useState(false);
+  /** ★ [B11] 发送前二次确认（发出去不可撤回）。 */
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  /** ★ [B11] 发送失败的结构化提示（带「去邮箱配置」引导）。 */
+  const [sendError, setSendError] = useState<{ text: string; action: { label: string; to: string } | null } | null>(null);
   /** true = 服务端给的是模板草稿（LLM 不可用）。 */
   const [fallback, setFallback] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  /** ★ [B11] 已发送成功 ⇒ 锁定回复区（防重复寄信）。 */
+  const [sent, setSent] = useState(false);
 
+  const parts = useMemo(() => parseMailEventId(eventId), [eventId]);
   const canDraft = hasDraftTarget({ eventId });
+
+  /** 收件人 = 原邮件的发件人（回复就是回给发件人）。 */
+  const recipient = mail?.from ?? "";
+  const subject = replySubject(mail?.subject);
+
+  /** ★ [B11] 能不能发：id 可拆 + 收件人可用 + 正文非空（纯逻辑判据）。 */
+  const sendable = canSend({ eventId, to: recipient, reply: replyText });
 
   const handleDraft = useCallback(async () => {
     if (drafting) return;
@@ -725,6 +775,8 @@ function MailReplyBox({ eventId }: { eventId: string }) {
       // ★ 覆盖语义（与安卓一致）：再来一次 = 重新生成，直接替换。
       setReplyText(text);
       setFallback(isFallbackDraft(result));
+      setSent(false);
+      setSendError(null);
       toast({ title: "草稿已填进回复框，可自行修改", variant: "success" });
     } catch (err) {
       const msg = err instanceof Error && err.message ? err.message : "";
@@ -735,6 +787,77 @@ function MailReplyBox({ eventId }: { eventId: string }) {
     }
   }, [canDraft, drafting, eventId, intent, toast]);
 
+  /**
+   * ★ [B11] 真正发信。
+   *
+   * ## 为什么发送放在详情页（而不是「去邮箱里点发送」）
+   *   用户原话：「把要回复的内容自动放到回复框里，**在点发送就可以回复了**。」
+   *   ⇒ 发送必须是这里的显式动作。
+   *
+   * ## 两种失败形态都要处理
+   *   ① 业务失败：服务端回 **HTTP 200 + `success:false`**（授权码错 / 收件人被拒 / 限流 / 没开发信权限）
+   *   ② 传输层失败：`mailFetch` 抛 `MailApiError`（401 / schema 400 / 网络）
+   *   ⇒ 两者都收敛成语义化文案（`mailSendErrorText`），且「没权限」时给**去配置页**的入口。
+   */
+  const handleSend = useCallback(async () => {
+    if (sending) return;
+    if (!sendable) return;
+    // ⚠️ 不用 `parts!` —— 判据与使用**同源**（都来自 `parseMailEventId`），
+    //    但还是显式再确认一次：非空断言一旦将来漂了就是运行期崩溃，
+    //    而这里失败只是「发不出去」，代价小得多。
+    if (!parts) {
+      const info = { text: "这张卡不是邮件卡，发不了信。", action: null };
+      setSendError(info);
+      toast({ title: "发送失败", description: info.text, variant: "danger" });
+      return;
+    }
+    setSending(true);
+    setSendError(null);
+    setErrorText(null);
+    try {
+      const body = buildSendInput({ to: recipient, reply: replyText, subject });
+      // ⚠️ 服务端 schema 只有 to / cc / subject / text（`additionalProperties:false`）
+      //   ⇒ **不传 inReplyTo / from**（传了直接 400；发件人恒为账号自己）。
+      const result = await sendMail(parts.accountId, {
+        to: body.to,
+        text: body.text,
+        ...(body.subject ? { subject: body.subject } : {}),
+      });
+
+      if (!result.success) {
+        // 业务失败：HTTP 200 但没发出去 ⇒ **不能说「已发送」**。
+        const info = mailSendErrorText(result.code, result.hint || result.message, result.category);
+        setSendError(info);
+        toast({ title: "发送失败", description: info.text, variant: "danger" });
+        return;
+      }
+
+      // 真的发出去了。
+      const after = afterSendSuccess();
+      setReplyText(after.reply);
+      setSent(true);
+      setConfirmOpen(false);
+      toast({ title: after.notice, variant: "success" });
+    } catch (err) {
+      // 传输层失败：能拿到 code 就按 code 给文案，拿不到按服务端原文。
+      const code = mailErrorCode(err);
+      const fallbackInfo = describeMailApiError(err, {
+        title: "发送失败",
+        description: "请稍后再试。",
+        tone: "danger",
+      });
+      const info = mailSendErrorText(
+        code,
+        code ? fallbackInfo.description : err instanceof Error ? err.message : null,
+        null,
+      );
+      setSendError(info);
+      toast({ title: "发送失败", description: info.text, variant: "danger" });
+    } finally {
+      setSending(false);
+    }
+  }, [sending, sendable, recipient, replyText, subject, parts, toast]);
+
   return (
     <CodySection title="回复">
       {/* 模板兜底提示（服务端 LLM 不可用时） */}
@@ -744,6 +867,32 @@ function MailReplyBox({ eventId }: { eventId: string }) {
         </p>
       ) : null}
       {errorText ? <p className="mb-2 text-xs text-danger">{errorText}</p> : null}
+
+      {/* 发信失败提示 —— 带「去邮箱配置」引导（权限未开时用户不知道去哪） */}
+      {sendError ? (
+        <div className="mb-2 rounded-md border border-danger/40 bg-danger-soft/20 px-3 py-2">
+          <p className="m-0 text-xs text-danger">{sendError.text}</p>
+          {sendError.action ? (
+            <button
+              type="button"
+              onClick={() => navigate(sendError.action!.to)}
+              className="mt-1 text-xs font-medium text-brand underline-offset-2 hover:underline"
+            >
+              {sendError.action.label}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* 收件人（取不到就明说 + 禁用发送，绝不发到空地址） */}
+      <p className="mb-2 text-xs text-fg-muted">
+        收件人：
+        {recipient ? (
+          <span className="text-fg">{recipient}</span>
+        ) : (
+          <span className="text-danger">取不到收件人地址，暂时不能发送</span>
+        )}
+      </p>
 
       {/* 可选意图 —— 一句就够（不强制；留空则按原邮件内容自行得体回复） */}
       <input
@@ -758,29 +907,60 @@ function MailReplyBox({ eventId }: { eventId: string }) {
 
       <textarea
         value={replyText}
-        onChange={(e) => setReplyText(e.target.value)}
+        onChange={(e) => {
+          setReplyText(e.target.value);
+          // 用户改了内容 ⇒ 允许再发（之前发过的那封已经寄出，这是新的一封）
+          if (sent) setSent(false);
+        }}
         rows={6}
         placeholder="写点什么，或点下面的「让 Cody 帮我回」自动生成草稿…"
         className="w-full rounded-md border border-border bg-bg-base px-3 py-2 text-sm text-fg placeholder:text-fg-muted focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring resize-y"
         aria-label="回复正文"
       />
 
-      <div className="mt-3 flex items-center gap-3">
+      <div className="mt-3 flex flex-wrap items-center gap-3">
+        {/* 次按钮：让 Cody 起草 */}
         <Button
-          variant="default"
+          variant="outline"
           size="sm"
           loading={drafting}
-          disabled={drafting || !canDraft}
+          disabled={drafting || !canDraft || sending}
           onClick={() => void handleDraft()}
         >
           {drafting ? "Cody 起草中…" : "让 Cody 帮我回"}
         </Button>
-        {/* ⚠️ 发送按钮**本组件不做**（发信走邮箱账号 send 通道，不在详情页职责内）。
-            这里只把「这是草稿」说清楚，避免用户以为已经发出去了。 */}
+
+        {/* ★ [B11] 主按钮：发送（不可撤回 ⇒ 先二次确认） */}
+        <Button
+          variant="default"
+          size="sm"
+          loading={sending}
+          disabled={sending || !sendable || sent}
+          onClick={() => setConfirmOpen(true)}
+        >
+          {sending ? "发送中…" : sent ? "已发送" : "发送"}
+        </Button>
+
         <span className="text-xs text-fg-muted">
-          草稿不会自动发送 —— 复制或到邮箱里点发送才会真正寄出。
+          {sent
+            ? "已寄出。改了内容可以再发一封。"
+            : "点「发送」才会真正寄出；草稿不会自动发送。"}
         </span>
       </div>
+
+      {/* 发送前二次确认 —— 发出去不可撤回 */}
+      {confirmOpen ? (
+        <ConfirmDialog
+          title="发送这封回信？"
+          message={`发送后不可撤回。收件人：${recipient || "（未知）"}`}
+          confirmLabel="发送"
+          cancelLabel="再改改"
+          confirmVariant="default"
+          loading={sending}
+          onCancel={() => setConfirmOpen(false)}
+          onConfirm={() => void handleSend()}
+        />
+      ) : null}
     </CodySection>
   );
 }
