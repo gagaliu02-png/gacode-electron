@@ -233,19 +233,27 @@ export interface CodyHealthListData {
  *   按 kind 逐个读（详情页是 B5 批次的事）。
  */
 export interface CodyHealthRecord {
-  id?: string;
-  kind?: string;
+  /** 主键（小米手环的 `workout_id` / `sleep_id`）。 */
   sourceKey?: string;
-  provider?: string;
-  measuredAt?: string | null;
+  /** `yyyy-MM-dd`（无则 null）。 */
+  day?: string | null;
+  /** 原始 payload（**snake_case**；字段集随 kind 变）。 */
+  data?: Record<string, unknown>;
+  /** 入库时间（ISO）。 */
+  ingestedAt?: string | null;
   [key: string]: unknown;
 }
 
 /** `GET /assistant/stock/holdings` 的 `data`（股票持仓快照）。 */
 export interface CodyStockSnapshot {
+  /** 持仓明细（⚠️ 服务端键名是 **`items`**，不是 `holdings`）。 */
+  items?: Array<Record<string, unknown>>;
+  /** 数据时刻（live ⇒ 行情时刻；否则文件修改时刻）。 */
+  asOf?: string | null;
   /** 数据陈旧（源是 holdings.json，端上要标注陈旧）。 */
   stale?: boolean;
-  holdings?: Array<Record<string, unknown>>;
+  /** 是否取到实时行情（live=true ⇒ 一定不陈旧）。 */
+  live?: boolean;
   [key: string]: unknown;
 }
 
@@ -263,9 +271,18 @@ export interface CodyBodyDetail {
 
 /** `GET /assistant/daily-brief` 的 `data`（日报：未读邮件 / 今日待办 / 天气）。 */
 export interface CodyDailyBrief {
-  mail?: { unread?: number } | null;
-  today?: { total?: number } | null;
-  weather?: { mock?: boolean; [key: string]: unknown } | null;
+  generatedAt?: string;
+  mail?: { unread?: number; accountCount?: number; failedAccounts?: number } | null;
+  today?: { total?: number; items?: unknown[] } | null;
+  weather?: {
+    mock?: boolean;
+    city?: string;
+    condition?: string;
+    tempMin?: number | null;
+    tempMax?: number | null;
+    available?: boolean;
+    note?: string;
+  } | null;
   [key: string]: unknown;
 }
 
@@ -493,16 +510,15 @@ export function getCodyBodyDetail(sourceKey: string): Promise<CodyBodyDetail> {
  * ⚠️ 失败（已过期 / 不是自己的 / 上游已无）⇒ **HTTP 404** + `error.details.reason`。
  *   端上**优先用服务端自己的 message**，老服务端没给 `details` 才按 HTTP 码兜底。
  *
- * ⚠️ **走 Cody 域传输层**（`codyFetch`）而不是 `request<T>()` ——
- *   `request` 会把 `error.details` 整个丢掉 ⇒ 拿不到 `reason` ⇒ 四类审批失败
- *   分不开。详见文件头「例外」段。
- *
  * @param scope 端侧**不暴露** `once`（用户点「批准」应该是可预期的范围，多给选项只会让人犹豫）。
  */
 export function approveCodyApproval(
   pendingId: string,
   scope?: "session" | "once",
 ): Promise<CodyApprovalResult> {
+  // ⚠️ 走 Cody 域传输层（`codyFetch`）而不是 `request<T>()` ——
+  //   `request` 会把 `error.details` 整个丢掉 ⇒ 拿不到 `reason` ⇒ 四类审批失败
+  //   分不开（契约 §5.1 要求能区分「过期 / 不是你的 / 已不存在 / 上游故障」）。
   return codyFetch<CodyApprovalResult>(
     `/assistant/approvals/${enc(pendingId)}/approve`,
     {
@@ -512,10 +528,11 @@ export function approveCodyApproval(
   );
 }
 
-/** 拒绝一次工具调用（同上，走 Cody 域传输层以保住 `details.reason`）。 */
+/** 拒绝一次工具调用。 */
 export function rejectCodyApproval(
   pendingId: string,
 ): Promise<CodyApprovalResult> {
+  // ⚠️ 同上：走 `codyFetch` 以保住 `error.details.reason`。
   return codyFetch<CodyApprovalResult>(
     `/assistant/approvals/${enc(pendingId)}/reject`,
     { method: "POST", body: JSON.stringify({}) },

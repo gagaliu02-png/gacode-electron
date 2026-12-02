@@ -139,6 +139,11 @@ function resolveTitle(pathname: string): string {
   if (pathname === "/settings") return "设置";
   if (pathname === "/settings/change-password") return "修改密码";
   if (pathname === "/browser") return "浏览器";
+  // ★ [B5 · 2026-12-02] Cody 卡片详情页 —— 标题按 detailType 动态定
+  //   （邮件/晨报/股票/运动健康/睡眠/体脂）。
+  //   ⚠️ 这里给的是**兜底名**；页面自己会用 `useHeaderTitle()` 覆写成更准的标题
+  //   （如「睡了 5 小时 14 分」），覆写优先于这里的路由派生值。
+  if (pathname.startsWith("/cody-detail")) return "Cody 详情";
   // ★ [P4/P7 · 2026-11-12] 端侧执行页（抽屉「浏览器」下面那个）。
   if (pathname === "/my-computer") return "我的电脑";
   return "Gacode";

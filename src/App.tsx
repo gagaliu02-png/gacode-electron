@@ -46,6 +46,9 @@ import { ProfileEdit } from "./routes/ProfileEdit";
 import { IMBinding } from "./routes/IMBinding";
 // ★ [B6 · T-186-emailfd] 邮箱信源配置页 (安卓同款)。
 import { MailAccounts } from "./routes/MailAccounts";
+// ★ [B5 · 2026-12-02] Cody 卡片详情页（邮件/晨报/股票/运动健康/睡眠/体脂）——
+//   由 Cody Today 聚合页的卡片点击跳进来；六个详情类型共用一条路由（detailType 决定渲染哪页）。
+import { CodyDetail } from "./routes/CodyDetail";
 import { Settings } from "./routes/Settings";
 import { SettingsChangePassword } from "./routes/SettingsChangePassword";
 import { Browser } from "./routes/Browser";
@@ -339,6 +342,17 @@ export function App() {
                 element={
                   <Protected>
                     <MailAccounts />
+                  </Protected>
+                }
+              />
+              {/* ★ [B5 · 2026-12-02] Cody 卡片详情页 —— 六个详情类型共用一条路由
+                  （detailType = email|morning|stock|health_workout|health_sleep|body）。
+                  由 Cody Today 聚合页的卡片点击跳进来。 */}
+              <Route
+                path="/cody-detail/:detailType/:eventId"
+                element={
+                  <Protected>
+                    <CodyDetail />
                   </Protected>
                 }
               />

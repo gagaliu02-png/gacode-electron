@@ -26,13 +26,16 @@ const repoSrc = (p) => readFileSync(join(REPO, p), "utf8");
 const dir = makeTmpDir("verify-cody-api");
 
 // ⚠️ `cody-api.ts` 的运行时依赖链：api.ts → notifications / rich-events /
-//   client-capabilities / sse-turn-identity / auth-refresh。
+//   client-capabilities / sse-turn-identity / auth-refresh / machine-notice；
+//   另 cody-api.ts 自己还引 cody-http（审批端点走域内传输层）。
 //   照 `scripts/lib/schedule-loader.mjs` 的 `loadScheduleModules` 那套写法铺开。
 writeModule(dir, "notifications", repoSrc("src/lib/notifications.ts"));
 writeModule(dir, "rich-events", repoSrc("src/lib/rich-events.ts"));
 writeModule(dir, "client-capabilities", repoSrc("src/lib/client-capabilities.ts"));
 writeModule(dir, "turn-identity", repoSrc("src/lib/sse/turn-identity.ts"));
 writeModule(dir, "auth-refresh", repoSrc("src/lib/auth-refresh.ts"));
+// T-288 (B1) 起 api.ts 会 import machine-notice（notice_kind / notice_label / card_ref 判据）。
+writeModule(dir, "machine-notice", repoSrc("src/lib/machine-notice.ts"));
 
 const apiUrl = writeModule(dir, "api", repoSrc("src/lib/api.ts"), {
   rewriteImports: [
@@ -41,16 +44,13 @@ const apiUrl = writeModule(dir, "api", repoSrc("src/lib/api.ts"), {
     ["client-capabilities", "./client-capabilities.mjs"],
     ["sse/turn-identity", "./turn-identity.mjs"],
     ["auth-refresh", "./auth-refresh.mjs"],
+    ["machine-notice", "./machine-notice.mjs"],
   ],
 });
 const { API_BASE } = await import(apiUrl);
 
-// ★ [B3 · 2026-12-02] Cody 域传输层 —— 只有**审批端点**走它。
-//   原因：`api.ts` 的 `request<T>()` 抛错时把 `error.details` 整个丢掉
-//   ⇒ 拿不到服务端给的 `reason` ⇒ 契约 §5.1 要求的「审批失败区分四类原因」
-//   分不开（详见 `src/lib/cody-http.ts` 文件头）。
-//   ⚠️ 它 import 了 `api` + `client-capabilities` ⇒ 两边都要 rewrite。
-writeModule(dir, "cody-http", repoSrc("src/lib/cody-http.ts"), {
+// cody-http.ts（审批端点的域内传输层）—— 依赖 api.ts + client-capabilities。
+const codyHttpUrl = writeModule(dir, "cody-http", repoSrc("src/lib/cody-http.ts"), {
   rewriteImports: [
     ["api", "./api.mjs"],
     ["client-capabilities", "./client-capabilities.mjs"],

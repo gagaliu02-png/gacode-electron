@@ -190,11 +190,6 @@ export interface ApplyEventsInput {
  *      ⇒ 用户报「邮件卡片没推出来」）。
  *
  * 排序：`createdAt` 倒序（新上旧下）。
- *
- * ⚠️ **泛型**：返回类型跟着入参走（`T[]` 而不是 `CodyEventLike[]`）——
- *   这样调用方传 `CodyEvent`（`kind` 是字面量联合 `"card" | "reply"`）
- *   拿回去的仍是 `CodyEvent` ⇒ 不必在调用点做一次类型断言。
- *   ⚠️ 只影响类型，运行时行为逐字不变。
  */
 export function applyEvents<T extends CodyEventLike>(
   events: readonly T[],
