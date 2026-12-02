@@ -113,10 +113,20 @@ test("GC-CODED-G3 · 股票涨跌用红/绿，不用品牌橙", () => {
     /r\.rising \? "text-danger" : "text-success"/,
     "股票涨跌配色必须是 涨=红(text-danger) / 跌=绿(text-success)",
   );
-  // ⛔ 不能用 brand 当涨跌色
+
+  // ⛔ 不能用 brand 当涨跌色。
+  //
+  // ⚠️ 断言**只扫股票那一段**（`StockDetail` 组件体内），不是全文件 ——
+  //    全文件扫会把「去邮箱配置」这类**链接强调色**也误判成涨跌色
+  //    （B11 加的发信失败引导链接就是 `text-brand`，它跟涨跌毫无关系）。
+  //    护栏要守的是「涨跌语义不许用品牌橙」，不是「整个文件不许出现 text-brand」。
+  const stockStart = route.indexOf("function StockDetail");
+  assert.ok(stockStart >= 0, "找不到 StockDetail 组件（护栏失效，请更新本断言）");
+  const stockEnd = route.indexOf("function ", stockStart + 10);
+  const stockBody = route.slice(stockStart, stockEnd > 0 ? stockEnd : undefined);
   assert.ok(
-    !/text-brand/.test(route),
-    "详情页不许用 text-brand 当涨跌/成功色（品牌橙 ≠ 涨跌色）",
+    !/text-brand/.test(stockBody),
+    "股票详情里不许用 text-brand 当涨跌/成功色（品牌橙 ≠ 涨跌色）",
   );
 });
 
