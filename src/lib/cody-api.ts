@@ -53,6 +53,16 @@
 //   v2 响应解包（`{ok,data}` → `data`）。
 import { request } from "./api";
 
+// ★ **例外：审批端点走 Cody 域自己的传输层**（`cody-http.ts`）。
+//   原因只有一个 —— `request<T>()` 抛错时把 `error.details` **整个丢掉**
+//   （api.ts:213-219 `throw new Error(msg)`，且 `V2Response.error` 类型里
+//   连 `details` 字段都没有）⇒ 拿不到服务端给的 `reason`。
+//   而契约 `docs/design/machine-notice-render-contract-2026-12-01.md` §5.1 要求
+//   **审批失败必须区分四类原因**（过期 / 不是你的 / 已不存在 / 上游故障），
+//   判据就是 `error.details.reason`（服务端 assistant.routes.js:406-418）。
+//   ⇒ 只有这两个端点走 `codyFetch`（同 `schedule-http.ts` / `mail-http.ts` 的域内做法）。
+import { codyFetch } from "./cody-http";
+
 // ───────────────────────────────────────────────────────────────────────────
 // 类型 —— CodyEvent（契约 `events.schema.json` 逐字对应）
 // ───────────────────────────────────────────────────────────────────────────
@@ -483,13 +493,17 @@ export function getCodyBodyDetail(sourceKey: string): Promise<CodyBodyDetail> {
  * ⚠️ 失败（已过期 / 不是自己的 / 上游已无）⇒ **HTTP 404** + `error.details.reason`。
  *   端上**优先用服务端自己的 message**，老服务端没给 `details` 才按 HTTP 码兜底。
  *
+ * ⚠️ **走 Cody 域传输层**（`codyFetch`）而不是 `request<T>()` ——
+ *   `request` 会把 `error.details` 整个丢掉 ⇒ 拿不到 `reason` ⇒ 四类审批失败
+ *   分不开。详见文件头「例外」段。
+ *
  * @param scope 端侧**不暴露** `once`（用户点「批准」应该是可预期的范围，多给选项只会让人犹豫）。
  */
 export function approveCodyApproval(
   pendingId: string,
   scope?: "session" | "once",
 ): Promise<CodyApprovalResult> {
-  return request<CodyApprovalResult>(
+  return codyFetch<CodyApprovalResult>(
     `/assistant/approvals/${enc(pendingId)}/approve`,
     {
       method: "POST",
@@ -498,11 +512,11 @@ export function approveCodyApproval(
   );
 }
 
-/** 拒绝一次工具调用。 */
+/** 拒绝一次工具调用（同上，走 Cody 域传输层以保住 `details.reason`）。 */
 export function rejectCodyApproval(
   pendingId: string,
 ): Promise<CodyApprovalResult> {
-  return request<CodyApprovalResult>(
+  return codyFetch<CodyApprovalResult>(
     `/assistant/approvals/${enc(pendingId)}/reject`,
     { method: "POST", body: JSON.stringify({}) },
   );

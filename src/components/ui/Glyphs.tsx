@@ -2828,3 +2828,156 @@ export function CalendarDaysIcon({ className, size = 20, strokeWidth = 2 }: Glyp
   );
 }
 
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ★ [B3 · 2026-12-02] Cody Today 聚合页需要的图标
+//
+//   安卓那边用 Material Icons（Outlined 系列）；PC 不引 lucide-react
+//   （AGENTS.md 红线：不许动 package.json）⇒ 这里手写 path。
+//   path 逐字取自 lucide v0.407.0 `dist/esm/icons/<name>.js`。
+// ═══════════════════════════════════════════════════════════════════════════
+
+/**
+ * lucide `file-text` — 20×20 / sw2
+ *
+ * Cody Today 的「晨报」「会话回复」「邮箱」三类卡的图标
+ * （安卓 `Icons.Outlined.Description` / `Icons.Filled.Email` 归到文档类）。
+ * path: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" +
+ *   "M14 2v4a2 2 0 0 0 2 2h4" + "M10 9H8" + "M16 13H8" + "M16 17H8"。
+ */
+export function DocumentIcon({ className, size = 20, strokeWidth = 2 }: GlyphProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+      <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+      <path d="M10 9H8" />
+      <path d="M16 13H8" />
+      <path d="M16 17H8" />
+    </svg>
+  );
+}
+
+/**
+ * lucide `mail` — 20×20 / sw2
+ *
+ * Cody Today 的「邮箱」tab 图标（安卓 `Icons.Filled.Email`）。
+ * path: rect(2,4,20,16,rx2) + "m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"。
+ */
+export function MailIcon({ className, size = 20, strokeWidth = 2 }: GlyphProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <rect width="20" height="16" x="2" y="4" rx="2" />
+      <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
+    </svg>
+  );
+}
+
+/**
+ * lucide `trending-up` — 20×20 / sw2
+ *
+ * Cody Today 的「股票」tab / 股票卡图标
+ * （安卓 `Icons.Outlined.ShowChart`）。
+ * path: "M22 7 13.5 15.5 8.5 10.5 2 17" + "M16 7h6v6"。
+ */
+export function StockIcon({ className, size = 20, strokeWidth = 2 }: GlyphProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <path d="M22 7 13.5 15.5 8.5 10.5 2 17" />
+      <path d="M16 7h6v6" />
+    </svg>
+  );
+}
+
+/**
+ * lucide `footprints` — 20×20 / sw2
+ *
+ * Cody Today 的「运动」tab / 运动卡图标
+ * （安卓 `Icons.Outlined.DirectionsRun`）。
+ * path: "M4 16v-2.38C4 11.5 2.97 10.5 3 8c.03-2.72 1.49-6 4.5-6C9.37 2 10 3.8 10 5.5c0 3.11-2 5.66-2 8.68V16a2 2 0 1 1-4 0Z" +
+ *   "M20 20v-2.38c0-2.12 1.03-3.12 1-5.62-.03-2.72-1.49-6-4.5-6C14.63 6 14 7.8 14 9.5c0 3.11 2 5.66 2 8.68V20a2 2 0 1 0 4 0Z" +
+ *   "M16 17h4" + "M4 13h4"。
+ */
+export function RunIcon({ className, size = 20, strokeWidth = 2 }: GlyphProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <path d="M4 16v-2.38C4 11.5 2.97 10.5 3 8c.03-2.72 1.49-6 4.5-6C9.37 2 10 3.8 10 5.5c0 3.11-2 5.66-2 8.68V16a2 2 0 0 1-4 0Z" />
+      <path d="M20 20v-2.38c0-2.12 1.03-3.12 1-5.62-.03-2.72-1.49-6-4.5-6C14.63 6 14 7.8 14 9.5c0 3.11 2 5.66 2 8.68V20a2 2 0 0 0 4 0Z" />
+      <path d="M16 17h4" />
+      <path d="M4 13h4" />
+    </svg>
+  );
+}
+
+/**
+ * lucide `bed` — 20×20 / sw2
+ *
+ * Cody Today 的「睡眠」tab / 睡眠卡图标
+ * （安卓 `Icons.Outlined.Bedtime`）。
+ * path: "M2 4v16" + "M2 8h18a2 2 0 0 1 2 2v10" +
+ *   "M4 12h6v4h8" + "M10 12v-2a2 2 0 0 0-2-2H4"。
+ */
+export function BedtimeIcon({ className, size = 20, strokeWidth = 2 }: GlyphProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <path d="M2 4v16" />
+      <path d="M2 8h18a2 2 0 0 1 2 2v10" />
+      <path d="M4 12h6v4h8" />
+      <path d="M10 12v-2a2 2 0 0 0-2-2H4" />
+    </svg>
+  );
+}
