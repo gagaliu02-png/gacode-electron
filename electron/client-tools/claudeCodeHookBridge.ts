@@ -73,8 +73,12 @@ export const CC_TOOL_BODY_LIMIT = 64 * 1024;
 export interface HookBridgeOptions {
   /** gaclaw 侧转发端点（服务间）。 */
   endpoint: string;
-  /** 转发时带的凭证（设备通道的 Bearer / admin token）。 */
-  authorization?: string | null;
+  /**
+   * 转发时带的凭证（设备通道的 Bearer / admin token）。
+   * ★ [T-294] 支持函数形式：**每次转发**重新求值 —— 桥在进程生命周期内常驻，
+   *   access token 会刷新/切换，起桥时快照一份会永久用旧 token（转发 401）。
+   */
+  authorization?: string | null | (() => string | null);
   /** 额外的头。 */
   extraHeaders?: Record<string, string>;
   /** 注入 fetch（测试用）。 */
@@ -192,7 +196,11 @@ export function startHookBridge(opts: HookBridgeOptions): Promise<HookBridgeHand
             'content-type': 'application/json',
             ...(opts.extraHeaders || {}),
           };
-          if (opts.authorization) headers.authorization = opts.authorization;
+          // ★ [T-294] 每次请求重新求值 —— 函数是动态 token 源，字符串是兼容旧调用方的静态值。
+          const authorization = typeof opts.authorization === 'function'
+            ? opts.authorization()
+            : opts.authorization;
+          if (authorization) headers.authorization = authorization;
 
           // ★ Claude Code hook 原生字段是 `hook_event_name` / `tool_name`；
           //   unified-api `/devices/permission-request` 的 schema 要 `eventName` / `toolName`。

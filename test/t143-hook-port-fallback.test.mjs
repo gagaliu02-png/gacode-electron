@@ -24,6 +24,13 @@ test('T143-2 · 换端口后把已装的 hook URL 改写成新端口', () => {
   assert.ok(/const url = hookUrl\(h\.port, h\.token\)/.test(svc), '★ 新 URL 要带新端口与 token');
 });
 
+test('T294-1 · service 传函数形式的 authorization（每次转发动态取 token）', () => {
+  assert.ok(/authorization: \(\) => \{[\s\S]{0,200}deviceClient\.getAccessToken\(\)/.test(svc),
+    '★ ensureStarted 不能再快照 token：必须传函数，桥每次转发重新求值');
+  assert.ok(!/\)\(\),\n\s*context:/.test(svc),
+    '★ 禁止 IIFE 把 token 固化成字符串');
+});
+
 test('T143-3 · MCP launcher 动态读 hook URL ⇒ 端口变了自动跟上', () => {
   const mcp = readFileSync(join(REPO, 'electron/client-tools/gaclawMcpSetup.ts'), 'utf8');
   assert.ok(mcp.includes("path.join(os.homedir(), '.claude', 'settings.json')"),

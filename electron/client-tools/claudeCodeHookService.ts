@@ -97,10 +97,12 @@ export async function ensureStarted(): Promise<HookBridgeHandle> {
     const installed = installedEndpoint();
     const base: HookBridgeOptions = {
       endpoint: `${apiBase()}/devices/permission-request`,
-      authorization: (() => {
+      // ★ [T-294] 动态取当前 token —— 桥常驻，token 会刷新/切换（生产 TTL 24h）；
+      //   起桥时快照一份 ⇒ 过期后每次转发都 401，hook 静默失效。传函数每次转发重新求值。
+      authorization: () => {
         const t = deviceClient.getAccessToken();
         return t ? `Bearer ${t}` : null;
-      })(),
+      },
       context: {
         // deviceId 由 unified-api 从 body / X-Device-Id 读，但**显式给出更可靠**
         // （deviceClient 在 token 变化时会重注册，deviceId 不变）。

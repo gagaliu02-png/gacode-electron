@@ -157,6 +157,28 @@ test('GC-HB-3b · ★ Claude Code 原生字段归一化：hook_event_name/tool_n
   }
 });
 
+test('GC-HB-3c · ★ T-294：authorization 传函数 ⇒ 每次转发重新求值（token 刷新不过期）', async () => {
+  const up = fakeUpstream(200, { hookResponse: { ok: 1 } });
+  let token = 'OLD';
+  const h = await startHookBridge({
+    endpoint: 'http://gaclaw.invalid/req',
+    fetchImpl: up,
+    authorization: () => (token ? `Bearer ${token}` : null),
+  });
+  try {
+    await callBridge(h.port, { token: h.token, body: { tool_name: 'Bash' } });
+    assert.strictEqual(up.calls[0].init.headers.authorization, 'Bearer OLD');
+    token = 'NEW'; // 模拟 access token 刷新
+    await callBridge(h.port, { token: h.token, body: { tool_name: 'Bash' } });
+    assert.strictEqual(up.calls[1].init.headers.authorization, 'Bearer NEW');
+    token = null; // 登出 ⇒ 不再带凭证
+    await callBridge(h.port, { token: h.token, body: { tool_name: 'Bash' } });
+    assert.strictEqual(up.calls[2].init.headers.authorization, undefined);
+  } finally {
+    await h.close();
+  }
+});
+
 test('GC-HB-4 · ★ 上游失败 ⇒ 503（让 Claude Code 按 onFailure 处理）', async () => {
   const up = fakeUpstream(500, { error: 'boom' });
   const h = await startHookBridge({ endpoint: 'http://gaclaw.invalid/req', fetchImpl: up });
