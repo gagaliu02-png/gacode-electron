@@ -45,6 +45,50 @@ export const DEFAULT_HOOK_BRIDGE_PORT = 0;
 /** 转发给 gaclaw 的超时（毫秒）—— 规则查询很快；小于 hook 自己的 timeout 即可。 */
 export const FORWARD_TIMEOUT_MS = 10_000;
 
+/**
+ * ★ [T-296] 等 Cody 回答案的上限（毫秒）。
+ *
+ * ⚠️ 必须**小于** hook 自己的 timeout（我们装的是 60s）⇒ 留 15s 余量给回程与写盘。
+ *   ⇒ 超时 ⇒ 不给答案 ⇒ 交回 VC 原卡片给用户自己点（**绝不把人卡死**）。
+ */
+export const QUESTION_WAIT_MS = 45_000;
+
+/**
+ * ★ [T-296] AskUserQuestion 的问题/答案形状。
+ *
+ * ## 依据（Claude Code 2.1.334 二进制实证）
+ *
+ *   · 答案走**同一个 permission 通道**：工具的 `checkPermissions()` 返回
+ *     `{behavior:"ask", message:"Answer questions?", updatedInput:...}`。
+ *   · 答案以 **`updatedInput.answers`** 回传（`Record<问题原文, 答案>`）；
+ *     CLI 内置描述原文：*"User answers collected by the permission component"*。
+ *   · ⚠️ **光回 allow（不带 updatedInput）会被 CLI 丢弃** ——
+ *     因为该工具 `requiresUserInteraction()` 为 true ⇒ 桥必须**带 answers** 才算数。
+ */
+export interface AskUserQuestionItem {
+  question: string;
+  header?: string;
+  multiSelect?: boolean;
+  options?: Array<{ label: string; description?: string }>;
+}
+
+/** 从 hook 原始载荷里认出「这是 AskUserQuestion」。 */
+export function isAskUserQuestion(payload: any): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const name = typeof payload.tool_name === 'string' ? payload.tool_name : '';
+  if (name !== 'AskUserQuestion') return false;
+  const input = payload.tool_input;
+  return !!(input && typeof input === 'object' && Array.isArray((input as any).questions)
+    && (input as any).questions.length > 0);
+}
+
+/** 从 hook 原始载荷里取出问题数组（**原样**，写回时要一模一样）。 */
+export function extractQuestions(payload: any): AskUserQuestionItem[] {
+  const input = payload && typeof payload === 'object' ? payload.tool_input : null;
+  const qs = input && typeof input === 'object' ? (input as any).questions : null;
+  return Array.isArray(qs) ? qs : [];
+}
+
 /** 本次启动的随机 token（进程内，不落盘）。 */
 let _bridgeToken: string | null = null;
 
@@ -83,6 +127,25 @@ export interface HookBridgeOptions {
   extraHeaders?: Record<string, string>;
   /** 注入 fetch（测试用）。 */
   fetchImpl?: FetchLike;
+  /**
+   * ★ [T-296] **AskUserQuestion 的问答端点**（等 Cody 回答案）。
+   *
+   * · 不传 ⇒ 遇到 AskUserQuestion 时**照旧转发到 `endpoint`**（老行为，恒 allow）。
+   * · 传了 ⇒ 桥把 `questions[]` POST 过去，**同步等**回 `answers`；
+   *   拿到就把 `answers` 写进 hook 应答的 `updatedInput` ⇒ 等同于用户亲手点了卡片。
+   * · 等不到 / 出错 ⇒ **不给答案** ⇒ hook 应答不带 updatedInput
+   *   ⇒ CLI 丢弃这个 allow ⇒ 交回 VC 原卡片给用户自己点（不卡死）。
+   */
+  questionEndpoint?: string;
+  /** 等答案的上限（毫秒）；默认 QUESTION_WAIT_MS。 */
+  questionWaitMs?: number;
+  /**
+   * ★ [T-296] **问答请求专用的 fetch**（生产走 `deviceClient.authFetch`：401 自动续期 + 重试）。
+   *
+   * ⚠️ 传了它 ⇒ **桥不再自己加 authorization 头**（由它负责，避免大小写双值 401 ——
+   *    那是 T-179 踩过的坑）。不传 ⇒ 复用 `fetchImpl` + 桥自己加的头。
+   */
+  questionFetchImpl?: FetchLike;
   /** 端口（0 = 随机）。 */
   port?: number;
   /** 固定 token（从已装 hook 的 URL 读回 ⇒ 重启后仍对得上）。 */
@@ -213,6 +276,27 @@ export function startHookBridge(opts: HookBridgeOptions): Promise<HookBridgeHand
             upstreamBody.eventName = (upstreamBody as any).hook_event_name;
           }
 
+          // ★ [T-296] **AskUserQuestion ⇒ 先问 Cody**（要 answers 才能代点卡片）。
+          //   ⚠️ 顺序：**先**问问题（可能等 45s），**后**走原来的转发 ——
+          //   否则会拿到一个"恒 allow 但没有 answers"的应答 ⇒ CLI 丢弃 ⇒ 白等。
+          let answers: Record<string, string> | null = null;
+          let questions: AskUserQuestionItem[] = [];
+          if (opts.questionEndpoint && isAskUserQuestion(payload)) {
+            questions = extractQuestions(payload);
+            answers = await askCodyForAnswers({
+              endpoint: opts.questionEndpoint,
+              fetchImpl: opts.questionFetchImpl || fetchImpl,
+              // ★ 专用的 fetch 自己负责鉴权（生产走 authFetch：401 续期）⇒ 桥不再加头。
+              //   共用 fetchImpl 时才由桥加（保持与 permission 转发一致）。
+              ownAuth: !!opts.questionFetchImpl,
+              authorization,
+              context: opts.context,
+              payload,
+              questions,
+              waitMs: opts.questionWaitMs ?? QUESTION_WAIT_MS,
+            });
+          }
+
           const upstream = await fetchImpl(opts.endpoint, {
             method: 'POST',
             headers,
@@ -241,8 +325,23 @@ export function startHookBridge(opts: HookBridgeOptions): Promise<HookBridgeHand
 
           // ⛔ **只把 hook 应答体透传出去** —— 桥不改写裁决。
           //   gaclaw 返回 { hookResponse: {...} } ⇒ 这就是 Claude Code 要吃的东西。
+          const hookResponse = parsed && parsed.hookResponse ? parsed.hookResponse : parsed;
+
+          // ★ [T-296] 有答案 ⇒ 把 `answers` 写进 `updatedInput` ⇒ **代点卡片**。
+          //   形状与 CLI 内置卡片自己用的完全一样：
+          //   `{hookSpecificOutput:{hookEventName:'PermissionRequest',
+          //      decision:{behavior:'allow', updatedInput:{questions:[...], answers:{...}}}}}`
+          //   ⚠️ **必须带 updatedInput** —— 该工具 `requiresUserInteraction()` 为 true，
+          //   光回 allow（无 updatedInput）会被 CLI 丢弃 ⇒ 等于没回答。
+          if (answers && questions.length > 0) {
+            const out = withAnswers(hookResponse, questions, answers);
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify(out));
+            return;
+          }
+
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify(parsed && parsed.hookResponse ? parsed.hookResponse : parsed));
+          res.end(JSON.stringify(hookResponse));
         } catch (e: any) {
           // 转发失败 ⇒ 返回 503，让 Claude Code 按 onFailure 处理
           res.writeHead(503, { 'content-type': 'application/json' });
@@ -266,6 +365,113 @@ export function startHookBridge(opts: HookBridgeOptions): Promise<HookBridgeHand
       });
     });
   });
+}
+
+/**
+ * ★ [T-296] **问 Cody 要答案**（同步等）。
+ *
+ * ## 为什么同步等
+ *
+ *   hook 是**同步 HTTP** —— 桥不返回，Claude Code 就一直等在那张卡片上。
+ *   ⇒ 这里**同步等**服务端回 `answers`，等到了就当场写回卡片。
+ *
+ * ## 兜底
+ *
+ *   超时 / 出错 / 没答案 ⇒ 返回 null ⇒ 桥**不给** `updatedInput`
+ *   ⇒ CLI 丢弃这个 allow ⇒ **交回 VC 原卡片给用户自己点**（不卡死）。
+ *
+ * @returns `answers`（问题原文 → 答案）；拿不到返回 null。
+ */
+async function askCodyForAnswers(p: {
+  endpoint: string;
+  fetchImpl: FetchLike;
+  /** true = fetch 自己负责鉴权（桥不再加 authorization 头）。 */
+  ownAuth?: boolean;
+  authorization?: string | null;
+  context?: Record<string, unknown>;
+  payload: any;
+  questions: AskUserQuestionItem[];
+  waitMs: number;
+}): Promise<Record<string, string> | null> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), p.waitMs);
+  try {
+    const headers: Record<string, string> = { 'content-type': 'application/json' };
+    if (!p.ownAuth && p.authorization) headers.authorization = p.authorization;
+    // ★ 带上 sessionId —— 服务端要靠它把答案回投到**同一个会话**。
+    const sessionId = p.payload && typeof p.payload === 'object'
+      ? String((p.payload as any).session_id || (p.payload as any).sessionId || '')
+      : '';
+    const res = await p.fetchImpl(p.endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ...(p.context || {}),
+        toolName: 'AskUserQuestion',
+        questions: p.questions,
+        sessionId,
+        waitMs: p.waitMs,
+      }),
+      signal: ac.signal,
+    });
+    if (!res.ok) return null;
+    const raw = await res.text();
+    let parsed: any = null;
+    try { parsed = JSON.parse(raw); } catch (_) { return null; }
+    const answers = parsed && (parsed.answers || (parsed.data && parsed.data.answers));
+    if (!answers || typeof answers !== 'object') return null;
+    // ★ 只保留**有值**的答案（空串 = 没答上 ⇒ 不写）。
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(answers as Record<string, unknown>)) {
+      const s = typeof v === 'string' ? v : Array.isArray(v) ? v.join(', ') : '';
+      if (s) out[k] = s;
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  } catch (_) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * ★ [T-296] 把 `answers` 写进 hook 应答的 `updatedInput`。
+ *
+ * ⚠️ 必须保留 `questions`（**原样**）—— CLI 侧会拿它做问题↔答案的配对校验。
+ */
+export function withAnswers(
+  hookResponse: any,
+  questions: AskUserQuestionItem[],
+  answers: Record<string, string>,
+): Record<string, unknown> {
+  const base = (hookResponse && typeof hookResponse === 'object' && !Array.isArray(hookResponse))
+    ? hookResponse as Record<string, any>
+    : {};
+  const hso = (base.hookSpecificOutput && typeof base.hookSpecificOutput === 'object')
+    ? base.hookSpecificOutput as Record<string, any>
+    : {};
+  const decision = (hso.decision && typeof hso.decision === 'object')
+    ? hso.decision as Record<string, any>
+    : {};
+  const updatedInput = (decision.updatedInput && typeof decision.updatedInput === 'object')
+    ? decision.updatedInput as Record<string, unknown>
+    : {};
+  return {
+    ...base,
+    hookSpecificOutput: {
+      ...hso,
+      hookEventName: hso.hookEventName || 'PermissionRequest',
+      decision: {
+        ...decision,
+        behavior: decision.behavior || 'allow',
+        updatedInput: {
+          ...updatedInput,
+          questions,
+          answers,
+        },
+      },
+    },
+  };
 }
 
 /**

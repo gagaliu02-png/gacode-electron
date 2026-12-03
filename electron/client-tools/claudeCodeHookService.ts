@@ -113,6 +113,13 @@ export async function ensureStarted(): Promise<HookBridgeHandle> {
         // （deviceClient 在 token 变化时会重注册，deviceId 不变）。
         deviceId: getDeviceId(),
       },
+      // ★ [T-296] AskUserQuestion 的问答端点 —— 桥把问题转过去，**同步等** answers。
+      //   拿到 ⇒ 写进 hook 应答的 `updatedInput.answers` ⇒ 等同于用户亲手点了卡片。
+      //   拿不到 ⇒ 不给答案 ⇒ 交回 VC 原卡片给用户自己点（不卡死）。
+      questionEndpoint: `${apiBase()}/devices/cc-question`,
+      // ★ 走 authFetch（401 自动续期 + 重试一次）—— 跟 ccTools 同款理由（T-175）。
+      questionFetchImpl: ((url: string, init: any) =>
+        deviceClient.authFetch(url, init, 'CC提问')) as any,
       // ★ [T-087] 复用同一本地服务提供 Claude Code 会话工具。
       //   role/selfSessionId/parentSessionId 都在主进程侧决定：CLI 不能自报身份。
       ccTools: async (route, body) => handleCcTool(route, body, {
