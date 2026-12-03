@@ -12,11 +12,15 @@
  *   2. 生成 hook 配置（`type:"http"`），**dry-run 先看 diff**，由上层/用户确认后再装。
  *   3. 装/卸 hook（`claudeCodeHookInstall.installHook/uninstallHook`）。
  *
- * ## ⚠️ 默认**不自动装**
+ * ## ⚠️ [T-295] **启动时自动装**（口径变了）
  *
  *   装饰在 `~/.claude/settings.json` ⇒ 影响本机**所有** Claude Code 会话（全局）。
- *   ⇒ 必须由用户**显式调用**（renderer 的按钮 / IPC）才装。
- *   本模块启动时**只起桥、不装 hook**。
+ *   ⇒ 以前要用户**显式调用**（renderer 的按钮 / IPC）才装。
+ *   ⇒ **现在**：Gacode 启动 / 拿到登录态时，**检测到本机有 Claude Code 就自动装**；
+ *     退出登录时自动卸掉。判据 = `~/.claude/sessions/` 目录在不在（= 用过 Claude Code）。
+ *   ⇒ 用户不需要手动做任何事：装了 Gacode + 机器上有 Claude Code ⇒ 桥与 hook 都在。
+ *
+ *   ⚠️ 仍然是**可逆的**：退出登录 ⇒ 自动卸（只删自己那条，别人配的 hook 一条不碰）。
  */
 
 import { deviceClient, apiBase, getDeviceId } from './deviceClient';
@@ -36,6 +40,7 @@ import {
   type HookInstallResult,
 } from './claudeCodeHookInstall.ts';
 import { handleCcTool } from './ccSessionToolService.ts';
+import { hasClaudeCodeSessions } from './claudeCodeSession.ts';
 import * as fs from 'fs';
 
 /** 本服务单例（主进程）。 */
@@ -205,10 +210,67 @@ export async function install(p: {
   return r;
 }
 
+/**
+ * ★ [T-295] **自动装**（启动时调用，用户零操作）。
+ *
+ * ## 判据
+ *
+ *   本机**用过 Claude Code**（`~/.claude/sessions/` 目录在不在）——
+ *   跟 `deviceClient` 报「这台机器有 Claude Code」用的是**同一个判据**（`hasClaudeCodeSessions`）。
+ *   ⇒ Gacode 装在**没装 Claude Code 的机器**上 ⇒ 不动用户的任何配置。
+ *
+ * ## 为什么幂等
+ *
+ *   `installHook` 的 `mergeHook` 会**替换掉自己那一条**（按 marker 认），
+ *   别的用户自己配的 hook **一条都不碰** ⇒ 反复调安全。
+ *
+ * ## 返回
+ *
+ *   `{ ok, action }` —— `action` ∈ `installed`（装好了）/ `skipped`（没 Claude Code 或已装）/ `failed`。
+ */
+export async function autoInstall(): Promise<{ ok: boolean; action: string; detail?: string }> {
+  try {
+    if (!hasClaudeCodeSessions()) {
+      return { ok: true, action: 'skipped', detail: '本机没有 Claude Code ⇒ 不动 settings.json' };
+    }
+    // 已经在装（读回已装配置能认出自己的那条）⇒ 不重复写盘。
+    if (installedEndpoint()) {
+      return { ok: true, action: 'skipped', detail: 'hook 已装 ⇒ 幂等跳过' };
+    }
+    const r = await install({});
+    if (!r.ok) return { ok: false, action: 'failed', detail: r.error || r.summary };
+    return { ok: true, action: 'installed', detail: r.summary };
+  } catch (e: any) {
+    return { ok: false, action: 'failed', detail: String(e?.message || e) };
+  }
+}
+
+/**
+ * ★ [T-295] **自动卸**（退出登录时调用）。
+ *
+ * ⚠️ 只删**自己装的那一条**（按 marker 认）⇒ 别人配的 hook 一条不碰。
+ */
+export async function autoUninstall(): Promise<{ ok: boolean; detail?: string }> {
+  try {
+    // 没有已装配置 ⇒ 无事可做（但仍要走一遍 uninstall 兜底：_installedUrl 可能来自本次运行）。
+    const r = await uninstall({});
+    return { ok: r.ok, detail: r.error || r.summary };
+  } catch (e: any) {
+    return { ok: false, detail: String(e?.message || e) };
+  }
+}
+
 /** 卸载（只删自己装的那条）。 */
 export async function uninstall(p: { dryRun?: boolean } = {}): Promise<HookInstallResult> {
   const url = _installedUrl || currentHookUrl();
-  if (!url) return { ok: true, file: '', summary: '桥未启动且没有已记录的 URL' };
+  if (!url) {
+    // ⚠️ [T-295] 桥没起、_installedUrl 也没有 ⇒ 但 settings.json 里可能**还留着**
+    //   上次运行装的那条（端口/token 变了也认得出，因为 removeHook 按 marker 删）。
+    //   ⇒ 用 marker 兜底删一次，避免"退出登录后 hook 还指着不存在的桥"。
+    const r = uninstallHook({ url: `http://127.0.0.1/${HOOK_MARKER}`, dryRun: p.dryRun });
+    if (r.ok && !p.dryRun) _installedUrl = null;
+    return r;
+  }
   const r = uninstallHook({ url, dryRun: p.dryRun });
   if (r.ok && !p.dryRun) _installedUrl = null;
   return r;
@@ -220,11 +282,17 @@ export function status(): {
   url: string | null;
   installedUrl: string | null;
   hasToken: boolean;
+  /** ★ [T-295] 本机是否装了 Claude Code（决定会不会自动装 hook）。 */
+  hasClaudeCode: boolean;
+  /** ★ [T-295] settings.json 里是否已经装了我们那条 hook。 */
+  installedInSettings: boolean;
 } {
   return {
     running: isRunning(),
     url: currentHookUrl(),
     installedUrl: _installedUrl,
     hasToken: !!deviceClient.getAccessToken(),
+    hasClaudeCode: hasClaudeCodeSessions(),
+    installedInSettings: !!installedEndpoint(),
   };
 }

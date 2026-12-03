@@ -85,13 +85,21 @@ export function registerClientToolIpc(): void {
   // —— 渲染层把 access token 推过来（内存持有，⛔ 不持久化）——
   ipcMain.handle('gacode:client-tool-set-token', async (_e, token: unknown) => {
     deviceClient.setAccessToken(typeof token === 'string' && token ? token : null);
-    // ★ [T-020 · S3] 有 token 就把 hook 桥**起好**（只起桥，不装 hook）。
-    //   装 hook 是用户显式动作 ⇒ 见 gacode:claude-hook-install。
+    // ★ [T-020 · S3] 有 token 就把 hook 桥**起好**。
+    // ★ [T-295] 起好之后**自动装 hook**（本机有 Claude Code 时）——
+    //   用户零操作：装了 Gacode + 有 Claude Code ⇒ 桥与 hook 都在。
     if (typeof token === 'string' && token) {
       try { await claudeHook.ensureStarted(); }
       catch (e) { console.warn('[claude-hook] bridge start failed:', (e as Error).message); }
+      try {
+        const r = await claudeHook.autoInstall();
+        if (r.action === 'installed') console.log('[claude-hook] 自动装上:', r.detail);
+        else if (r.action === 'failed') console.warn('[claude-hook] 自动装失败:', r.detail);
+      } catch (e) { console.warn('[claude-hook] auto install failed:', (e as Error).message); }
     } else {
-      // 登出 ⇒ 停桥（但**不**自动卸 hook —— 那是用户装的配置，不该被登录态改变）
+      // 登出 ⇒ **卸 hook + 停桥**（★ [T-295]：退出登录就把配置还原，不留指着死桥的 URL）。
+      try { await claudeHook.autoUninstall(); }
+      catch (e) { console.warn('[claude-hook] auto uninstall failed:', (e as Error).message); }
       try { await claudeHook.stop(); }
       catch (e) { console.warn('[claude-hook] bridge stop failed:', (e as Error).message); }
     }
