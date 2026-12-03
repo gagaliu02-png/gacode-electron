@@ -48,10 +48,11 @@ export const FORWARD_TIMEOUT_MS = 10_000;
 /**
  * ★ [T-296] 等 Cody 回答案的上限（毫秒）。
  *
- * ⚠️ 必须**小于** hook 自己的 timeout（我们装的是 60s）⇒ 留 15s 余量给回程与写盘。
+ * ★ [T-298] 24 小时（23h50m）—— 用户 2026-12-03 拍板「题目不超时，一直挂着，
+ *   万一我没看手机呢」。⇒ 必须**小于** hook 自己的 timeout（装的是 24h）⇒ 留 10m 余量。
  *   ⇒ 超时 ⇒ 不给答案 ⇒ 交回 VC 原卡片给用户自己点（**绝不把人卡死**）。
  */
-export const QUESTION_WAIT_MS = 45_000;
+export const QUESTION_WAIT_MS = 23 * 3600_000 + 50 * 60_000;
 
 /**
  * ★ [T-296] AskUserQuestion 的问题/答案形状。
