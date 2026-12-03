@@ -43,6 +43,14 @@ import { handleCcTool } from './ccSessionToolService.ts';
 import { hasClaudeCodeSessions } from './claudeCodeSession.ts';
 import * as fs from 'fs';
 
+/**
+ * ★ [T-298] hook 的等待上限（秒）—— 24 小时。
+ *
+ * 用户 2026-12-03 拍板：题目不超时，一直挂着排队，等用户有空看手机再回。
+ * ⇒ 桥的 `QUESTION_WAIT_MS`（23h50m）必须**小于**它，否则桥先超时、题目作废。
+ */
+export const HOOK_TIMEOUT_SEC = 24 * 3600;
+
 /** 本服务单例（主进程）。 */
 let _handle: HookBridgeHandle | null = null;
 let _starting: Promise<HookBridgeHandle> | null = null;
@@ -159,7 +167,8 @@ export async function ensureStarted(): Promise<HookBridgeHandle> {
             event: 'PermissionRequest',
             onFailure: 'continue',
             matcher: '*',
-            timeoutSec: 60,
+            // ★ [T-298] 与 install() 一致：24h（端口兜底重写 URL 时也要带上）。
+            timeoutSec: HOOK_TIMEOUT_SEC,
           });
           if (r.ok) _installedUrl = url;
           else console.warn('[claude-hook] 换端口后更新 hook URL 失败:', r.error || r.summary);
@@ -210,7 +219,12 @@ export async function install(p: {
     //   桥/上游挂了必须交回 Claude Code 原流程，绝不能把用户流程卡住。
     onFailure: p.onFailure || 'continue',
     matcher: '*',
-    timeoutSec: 60,
+    // ★ [T-298] 24 小时 —— 用户 2026-12-03 拍板「题目不超时，一直挂着」：
+    //   AskUserQuestion 的答案可能在几分钟后、甚至第二天才由 Cody 转回来。
+    //   ⚠️ 这是**普通工具权限**的 hook 超时（同一条 hook 也管别的工具）。
+    //      24h 意味着 Claude Code 在 hook 未应答前会一直等 ⇒ 那次工具调用会占住会话。
+    //      这是用户明确接受的取舍（宁可占住，也不要错过答案）。
+    timeoutSec: HOOK_TIMEOUT_SEC,
     dryRun: p.dryRun,
   });
   if (r.ok && !p.dryRun) _installedUrl = url;
@@ -240,9 +254,32 @@ export async function autoInstall(): Promise<{ ok: boolean; action: string; deta
     if (!hasClaudeCodeSessions()) {
       return { ok: true, action: 'skipped', detail: '本机没有 Claude Code ⇒ 不动 settings.json' };
     }
-    // 已经在装（读回已装配置能认出自己的那条）⇒ 不重复写盘。
-    if (installedEndpoint()) {
-      return { ok: true, action: 'skipped', detail: 'hook 已装 ⇒ 幂等跳过' };
+    // 已经在装（读回已装配置能认出自己的那条）⇒ **不重复写盘**。
+    //
+    // ★ [T-298] 但要**刷新已装那条的 timeout**：老版本装的是 60s，
+    //   而现在是 24h（题目要挂一整天等用户回）⇒ 不刷新的话用户机器上
+    //   永远停在 60s ⇒ 新代码的 24h 等于没生效。
+    //   ⇒ 读回已装 URL → 用同一个 URL 重装一次（幂等：mergeHook 替换自己那条）。
+    const installed = installedEndpoint();
+    if (installed) {
+      try {
+        const h = await ensureStarted();
+        const r = installHook({
+          url: hookUrl(h.port, h.token),
+          event: 'PermissionRequest',
+          onFailure: 'continue',
+          matcher: '*',
+          timeoutSec: HOOK_TIMEOUT_SEC,
+          dryRun: false,
+        });
+        if (r.ok) {
+          _installedUrl = hookUrl(h.port, h.token);
+          return { ok: true, action: 'refreshed', detail: '已刷新已装 hook 的 timeout ⇒ ' + HOOK_TIMEOUT_SEC + 's' };
+        }
+        return { ok: false, action: 'failed', detail: r.error || r.summary };
+      } catch (e: any) {
+        return { ok: false, action: 'failed', detail: String(e?.message || e) };
+      }
     }
     const r = await install({});
     if (!r.ok) return { ok: false, action: 'failed', detail: r.error || r.summary };

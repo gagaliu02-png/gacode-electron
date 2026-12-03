@@ -264,7 +264,9 @@ test('T296-7 · withAnswers 保持原有字段不丢，且只加 answers', () =>
   assert.strictEqual(out.hookSpecificOutput.decision.updatedInput.questions, undefined);
 });
 
-test('T296-8 · 等答案上限必须小于 hook 的 60s timeout', () => {
-  assert.ok(QUESTION_WAIT_MS < 60_000, '★ 必须小于 hook timeout，否则 hook 先超时');
-  assert.ok(QUESTION_WAIT_MS > 10_000, '★ 但要留够 Cody 回复的时间');
+test('T296-8 · 等答案上限必须小于 hook 的 timeout（T-298 后为 24h）', () => {
+  // ★ [T-298] 用户 2026-12-03 拍板：题目挂 24 小时（不再 45s 超时）。
+  //   契约不变，只是两层都放大了：hook 24h > 桥 23h50m。
+  assert.ok(QUESTION_WAIT_MS < 24 * 3600_000, '★ 必须小于 hook 的 24h timeout，否则 hook 先超时');
+  assert.ok(QUESTION_WAIT_MS > 60 * 60_000, '★ T-298 后应是小时级（挂一整天等用户回）');
 });

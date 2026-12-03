@@ -38,10 +38,15 @@ test('T295-A · ★ 判据用 hasClaudeCodeSessions（~/.claude/sessions 目录�
     '★ 没有 Claude Code ⇒ 必须跳过、绝不写用户配置');
 });
 
-test('T295-B · ★ 自动装幂等：已装过就跳过，不重复写盘', () => {
+test('T295-B · ★ 自动装幂等：已装过不重复装，但会**刷新 timeout**（T-298）', () => {
   const svc = readSrc('electron/client-tools/claudeCodeHookService.ts');
-  assert.ok(/if \(installedEndpoint\(\)\) \{[\s\S]{0,200}skipped/.test(svc),
-    '★ 读回已装配置能认出自己那条 ⇒ 直接跳过');
+  // ★ [T-298] 已装时不再"直接跳过"——要刷新 timeout（老配置是 60s，现在是 24h）。
+  assert.ok(/if \(installed\) \{[\s\S]{0,700}timeoutSec: HOOK_TIMEOUT_SEC/.test(svc),
+    '★ 已装时要用同一个 URL 重装一次，把 timeout 刷成 24h');
+  assert.ok(svc.includes("action: 'refreshed'"),
+    '★ 要能区分 refreshed（刷新）与 installed（首次装）');
+  // 首次装的分支仍在
+  assert.ok(/const r = await install\(\{\}\)/.test(svc), '★ 首次装仍走 install()');
 });
 
 test('T295-C · ★ 卸载只删自己那条（别人配的 hook 一条不碰）', () => {
