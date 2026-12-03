@@ -147,15 +147,25 @@ export function ExecutionTimeline({
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [openThinkingIdx, setOpenThinkingIdx] = useState<number | null>(null);
 
-  // ★ [T-175] 「没有明细」≠「没有折叠区」——
-  //   首屏服务端剥掉了 thinking 段（`include_phases=0`）⇒ `phases` 里只剩 tool 段
-  //   ⇒ 有些消息 **phases 为空但 thinking_count > 0** ⇒
-  //   ⛔ 老判据 `phases.length === 0 ⇒ return null` 会让**折叠区整个消失**
-  //      ⇒ 用户连「思考 N 次」都看不到 ⇒ 更没法点开去拉。
-  //   ⇒ 改成：没有任何信息（无 phases 且无计数）才不渲染。
+  // ★ [T-299] 「没有信息就不渲染」的判据**挪到所有 hook 之后**再判。
+  //
+  //   ## 病根（2026-12-03 真机 · React error #310「Rendered fewer hooks than expected」）
+  //
+  //     改前这里是 `if (!hasPhases && !hasCounts) return null;`，**夹在 hook 中间**：
+  //       hook1 useState / hook2 useState / ← early return ← / hook3 useMemo / hook4 useMemo
+  //     ⇒ 首屏 phases 为空（服务端 `include_phases=0` 剥掉了 thinking 段）⇒ 只调 2 个 hook；
+  //       流式来一帧后 phases 有内容 ⇒ 调 4 个 hook
+  //     ⇒ **两次渲染的 hook 数量不一致** ⇒ React 抛 #310 ⇒ 整棵 AssistantBubble 崩。
+  //     ⇒ 用户快速发/停消息时最容易触发（diag.log 2026-12-03 11:00:21 实测）。
+  //
+  //   ## 为什么 web 侧没这个 bug
+  //
+  //     web 的同名组件 early return 之后**没有别的 hook**（它没有 T-156/T-175 那两个
+  //     useMemo 优化）⇒ hook 数量恒定。是 PC 侧后来加优化时插错了位置。
+  //
+  //   ⇒ 现在：所有 hook 无条件先跑完，最后再判「要不要渲染 null」。
   const hasPhases = !!phases && phases.length > 0;
   const hasCounts = (thinkingCount ?? 0) > 0 || (toolCallCount ?? 0) > 0;
-  if (!hasPhases && !hasCounts) return null;
 
   // ★ 相邻 thinking 的合并**只有这一处** (T-16 / 架构 §2.5.3)。
   //   · 服务端给了权威计数 ⇒ 服务端给的 phases 已是合并形态 ⇒ **原样**渲染;
@@ -191,6 +201,10 @@ export function ExecutionTimeline({
     thinking > 0 || tool > 0
       ? `思考 ${thinking} 次 · 工具 ${tool} 次`
       : `${expanded ? rendered.length : safePhases.length} 个步骤`;
+
+  // ★ [T-299] **所有 hook 都跑完了** ⇒ 这里才允许提前 return。
+  //   ⛔ 绝不能把任何 hook 挪到这个判断之后（那就是 #310 的成因）。
+  if (!hasPhases && !hasCounts) return null;
 
   /**
    * ★ [T-175] 点 header ⇒ 展开/收起；**展开时**先触发 `onExpand`（按需拉明细）。
