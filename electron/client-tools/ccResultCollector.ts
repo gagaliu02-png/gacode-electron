@@ -51,7 +51,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { readAssistantTextInFile, findResultBlockInFile } from './claudeCodeResultWatcher.ts';
-import { parseGaclawResultBlock } from './claudeResultFormat.ts';
+import { parseGaclawResultBlocks } from './claudeResultFormat.ts';
 import { findSession } from './claudeCodePeer.ts';
 import { transcriptPath } from './claudeCodeSession.ts';
 import { peerLog } from './peerLog.ts';
@@ -86,9 +86,24 @@ export function resolveTranscript(sessionId: string): string | null {
 /** 轮询间隔（毫秒）。 */
 export const COLLECTOR_POLL_MS = Number(process.env.CC_COLLECTOR_POLL_MS ?? 10_000);
 
-/** 单条采集的最长等待（毫秒）—— 超时也要回一条「没拿到结果」，不许让对端干等。 */
+/** 单条采集的最长等待（毫秒）—— 超时也要回一条「没拿到结果」，不许让对端干等。
+ *
+ * ★ [T-175] **2 小时 → 24 小时**（对齐服务端派单账 TTL / peer job deadline）。
+ *
+ *   ## 为什么改
+ *
+ *     原值 2 小时 ⇒ 超长任务（跑超过 2 小时）在**结果块还没出来**时，
+ *     采集器就超时回一条「未回结果」⇒
+ *       · 横幅清了，但 Cody 收到的是**失败摘要**而不是真结论；
+ *       · 真结论还躺在 transcript 里，得手动去捞。
+ *     ⇒ 而服务端那侧的窗口都是 24 小时（派单账 TTL / peer job deadline）
+ *     ⇒ 端侧 2 小时比服务端短 ⇒ **端侧先放弃** ⇒ 口径不一致。
+ *
+ *   ⚠️ 仍是 env 可配（`CC_COLLECTOR_TIMEOUT_MS`）⇒ 线上要临时调短/调长不用发版。
+ *   ⚠️ 超时**依然会回一条**（`settleWithNotice`）⇒ 横幅照样会清 ⇒ 不会永远挂着。
+ */
 export const COLLECTOR_DEFAULT_TIMEOUT_MS = Number(
-  process.env.CC_COLLECTOR_TIMEOUT_MS ?? 2 * 60 * 60 * 1000,
+  process.env.CC_COLLECTOR_TIMEOUT_MS ?? 24 * 60 * 60 * 1000,
 );
 
 /** 服务端收件箱单条上限（unified-api `inbox.MAX_CONTENT`）。 */
@@ -132,8 +147,16 @@ export interface CollectorDelivery {
   ccSessionId: string | null;
 }
 
+/** 回投回执（T-166 · D2）：`duplicate=true` 表示同 task_id 的 MCP 回报已落 inbox，服务端幂等吞掉了本次投递。 */
+export interface CollectorDeliveryReceipt {
+  /** 服务端收下了（或幂等命中）？ */
+  ok: boolean;
+  /** 幂等命中：同 (session, task_id) 已有信 ⇒ 本次被吞，正文没变。 */
+  duplicate: boolean;
+}
+
 /** 回投函数（由主进程注入 —— 端侧要拿设备 token 才能调服务端）。 */
-export type CollectorDeliverer = (d: CollectorDelivery) => Promise<boolean>;
+export type CollectorDeliverer = (d: CollectorDelivery) => Promise<CollectorDeliveryReceipt>;
 
 /** 登记入参。 */
 export interface CollectorOptions {
@@ -156,6 +179,53 @@ class CcResultCollector {
   private jobs = new Map<string, CollectorJob>();
   private deliver: CollectorDeliverer | null = null;
   private timer: NodeJS.Timeout | null = null;
+  /**
+   * ★ [T-174-ccreport] 已经投递过的**结论指纹**（同一会话内）。
+   *
+   * ## 它治的是哪一种重复投递（生产实证）
+   *
+   *   同一个常驻会话上会**同时挂着多条采集登记**（实测单会话最多 8 条并发未结）。
+   *   当目标会话把**同一份结论**分别按不同 `task_id` 各写一个结果块
+   *   （实测：`pc_bash` 结论一条本地版、一条已上线版，正文完全相同；
+   *    另一个会话里同一段正文出现 5 个不同 task_id）⇒
+   *   每条登记都会命中「自己的」那块 ⇒ **同一份结论投多封**（用户看到 T-171 那种 4 封）。
+   *
+   *   ⚠️ 服务端幂等键是 `sessionId:idempotencyKey`，而采集器的键是 task_id
+   *     ⇒ 服务端**吞不掉**这种「同正文、不同 task_id」的重复 ⇒ 只能端侧挡。
+   *
+   * ## 判据：正文指纹完全相同（保守）
+   *
+   *   只挡「summary + result 逐字相同」的投递；正文有任何差异都照常投
+   *   ⇒ 不会把「补充版 / 修正版」误吞。键里带会话 + 业务会话
+   *   ⇒ 不同会话/不同业务会话之间互不影响。
+   */
+  private deliveredFingerprints = new Map<string, { taskId: string; at: number }>();
+
+  /**
+   * 指纹记忆的有效期（毫秒）。
+   *
+   * ⚠️ 必须有 TTL：采集器是**进程级单例**，长跑几天不清就会一直涨。
+   *   取 6h —— 足够覆盖「同一会话同一结论被不同 task_id 重复补投」的窗口，
+   *   又不会把一周前的旧结论拿来挡住新派单。
+   */
+  private static readonly FINGERPRINT_TTL_MS = 6 * 60 * 60 * 1000;
+
+  /** 结论指纹（会话 + 业务会话 + 正文；正文逐字相同才算同一个）。 */
+  private fingerprintOf(job: CollectorJob, body: string): string {
+    return `${job.sessionId}\u0000${job.businessSessionId}\u0000${body}`;
+  }
+
+  /** 清掉过期指纹（每次登记/投递时顺手做，避免无界增长）。 */
+  private pruneFingerprints(now = Date.now()): void {
+    for (const [k, v] of this.deliveredFingerprints) {
+      if (now - v.at > CcResultCollector.FINGERPRINT_TTL_MS) this.deliveredFingerprints.delete(k);
+    }
+  }
+
+  /** 清空指纹记忆（**只给测试用**：单例跨用例共享，需要隔离）。 */
+  resetDedupeForTest(): void {
+    this.deliveredFingerprints.clear();
+  }
 
   /** 注入回投函数（主进程启动时接线）。 */
   start(deliver: CollectorDeliverer): void {
@@ -276,8 +346,10 @@ class CcResultCollector {
       if (newOffset > job.sinceOffset) job.sinceOffset = newOffset;
       if (text) {
         job.lastText = job.lastText ? `${job.lastText}\n${text}` : text;
-        const parsed = parseGaclawResultBlock(text);
-        if (parsed && parsed.task_id === job.taskId) {
+        // ★ [T-174-ccreport] 一条补全里可能有多个 task_id 的结果块 ⇒ 按本登记的 task_id 精确挑。
+        // ⚠️ 挑不到就**继续等**，不许退回「第一个块」（那会把别的任务的结论当成自己的）。
+        const parsed = parseGaclawResultBlocks(text).find((b) => b.task_id === job.taskId);
+        if (parsed) {
           await this.settleWithResult(job, parsed);
           return;
         }
@@ -307,8 +379,23 @@ class CcResultCollector {
       'result:',
       hit.result || job.lastText || '(结果块正文为空)',
     ].filter(Boolean).join('\n');
-    const ok = await this.push(job, `${head}\n${body}`);
-    peerLog('cc-collect', '结果已回投 ' + JSON.stringify({ key: job.key, ok }));
+    // ★ [T-174-ccreport] 同一份结论（正文逐字相同）只投一次 —— 见 deliveredFingerprints 的注释。
+    const fp = this.fingerprintOf(job, body);
+    this.pruneFingerprints();
+    const prior = this.deliveredFingerprints.get(fp);
+    if (prior) {
+      peerLog('cc-collect', '同一结论已投过（正文相同、task_id 不同）⇒ 不再重复投递 ' + JSON.stringify({
+        key: job.key,
+        task_id: job.taskId,
+        already: prior.taskId,
+      }));
+      this.jobs.delete(job.key);
+      return;
+    }
+    const receipt = await this.push(job, `${head}\n${body}`);
+    // ⚠️ 只在**真的投出去**之后才记账：投递失败（ok:false）不记 ⇒ 下一拍还能重试。
+    if (receipt.ok) this.deliveredFingerprints.set(fp, { taskId: job.taskId, at: Date.now() });
+    peerLog('cc-collect', '结果已回投 ' + JSON.stringify({ key: job.key, ok: receipt.ok, duplicate: receipt.duplicate }));
     this.jobs.delete(job.key);
   }
 
@@ -324,16 +411,25 @@ class CcResultCollector {
       `原因：${reason}。${pathHint}。`,
       '如需重试，请重新派单；如结论已在 transcript 里，可直接读取。',
     ].join('\n');
-    const ok = await this.push(job, content);
-    peerLog('cc-collect', '未回结果已通知 ' + JSON.stringify({ key: job.key, reason, ok }));
+    // ★ [T-166 · D2] 失败摘要也按 task_id 走幂等回投：
+    //   MCP 回报（mcp__gaclaw__send）用的幂等键**就是 task_id**（生产库 1193:849 实证）。
+    //   ⇒ 若目标会话已经用 MCP 报过结果，本次「未回结果」摘要会被服务端幂等吞掉 ⇒
+    //     用户看到的是**正确的 MCP 回报**，而不是这条失败摘要；采集器也照常销账。
+    //   ⇒ 只改端侧、不动服务端、不加查询端点。
+    const receipt = await this.push(job, content);
+    if (receipt.duplicate) {
+      peerLog('cc-collect', 'MCP 回报已落 inbox，失败摘要被幂等吞掉 ⇒ 静默销账 ' + JSON.stringify({ key: job.key, task_id: job.taskId }));
+    } else {
+      peerLog('cc-collect', '未回结果已通知 ' + JSON.stringify({ key: job.key, reason, ok: receipt.ok }));
+    }
     this.jobs.delete(job.key);
   }
 
   /** 回投（截断到服务端上限；幂等键固定 ⇒ 重投不会重复投递）。 */
-  private async push(job: CollectorJob, content: string): Promise<boolean> {
+  private async push(job: CollectorJob, content: string): Promise<CollectorDeliveryReceipt> {
     if (!this.deliver) {
       peerLog('cc-collect', '未接线（deliver 为空）⇒ 丢弃 ' + job.key);
-      return false;
+      return { ok: false, duplicate: false };
     }
     const text = content.length > MAX_CONTENT ? `${content.slice(0, MAX_CONTENT - 20)}\n…(已截断)` : content;
     try {
@@ -350,7 +446,7 @@ class CcResultCollector {
       });
     } catch (e) {
       peerLog('cc-collect', '回投异常 ' + job.key + ': ' + (e as Error).message);
-      return false;
+      return { ok: false, duplicate: false };
     }
   }
 }

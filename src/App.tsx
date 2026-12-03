@@ -31,6 +31,8 @@ import { DeliveryDetail } from "./routes/DeliveryDetail";
 import { ScheduleToday } from "./routes/ScheduleToday";
 import { ScheduleCalendar } from "./routes/ScheduleCalendar";
 import { ScheduleBoard } from "./routes/ScheduleBoard";
+// ★ [B3 · 2026-12-02] Cody Today 聚合页（安卓同款，PC 端此前零实现）。
+import { CodyToday } from "./routes/CodyToday";
 import {
   ScheduleCronDetailRoute,
   ScheduleMilestoneDetailRoute,
@@ -42,6 +44,11 @@ import { Notifications } from "./routes/Notifications";
 import { Profile } from "./routes/Profile";
 import { ProfileEdit } from "./routes/ProfileEdit";
 import { IMBinding } from "./routes/IMBinding";
+// ★ [B6 · T-186-emailfd] 邮箱信源配置页 (安卓同款)。
+import { MailAccounts } from "./routes/MailAccounts";
+// ★ [B5 · 2026-12-02] Cody 卡片详情页（邮件/晨报/股票/运动健康/睡眠/体脂）——
+//   由 Cody Today 聚合页的卡片点击跳进来；六个详情类型共用一条路由（detailType 决定渲染哪页）。
+import { CodyDetail } from "./routes/CodyDetail";
 import { Settings } from "./routes/Settings";
 import { SettingsChangePassword } from "./routes/SettingsChangePassword";
 import { Browser } from "./routes/Browser";
@@ -156,6 +163,9 @@ export function App() {
                     · `/chat/:id` (会话详情) **不受影响**, 照常。
                   页面本体 routes/ChatList.tsx 一并删除。 */}
               <Route path="/chat" element={<Navigate to="/" replace />} />
+              {/* ⚠️ [T-207] 的 /cody + /cody/detail/:type 两条路由已由 T-292 取代
+                  （统一到 /cody-today + /cody-detail/:detailType/:eventId，见下方）；
+                  T-292 的路由注册在 /chat/:id 之后的同一位置，由 merge 保留）。 */}
               <Route
                 path="/chat/:id"
                 element={
@@ -195,6 +205,19 @@ export function App() {
                 element={
                   <Protected>
                     <DeliveryDetail />
+                  </Protected>
+                }
+              />
+              {/* ★ [B3 · 2026-12-02] Cody Today 聚合页 —— 服务端推来的各种卡
+                  （定时任务 / cron 异常 / 日程提醒 / 晨报 / 系统通知 / 会话回复 /
+                   邮件 / 股票 / 运动 / 睡眠）。安卓已有，PC 端此前零实现。
+                  ⚠️ 支持 `?tab=<分类>` 深链预选（安卓 T-246 同款：
+                  点系统通知进来要落到对应分类 tab，而不是详情页）。 */}
+              <Route
+                path="/cody-today"
+                element={
+                  <Protected>
+                    <CodyToday />
                   </Protected>
                 }
               />
@@ -310,6 +333,29 @@ export function App() {
                 element={
                   <Protected>
                     <IMBinding />
+                  </Protected>
+                }
+              />
+              {/* ★ [B6 · T-186-emailfd] 邮箱信源配置页 — 跟安卓同款。
+                  「做信源, 不做邮件客户端」: 绑邮箱 → 只接收新邮件并交给 AI 处理。
+                  ⚠️ 入口在「我的」页 (Profile.tsx) 里, 不占侧栏主菜单位
+                     —— 邮箱是低频配置项, 塞侧栏跟安卓不一致。 */}
+              <Route
+                path="/mail-accounts"
+                element={
+                  <Protected>
+                    <MailAccounts />
+                  </Protected>
+                }
+              />
+              {/* ★ [B5 · 2026-12-02] Cody 卡片详情页 —— 六个详情类型共用一条路由
+                  （detailType = email|morning|stock|health_workout|health_sleep|body）。
+                  由 Cody Today 聚合页的卡片点击跳进来。 */}
+              <Route
+                path="/cody-detail/:detailType/:eventId"
+                element={
+                  <Protected>
+                    <CodyDetail />
                   </Protected>
                 }
               />

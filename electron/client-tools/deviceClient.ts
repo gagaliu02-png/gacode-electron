@@ -39,14 +39,17 @@ import type {
 import { assertAllowed, appendAudit, summarizeCommand } from './gate';
 import { executeClientTool } from './executor';
 import { stopAllJobs, stopJobById } from './jobRunner.ts';
-import { getJob, listUnreportedJobs, markJobReported, markJobTerminal, updateJob } from './localJobs.ts';
+import { getJob, listUnreportedJobs, markJobReported, markJobTerminal, updateJob, listJobs, isTerminalJobStatus } from './localJobs.ts';
 import {
   decideBackgroundDispatch,
   getDispatchEntry,
+  isZombieRunningDispatch,
   markDispatch,
   markDispatchReported,
   listDispatchEntries,
 } from './dispatchLedger.ts';
+// ★ [T-165 · D3/D4] 进程存活判定 + pid 复用防护（D3 判死 / D4 长跑任务纳入）
+import { isProcessAlive, isStartedSinceProcessStart } from './proc.ts';
 import { buildCapabilityString, probeJobExecutor } from './jobCapability.ts';
 // [2026-11-15 · 订正 31 · M0.5] 浏览器池接线状态 ⇒ 决定要不要声明 browser=1
 import { hasBrowserTabPool } from './browser.ts';
@@ -54,6 +57,10 @@ import { hasBrowserTabPool } from './browser.ts';
 import { hasClaudeCodeSessions, listClaudeSessions } from './claudeCodeSession.ts';
 // [T-086] QMT bridge 本机可用性（只声明能力，不下单、不连服务端）
 import { qmtAvailable } from './qmtBridge.ts';
+// ★ [2026-11-26 · T-159] Git Bash 探测（`pc_bash` 的能力键判据）
+import { bashExists } from './bashPath.ts';
+// ★ [2026-11-26 · T-160] PowerShell 探测（`pc_powershell` 的能力键判据）
+import { powershellExists } from './powershellPath.ts';
 import { emitJobsChanged } from './jobView.ts';
 import type { JobReportPayload } from './jobReporter.ts';
 // ★ [2026-11-17] 解绑 / 登出 ⇒ 清掉上一账号在本机的作业 / 派单 / 审计记录。
@@ -61,7 +68,7 @@ import { clearAccountScopedLocalData } from './accountScope.ts';
 // ★ [2026-11-19 · T-068 / T-072] peer notice 读侧 + 后台 job 管理器。
 import { claudeCodePeerInbox, type DispatchedNotice } from './claudeCodePeerInbox.ts';
 import { readNewAssistantText, findResultBlockByTaskId } from './claudeCodeResultWatcher.ts';
-import { parseGaclawResultBlock } from './claudeResultFormat.ts';
+import { parseGaclawResultBlocks } from './claudeResultFormat.ts';
 // ★ [T-088] 后台任务失败/断链/用户打断 ⇒ 统一机器事件出口。
 import {
   emitMachineEvent,
@@ -77,6 +84,63 @@ import {
 export function apiBase(): string {
   const raw = process.env.GACODE_API_BASE || 'https://www.gaga.sale/api/v1';
   return String(raw).replace(/\/+$/, '');
+}
+
+/**
+ * ★ [T-175] **主进程侧**的 access token 刷新器（默认实现）。
+ *
+ * ## 为什么主进程能自己刷
+ *
+ *   主进程持有 `refresh-token.json`（`%APPDATA%/Gacode/`，渲染层 hydrate 时写的）
+ *   ⇒ 能直接调 `POST /auth/refresh` 换一个**新的** access token。
+ *
+ * ## 为什么必须有它（生产实证 2026-11-27）
+ *
+ *   access token 由**渲染层**推给主进程（`gacode:client-tool-set-token`），
+ *   而刷新只在**渲染层自己发请求收到 401** 时才发生
+ *   ⇒ 主进程这条路上的 token 会一直过期
+ *   ⇒ 后台任务结果的 D3 上行拿到 401 ⇒ 回报送不到服务端
+ *   ⇒ 派单账永远 running ⇒ 横幅不消失 ⇒ **Cody 收不到后台任务回报**。
+ *
+ * ⚠️ refresh token 是 **rotation** 语义（旧的立刻作废）⇒ 刷新必须**单飞**
+ *   （`DeviceClient.refreshAccessToken` 已经保证）。
+ */
+export async function refreshAccessTokenFromDisk(): Promise<string | null> {
+  try {
+    // 读盘（跟渲染层 auth-refresh.ts 同一条路：主进程读同一个文件）。
+    const {
+      readRefreshTokenForRefresh,
+      writeRefreshTokenForRefresh,
+    } = await import('./refreshTokenStore.ts');
+    const rt = await readRefreshTokenForRefresh();
+    if (!rt) return null;
+    const r = await fetch(`${apiBase()}/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken: rt }),
+    });
+    if (!r.ok) {
+      logDevice(`token 刷新失败 HTTP ${r.status}`);
+      return null;
+    }
+    const json = (await r.json().catch(() => null)) as {
+      ok?: boolean;
+      data?: { accessToken?: string; refreshToken?: string };
+    } | null;
+    if (!json?.ok || !json.data?.accessToken) return null;
+    // rotation ⇒ 新的 refreshToken 必须**立刻落盘**（旧的已作废）。
+    if (json.data.refreshToken) {
+      try {
+        await writeRefreshTokenForRefresh(json.data.refreshToken);
+      } catch (e) {
+        logDevice(`新 refreshToken 落盘失败: ${(e as Error).message}`);
+      }
+    }
+    return json.data.accessToken;
+  } catch (e) {
+    logDevice(`token 刷新异常: ${(e as Error).message}`);
+    return null;
+  }
 }
 
 /** `deviceId` 文件（L-25a：安装实例级 UUID，⛔ 不用硬件指纹）。 */
@@ -193,6 +257,45 @@ function deviceName(): string {
 }
 
 /**
+ * 把调用方给的 headers 与 `Bearer <token>` 合成**最终要发的那一份**。
+ *
+ * ## 为什么不能直接 spread（T-179 · 现网 bug）
+ *
+ * 调用方（`ccSessionToolService.authHeaders()`）写的是**小写** `authorization`，
+ * 而 `authFetchInternal` 过去写**大写** `Authorization`：
+ *
+ * ```ts
+ * headers: { ...init.headers, ...(token ? { Authorization: `Bearer ${token}` } : {}) }
+ * ```
+ *
+ * ⇒ 合并后的普通对象里同时存在 `authorization` 和 `Authorization` 两个 key
+ * ⇒ undici/Node 的 `Headers` **大小写不敏感**归并，**逗号拼接**两个值：
+ *
+ * ```
+ * authorization: "Bearer <旧>, Bearer <新>"
+ * ```
+ *
+ * ⇒ 服务端 `@fastify/jwt` 解析出畸形 Bearer ⇒ **恒 401**
+ * ⇒ 401 自愈（刷新 token）也没用，重试还是双值 ⇒ `/devices/cc/messages`
+ *   （CC→Cody 回报主链路）永久失败。
+ *
+ * ## 契约
+ *
+ *   · 先归一成 `Headers`（`init.headers` 可能是普通对象 / Headers / 元组数组）；
+ *   · **删掉任何大小写形式的 authorization**，再写唯一一份；
+ *   · `token` 为 null ⇒ 不写（交回调用方自己那份……同样要先删，避免脏值）。
+ */
+function withBearer(
+  headers: RequestInit['headers'],
+  token: string | null,
+): Headers {
+  const h = new Headers(headers as ConstructorParameters<typeof Headers>[0]);
+  h.delete('authorization');
+  if (token) h.set('Authorization', `Bearer ${token}`);
+  return h;
+}
+
+/**
  * 设备通道的本地日志（落 `%APPDATA%/Gacode/client-tools.log`）。
  *
  * ## 为什么落文件而不是只 console.log
@@ -264,12 +367,30 @@ export function deviceCapabilities(): string {
   const claudeCode = hasClaudeCodeSessions();
   // ★ [T-086] QMT bridge 命令/配置存在才声明 qmt=1（安全降级；能力头不做鉴权，闸门在 qmtBridge/gate）
   const qmt = qmtAvailable();
-  _capabilitiesCache = buildCapabilityString({ pty, job: true, browser, claudeCode, qmt });
+  // ★ [2026-11-26 · T-159] Git Bash 直连（`pc_bash`）：**探测到 bash.exe 才声明 `bash=1`**。
+  //   ⚠️ 独立能力键（**不复用 `pty`**）—— 没装 Git Bash 的机器**不该**收到 `pc_bash`
+  //   ⇒ 否则模型调了必然失败（「找不到 bash.exe」）⇒ 整轮空转（同 pty 探测失败的处置口径）。
+  const bash = bashExists();
+  // ★ [2026-11-26 · T-160] PowerShell 直连（`pc_powershell`）：**探测到解释器才声明 `powershell=1`**。
+  //   ⚠️ 独立能力键（既不复用 `bash` 也不复用 `pty`）⇒ 与 `pc_bash` 互不干扰：
+  //   没装 PowerShell 的机器**不该**收到 `pc_powershell` ⇒ 否则模型调了必然失败 ⇒ 整轮空转。
+  const powershell = powershellExists();
+  _capabilitiesCache = buildCapabilityString({ pty, job: true, browser, claudeCode, qmt, bash, powershell });
   if (browser) {
     logDevice('浏览器池已接线 ⇒ 能力表声明 browser=1（pc_browser_* 可下发）');
   }
   if (claudeCode) {
     logDevice('本机有 Claude Code 会话登记 ⇒ 能力表声明 claude-code=1（pc_cc_* 可下发）');
+  }
+  if (bash) {
+    logDevice('本机有 Git Bash ⇒ 能力表声明 bash=1（pc_bash 可下发）');
+  } else {
+    logDevice('本机没找到 Git Bash ⇒ 不声明 bash（pc_bash 不下发）');
+  }
+  if (powershell) {
+    logDevice('本机有 PowerShell ⇒ 能力表声明 powershell=1（pc_powershell 可下发）');
+  } else {
+    logDevice('本机没找到 PowerShell ⇒ 不声明 powershell（pc_powershell 不下发）');
   }
   return _capabilitiesCache;
 }
@@ -410,6 +531,10 @@ function machineEventDeps(client: DeviceClient): MachineEventDeps {
     apiBase,
     accessToken: () => client.getAccessToken(),
     deviceId: () => getDeviceId(),
+    // ★ [T-175] 机器事件投回业务会话（`POST /devices/cc/messages`）——
+    //   走 authFetch ⇒ 401 自动续期（否则机器事件一次 401 就永久丢，
+    //   因为 outbox 的 `readPendingOutbox` 全仓零调用 ⇒ 没有补发）。
+    authFetch: (url, init) => client.authFetch(url, init, '机器事件'),
     // ★ reply_to 可用时把 channel-status 注记也写进目标 CC 会话（best-effort）。
     writeChannelStatus: async (sessionId, notice) => {
       // 延迟 import 避免顶层循环（claudeCodePeer → deviceClient 在 executor 里用）。
@@ -429,6 +554,37 @@ function machineEventDeps(client: DeviceClient): MachineEventDeps {
  * 从派单 / 作业记录里取机器事件上下文。
  * ⚠️ `sessionId` 缺失 ⇒ 不发（`buildMachineEvent` 会返回 null）—— 宁可少发，不发错会话。
  */
+/**
+ * ★ [T-165 · D3/D4] 这条作业**此刻是否还真的在跑**。
+ *
+ * ## 三个判据（任一不满足 ⇒ 不在跑）
+ *
+ *   ① **本机作业表里没有这一行** ⇒ 没起过 / 已清掉 ⇒ 不在跑。
+ *   ② **进程已死**（`isProcessAlive` 为 false）⇒ 不在跑。
+ *   ③ ⚠️ **pid 复用防护**：作业的起始时刻**早于本进程启动时刻**
+ *      ⇒ 它属于**上一次**启动 ⇒ 即便 pid「活着」（被别的进程复用了）也不是我们的作业
+ *      ⇒ 不在跑。
+ *
+ * ## 为什么必须有 ③
+ *
+ *   PC 重启后旧 pid 很快会被系统回收并复用给别的进程 ⇒ 只看 ② 会误判「还活着」
+ *   ⇒ 重启死锁（D3）解不掉 ⇒ 任务永久搁死。
+ *
+ * @param pendingId 派单/作业 id
+ * @param startedAt 作业起始时刻（epoch ms；缺省用作业表里的）
+ */
+function isLocalJobAlive(pendingId: string, startedAt?: number | null): boolean {
+  const job = getJob(pendingId);
+  if (!job) return false;                       // ① 作业表里没有 ⇒ 没在跑
+  const pid = job.pid;
+  if (!pid || pid <= 0) return false;           // 没有 pid ⇒ 没真正起来
+  if (!isProcessAlive(pid)) return false;       // ② 进程已死
+  const started = Number(startedAt ?? job.startedAt ?? 0);
+  // ③ pid 复用防护：起始时刻早于本进程启动 ⇒ 属于上一次启动 ⇒ 不是我们的作业
+  if (!isStartedSinceProcessStart(started)) return false;
+  return true;
+}
+
 function eventContextFromDispatch(
   pendingId: string,
   reason: string | null,
@@ -520,6 +676,25 @@ interface PeerJob {
   replyTo: MachineEventContext['replyTo'] | null;
   /** ★ [T-121] 第一次看到对方产出新正文的时刻（ms epoch）；没看到过 ⇒ null。 */
   firstReplyTextAt: number | null;
+  /**
+   * ★ [T-174-ccreport] **最近一次**看到对方产出新正文的时刻（ms epoch）；没看到过 ⇒ null。
+   *
+   * ## 为什么宽限窗口必须从「最近一次」算起（生产实证 2026-11-27）
+   *
+   *   `c3dc4245f7f63a3321756404`：注入 01:03:48，会话随后**一直在干活**（跑全量单测），
+   *   期间不断产出新正文；02:14:03 还刚写了一段进度小结，**17 秒后**（02:14:20）
+   *   这条派单被判「已等待 120s 且会话已空闲」⇒ error。
+   *
+   *   病根：宽限窗口按 `firstReplyTextAt` 算 ⇒ 第一次回话在 01:03:55，
+   *   到 02:14 早已过了 120s ⇒ **不管对方还在不在干活**都会收口。
+   *   而 `recStatus === 'idle'` 这个「终态」判据在长任务里**并不可靠**——
+   *   会话在两次工具调用之间本来就会短暂 idle ⇒ 于是「正在干活」被当成「干完了没交结果」。
+   *
+   *   ⇒ 改成从 `lastReplyTextAt` 算：只有**连续 120s 没有任何新正文**才允许收口
+   *     ⇒ 还在产出的会话不会被提前判死；真停下来的会话 120s 后照常收口（横幅仍会消失）。
+   *   ⇒ 24h deadline 仍是最终兜底（对方一直挂着的极端情况）。
+   */
+  lastReplyTextAt: number | null;
 }
 
 /** peer-job 上报载荷（复用 D3 的 JobReport 形状）。 */
@@ -558,21 +733,52 @@ export class PeerJobManager {
     this.started = false;
   }
 
-  /** 启动扫 dispatchLedger：未上报的 pc_cc_send 无法重建订阅映射 ⇒ 报一次失败，防孤儿。 */
+  /**
+   * 启动扫 dispatchLedger：把**上一轮启动遗留的僵尸 running** 判死并销账。
+   *
+   * ## ★ [T-165 · D3] 为什么要扩到「所有工具」
+   *
+   *   改前这里**只处理 `pc_cc_send`**（`entry.tool !== 'pc_cc_send'` 就跳过），
+   *   ⇒ 其余工具（`pc_shell` / `pc_bash` / `pc_powershell` / `pc_job_start` …）
+   *   的 `running` 残留**完全没人管** ⇒ 永久搁死（事故 4beaef00、cd562600 两例同型）。
+   *
+   * ## 判死口径（见 `isZombieRunningDispatch`）
+   *
+   *   账本 `running` **且**作业**不可能还在跑**（没有作业行 / 进程已死 /
+   *   起始时刻早于本进程启动 ⇒ pid 复用）⇒ 判死 ⇒ 回传 `return_failed` 让**服务端销账**。
+   *
+   *   ⚠️ **选判死而非重跑**：重跑有副作用（命令可能已执行一半），
+   *   判死只把状态收敛掉 ⇒ 不产生任何重复副作用。
+   */
   recoverOrphans(): void {
     for (const entry of listDispatchEntries()) {
-      if (entry.tool !== 'pc_cc_send' || entry.state === 'reported') continue;
-      void this.reportOnce(entry.pendingId, {
-        status: 'error',
-        error: '进程重启导致 peer notice 订阅丢失，请重新派单',
-      }).then((ok) => {
-        // 无 reporter（未接线）⇒ reportJobResult 不会跑 ⇒ 本地补终态 + 机器事件；
-        // 有 reporter 但失败时它已经发过（同 idempotencyKey 幂等）。
-        if (!ok && !this.report) {
-          void settleWithMachineEvent(deviceClient, entry.pendingId, 'return_failed',
-            '进程重启导致 peer notice 订阅丢失，回传失败');
-        }
+      if (!entry || entry.state === 'reported') continue;
+
+      // ── ① `pc_cc_send`：订阅映射没法重建 ⇒ 老口径报一次失败（保持不变）────
+      if (entry.tool === 'pc_cc_send') {
+        void this.reportOnce(entry.pendingId, {
+          status: 'error',
+          error: '进程重启导致 peer notice 订阅丢失，请重新派单',
+        }).then((ok) => {
+          // 无 reporter（未接线）⇒ reportJobResult 不会跑 ⇒ 本地补终态 + 机器事件；
+          // 有 reporter 但失败时它已经发过（同 idempotencyKey 幂等）。
+          if (!ok && !this.report) {
+            void settleWithMachineEvent(deviceClient, entry.pendingId, 'return_failed',
+              '进程重启导致 peer notice 订阅丢失，回传失败');
+          }
+        });
+        continue;
+      }
+
+      // ── ★ [D3] 其余工具：僵尸 running ⇒ 判死 + 让服务端销账 ────────────
+      if (!isZombieRunningDispatch(entry, isLocalJobAlive(entry.pendingId, entry.startedAt))) {
+        continue;
+      }
+      const reason = '进程重启导致该作业已不存在（命令未完成），已判死并结账，请重新派单';
+      console.warn('[client-tools/device] 发现重启遗留的僵尸 running 派单 ⇒ 判死销账:', {
+        pendingId: entry.pendingId, tool: entry.tool,
       });
+      void settleWithMachineEvent(deviceClient, entry.pendingId, 'return_failed', reason);
     }
   }
 
@@ -599,6 +805,7 @@ export class PeerJobManager {
       businessSessionId: null,
       replyTo: null,
       firstReplyTextAt: null,
+      lastReplyTextAt: null,
     };
     this.jobs.set(pendingId, job);
     const deadline = setTimeout(() => {
@@ -723,8 +930,15 @@ export class PeerJobManager {
       if (text) {
         // ★ [T-121] 记住「对方确实回过话」这一事实 —— 它是下面「无结果块」收口的起点。
         if (job.firstReplyTextAt === null) job.firstReplyTextAt = Date.now();
-        const hit = parseGaclawResultBlock(text);
-        if (hit && hit.task_id === job.taskId) {
+        // ★ [T-174-ccreport] 同时刷新「最近一次回话」时刻 —— 宽限窗口从它算起
+        //   （见 PeerJob.lastReplyTextAt 的注释：按 first 算会把「还在干活」的会话提前判死）。
+        job.lastReplyTextAt = Date.now();
+        // ★ [T-174-ccreport] 同一条 assistant 补全可能含多个 task_id 的结果块
+        //   （生产实证：两个补投块写在同一条消息里）⇒ 按 job.taskId 精确挑，
+        //   不再让「第一个块不是我的」把本条派单拖到 120s no-block 收口。
+        // ⚠️ 挑不到就继续等（不许退回第一个块 —— 那会把别的任务的结论当成本次结果）。
+        const hit = parseGaclawResultBlocks(text).find((b) => b.task_id === job.taskId);
+        if (hit) {
           await this.settle(pendingId, {
             status: 'ok',
             stdout: JSON.stringify({
@@ -745,6 +959,11 @@ export class PeerJobManager {
       // ★ [T-141] no-block 收口只在**会话真终态**后才允许：
       //   firstReplyTextAt 只作观测，不再直接触发 error（防「结果块已输出但增量漏读」误报）。
       //   exit/unavailable notice 或 registry idle 都算终态；24h deadline 仍是最终兜底。
+      // ★ [T-174-ccreport] 宽限窗口改从 **lastReplyTextAt**（最近一次新正文）算起：
+      //   `recStatus === 'idle'` 在长任务里不可靠（两次工具调用之间本来就会短暂 idle），
+      //   按 first 算 ⇒ 只要开始干活超过 120s，后面**还在产出**也会被收口判死
+      //   （生产实证 c3dc4245…：02:14:03 还在写小结，17 秒后就被判「已等待 120s」）。
+      //   ⇒ 只有**连续 120s 没有任何新正文**才收口 ⇒ 真停下来的会话照旧 120s 后收口。
       const recStatus = (() => {
         try { return String(listClaudeSessions().find((s) => s.sessionId === job.sessionId)?.status || ''); }
         catch { return ''; }
@@ -754,8 +973,8 @@ export class PeerJobManager {
         || recStatus === 'idle';
       if (
         terminal
-        && job.firstReplyTextAt !== null
-        && Date.now() - job.firstReplyTextAt >= PEER_JOB_NO_BLOCK_GRACE_MS
+        && job.lastReplyTextAt !== null
+        && Date.now() - job.lastReplyTextAt >= PEER_JOB_NO_BLOCK_GRACE_MS
       ) {
         await this.settle(pendingId, {
           status: 'error',
@@ -844,6 +1063,127 @@ class DeviceClient {
   private lastError: string | null = null;
   private replacedDeviceId: string | null = null;
   /**
+   * ★ [T-175] **access token 刷新器**（可注入）—— 主进程没有登录态，
+   *   但它**能读 refreshToken**（`refresh-token.json` + `gacode:auth-read-refresh-token`）。
+   *
+   *   ## 为什么必须有它（生产实证 2026-11-27）
+   *
+   *     后台任务结果的 D3 上行（`POST /devices/tasks/:pendingId/result`）拿到 **401**
+   *     ⇒ 结果送不到服务端 ⇒ 派单账永远 `settled:false / running`
+   *     ⇒ 「等待后台任务完成…」横幅不消失 + 服务端起不了汇报轮
+   *     ⇒ **Cody 收不到后台任务回报**（真机 session 1193 · T-148）。
+   *
+   *     根因：`uploadResult` 只特判 409，401 直接归 `HTTP_401` 标失败 ⇒ **不重试**。
+   *     而 access token 是**渲染层**推过来的（`gacode:client-tool-set-token`），
+   *     只有渲染层自己发请求触发 401 时才会刷新 ⇒ 主进程这条路上**没人刷新**。
+   *
+   *   ## 契约
+   *
+   *     · 返回**新的** access token（null = 刷新失败 ⇒ 不重试，如实标失败）；
+   *     · **单飞**（并发调用只刷一次）—— 服务端 refresh token 是 rotation
+   *       （旧的立刻作废）⇒ 并发刷新会互相作废；
+   *     · 拿到新 token 后**必须** `setAccessToken` ⇒ 后续请求都用新的。
+   */
+  private tokenRefresher: (() => Promise<string | null>) | null = null;
+  /** 单飞用的 in-flight promise（并发调用共用同一个）。 */
+  private refreshing: Promise<string | null> | null = null;
+
+  /**
+   * ★ [T-175] 注入 token 刷新器（由 ipc.ts / main.ts 在启动时调一次）。
+   *
+   * 不传 ⇒ 401 仍然按老行为（标失败不重试）⇒ 行为逐字不变。
+   */
+  setTokenRefresher(fn: (() => Promise<string | null>) | null): void {
+    this.tokenRefresher = fn;
+  }
+
+  /**
+   * ★ [T-175] 刷新 access token（**单飞**）。
+   *
+   * ⚠️ 单飞是硬要求：服务端 refresh token 是 rotation 语义（旧的立刻作废）
+   *   ⇒ 并发刷新会互相作废 ⇒ 两个调用都拿到 null。
+   */
+  private async refreshAccessToken(): Promise<string | null> {
+    const refresher = this.tokenRefresher;
+    if (!refresher) return null;
+    if (this.refreshing) return this.refreshing;
+    const p = (async () => {
+      try {
+        const fresh = await refresher();
+        if (fresh && fresh !== this.accessToken) {
+          // ⚠️ 必须同步更新内存那份 ⇒ 后续请求都用新 token。
+          this.setAccessToken(fresh);
+        }
+        return fresh;
+      } catch (e) {
+        logDevice(`token 刷新异常: ${(e as Error).message}`);
+        return null;
+      } finally {
+        this.refreshing = null;
+      }
+    })();
+    this.refreshing = p;
+    return p;
+  }
+
+  /**
+   * ★ [T-175] **带 401 自动续期**的 fetch —— 主进程所有带 Bearer 的请求都走它。
+   *
+   *   ## 为什么要有
+   *
+   *     access token 会过期（生产日志：401 共 13.5 万次，横跨所有需鉴权端点）。
+   *     主进程是**长驻**的 ⇒ 它手上的 token 会在某个时刻过期，
+   *     而**只有渲染层发请求时**才会触发刷新 ⇒ 主进程这条路会一直拿着旧 token。
+   *
+   *   ## 契约
+   *
+   *     · 401 ⇒ 刷新 token ⇒ **重试一次**（只一次，不死循环）；
+   *     · 刷新失败 / 重试后仍 401 ⇒ **如实返回那个 401 响应**
+   *       （由调用方按各自口径标失败 ⇒ 不静默吞掉）。
+   */
+  /**
+   * ★ [T-175] **对外暴露**带 401 续期的 fetch —— 给那些**不经过 deviceClient**
+   * 但同样要带 Bearer 的模块用（例：`ccSessionToolService` 的 CC→Cody 回传主链路）。
+   *
+   * ⚠️ 那类模块原本**自有一套** `authHeaders` + `fetchJson`
+   *   ⇒ 完全绕过 deviceClient ⇒ 401 不会自愈 ⇒ CC 的产出送不出去 ⇒ Cody 收不到。
+   */
+  authFetch(
+    url: string,
+    init: RequestInit = {},
+    label = 'request',
+  ): Promise<Response> {
+    return this.authFetchInternal(url, init, label);
+  }
+
+  private async authFetchInternal(
+    url: string,
+    init: RequestInit = {},
+    label = 'request',
+  ): Promise<Response> {
+    const doFetch = (token: string | null) =>
+      fetch(url, {
+        ...init,
+        headers: withBearer(init.headers, token),
+      });
+    let res: Response;
+    try {
+      res = await doFetch(this.accessToken);
+    } catch (e) {
+      throw e;
+    }
+    if (res.status !== 401) return res;
+    // 401 ⇒ 刷一次 token 再试一次。
+    const fresh = await this.refreshAccessToken();
+    if (!fresh) {
+      logDevice(`${label} 401 且 token 刷新失败 ⇒ 如实返回 401`);
+      return res;
+    }
+    logDevice(`${label} 401 ⇒ 已刷新 token，重试一次`);
+    return doFetch(fresh);
+  }
+
+  /**
    * ★ [2026-11-17] **已被解绑**（用户主动解绑 / 账号登出）。
    *
    * ⛔ 为 true 时**不注册、不重连** ⇒ 解绑是真的解绑，不是「解完几秒又抢回来」。
@@ -879,9 +1219,63 @@ class DeviceClient {
 
   // ── P6 · 正在跑的任务 ──────────────────────────────────────────────────
 
-  /** 当前正在跑的任务列表（给 UI 显示「你的电脑上现在在跑什么」）。 */
+  /**
+   * 当前正在跑的任务列表（给 UI 显示「你的电脑上现在在跑什么」）。
+   *
+   * ★ [T-165 · D4] **长跑作业也纳入这个集合**。
+   *
+   * ## 病根
+   *
+   *   改前只返回 `this.running` —— 那是「**本进程内正在执行的工具**」。
+   *   而**后台长跑作业是 detached 的独立进程**，派单即返回就**出队**了
+   *   ⇒ 压根不在 `this.running` 里
+   *   ⇒ 「正在你的电脑上执行 N」长期为 **0**（长跑任务根本进不来）。
+   *
+   * ## 修法
+   *
+   *   合并**本机作业表**（`local-jobs.jsonl`，落盘）里
+   *   **状态非终态**且**进程还活着**的作业 ⇒ 一起返回。
+   *
+   * ## 为什么不算「进程已死」的陈旧作业
+   *
+   *   否则数字会虚高且**永远不降**（作业早没了但一直显示在跑）。
+   *   ⇒ 复用 D3 的 `isLocalJobAlive`（含 pid 复用防护）。
+   *
+   * ## 去重
+   *
+   *   同一作业可能同时在 `this.running` 与作业表里 ⇒ 按 `pendingId` 去重。
+   */
   runningTasks(): RunningClientTask[] {
-    return Array.from(this.running.values()).map((v) => ({ ...v.task }));
+    const out: RunningClientTask[] = [];
+    const seen = new Set<string>();
+
+    // ① 本进程内正在执行的工具（原有行为，一个字不改）。
+    for (const v of this.running.values()) {
+      if (!v || !v.task) continue;
+      if (seen.has(v.task.pendingId)) continue;
+      seen.add(v.task.pendingId);
+      out.push({ ...v.task });
+    }
+
+    // ② ★ [D4] 长跑作业（detached 独立进程）—— 原来完全进不来。
+    for (const job of listJobs()) {
+      if (!job || !job.id) continue;
+      if (seen.has(job.id)) continue;                 // 去重
+      if (isTerminalJobStatus(job.status)) continue;   // 终态 ⇒ 不算在跑
+      if (!isLocalJobAlive(job.id, job.startedAt)) continue;  // 进程已死 / pid 复用 ⇒ 不算
+      seen.add(job.id);
+      out.push({
+        pendingId: job.id,
+        tool: job.serviceId || job.id,
+        title: job.summary || null,
+        sessionId: job.sessionId || null,
+        originClient: null,
+        startedAt: job.startedAt || 0,
+        mode: 'background',
+      });
+    }
+
+    return out;
   }
 
   /** 订阅「正在跑的任务」变化。 */
@@ -1243,7 +1637,8 @@ class DeviceClient {
    * ⚠️ 服务端固定写身份（`senderRole=external_agent` / `isUserMessage=false` /
    *    `isAuthorization=false`）⇒ **不会**冒成用户气泡、**不是**用户授权。
    *
-   * @returns 服务端收下了吗
+   * @returns `{ ok, duplicate }`（T-166 · D2）—— `duplicate=true` 表示同 task_id 的 MCP 回报已落 inbox，
+   *   服务端幂等吞掉了本次投递 ⇒ 采集器据此**静默销账**，不再覆盖成失败摘要。
    */
   async sendCollectedResult(
     businessSessionId: string,
@@ -1251,10 +1646,10 @@ class DeviceClient {
     taskId: string,
     idempotencyKey: string,
     ccSessionId?: string | null,
-  ): Promise<boolean> {
+  ): Promise<{ ok: boolean; duplicate: boolean }> {
     if (!this.accessToken) {
       logDevice('[T-154-cc] 没有 token ⇒ 结果投不回去');
-      return false;
+      return { ok: false, duplicate: false };
     }
     const body: Record<string, unknown> = {
       sessionId: businessSessionId,
@@ -1264,24 +1659,34 @@ class DeviceClient {
     };
     if (ccSessionId) body.ccSessionId = ccSessionId;
     try {
-      const res = await fetch(`${apiBase()}/devices/cc/messages`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          Authorization: `Bearer ${this.accessToken}`,
-          'x-device-id': getDeviceId(),
+      // ★ [T-175] 走 authFetch —— 401 ⇒ 刷新 token ⇒ 重试一次。
+      //   （这条是 CC 采集到的结果投回业务会话 ⇒ Cody 收得到的关键路径。）
+      const res = await this.authFetch(
+        `${apiBase()}/devices/cc/messages`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-device-id': getDeviceId(),
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-      });
+        'CC结果回投',
+      );
       if (!res.ok) {
         logDevice(`[T-154-cc] 结果回投失败（${res.status}）: ${businessSessionId}`);
-        return false;
+        return { ok: false, duplicate: false };
       }
-      logDevice(`[T-154-cc] 结果已回投到会话 ${businessSessionId}`);
-      return true;
+      let duplicate = false;
+      try {
+        const j = await res.json();
+        duplicate = !!(j && (j as any).duplicate);
+      } catch { /* 老服务端没回 JSON ⇒ 按非重复处理 */ }
+      logDevice(`[T-166-D2] 结果回投到会话 ${businessSessionId}${duplicate ? ' · 幂等命中（MCP 已回报）' : ''}`);
+      return { ok: true, duplicate };
     } catch (e: any) {
       logDevice(`[T-154-cc] 结果回投异常: ${e && e.message}`);
-      return false;
+      return { ok: false, duplicate: false };
     }
   }
 
@@ -1346,21 +1751,24 @@ class DeviceClient {
   private async register(ac: AbortController): Promise<void> {
     const deviceId = getDeviceId();
     this.deviceId = deviceId;
-    const res = await fetch(`${apiBase()}/devices/register`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${this.accessToken}`,
-      },
-      body: JSON.stringify({
-        deviceId,
-        deviceName: deviceName(),
-        platform: os.platform(),
-        // ★ 这台设备自己的能力 ⇒ 服务端按**账号的设备能力**决定这一轮能不能派端侧工具。
-        capabilities: deviceCapabilities(),
-      }),
-      signal: ac.signal,
-    });
+    const res = await this.authFetch(
+      `${apiBase()}/devices/register`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          deviceId,
+          deviceName: deviceName(),
+          platform: os.platform(),
+          // ★ 这台设备自己的能力 ⇒ 服务端按**账号的设备能力**决定这一轮能不能派端侧工具。
+          capabilities: deviceCapabilities(),
+        }),
+        signal: ac.signal,
+    },
+      '设备注册',
+    );
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       // ★ [2026-11-17 · 修] 「这台电脑已经绑定到别的账号」（409）**不是**可重试的失败。
@@ -1383,16 +1791,18 @@ class DeviceClient {
 
   /** D2 SSE 长连。 */
   private async openStream(ac: AbortController): Promise<void> {
-    const res = await fetch(
+    // ★ [T-175] 走 authFetch —— 401 ⇒ 刷新 token ⇒ 重试一次。
+    //   （设备通道 401 ⇒ 通道建不起来 ⇒ 派单收不到 ⇒ 「我的电脑离线」误报。）
+    const res = await this.authFetch(
       `${apiBase()}/devices/events?deviceId=${encodeURIComponent(this.deviceId)}`,
       {
         headers: {
-          Authorization: `Bearer ${this.accessToken}`,
           'X-Device-Id': this.deviceId,
           Accept: 'text/event-stream',
         },
         signal: ac.signal,
       },
+      '设备SSE',
     );
     if (!res.ok || !res.body) {
       const text = await res.text().catch(() => '');
@@ -1401,6 +1811,20 @@ class DeviceClient {
     this.connected = true;
     logDevice('设备通道已连接（SSE 建立）');
     this.retryDelay = 3000;
+
+    // ★ [T-175] **补发 outbox 里未发出的机器事件** ——
+    //   通道连上 = 鉴权已通（token 有效）⇒ 此时补发最合适
+    //   （之前失败的原因往往就是 401 ⇒ token 过期 ⇒ 现在刚好能发出去）。
+    //   ⚠️ 后台执行，不阻塞通道建立。
+    void (async () => {
+      try {
+        const { flushPendingOutbox } = await import('./machineEvents.ts');
+        const r = await flushPendingOutbox(machineEventDeps(this));
+        if (r.sent) logDevice(`outbox 补发完成：${r.sent} 条已送达`);
+      } catch (e) {
+        console.warn('[machine-events] outbox 补发异常:', (e as Error).message);
+      }
+    })();
 
     let dataLines: string[] = [];
     for await (const line of readLines(res)) {
@@ -1486,6 +1910,12 @@ class DeviceClient {
     // ★ L-25l：按 pending_id 去重（跨重启也认 ⇒ 落盘）
     if (loadDone().includes(pendingId)) {
       console.log('[client-tools/device] 派单已结过，跳过:', pendingId);
+      // ★ [T-166 · D1] **也要销派单账**。
+      //   病根：`loadDone()`（去重表）命中就 return ⇒ **派单账永远停在 running**
+      //   ⇒ 服务端那条（保留 7 天）一直 unsettled ⇒ 重连补推会再推一次 ⇒ 账目永久错位。
+      //   ⚠️ 不记 error：它**已经**跑完并结过了（否则 PC 端会显示「失败」而实际是成功的）。
+      markDispatchReported(pendingId, null);
+      this.emitTasks();
       return;
     }
 
@@ -1518,7 +1948,17 @@ class DeviceClient {
       //   只有 `kind:'file'`（单文件）上传；`kind:'workspace'`（目录/项目）**不上传**
       //   （L-24o：目录产物不进交付中心，只报本机路径）。
       const withUrls = await this.uploadArtifacts(result);
-      await this.uploadResult(pendingId, withUrls);
+      const upload = await this.uploadResult(pendingId, withUrls);
+      // ★ [T-166 · D1] **同步路径也要销派单账**。
+      //   病根：这里原来只 `markDone`（去重表）⇒ **派单账永远停在 running** ⇒
+      //   服务端那条派单账（保留 7 天）一直 unsettled ⇒ 重连补推会**再推一次**。
+      //   ⚠️ 200 与 409 都要销：
+      //     · 200 ⇒ 本次真的送到了 ⇒ 正常销；
+      //     · 409（alreadySettled）⇒ 服务端那边已结（另一条路径抢赢）⇒ **照样销**，
+      //       但**不记 error**（服务端已 succeeded，标失败会误导用户）。
+      if (upload.ok) {
+        markDispatchReported(pendingId, upload.alreadySettled ? null : undefined);
+      }
       // ★ [T-108] pc_cc_* 可见性回执：设备只持有自己的 Bearer + deviceId，
       //   internal token 留在服务器；unified 窄端点校验派单归属后内部转发 peer-ack。
       await this.reportCcReceiptSafe(req, { status: 'visible', result });
@@ -1598,6 +2038,9 @@ class DeviceClient {
       //   ⚠️ 其余工具（detached 作业）行为**逐字不变**：只标 running，结果由巡检回传。
       markDispatch(pendingId, { state: 'running' });
       emitJobsChanged();
+      // ★ [T-165 · D4] 长跑作业起来了 ⇒ 「正在你的电脑上执行 N」的 N 要**升上去**
+      //   （长跑作业是 detached 进程 ⇒ 不在 this.running 里 ⇒ 之前这个数字永远是 0）。
+      this.emitTasks();
       return;
     }
 
@@ -1640,7 +2083,26 @@ class DeviceClient {
     }
     // 「已上报」⇒ 这条派单彻底完事（重连补推不会再起一个）。
     markJobReported(jobId, payload.stdout || payload.error || undefined);
+    // ★ [T-166 · D1] **409（服务端已结过）⇒ 销账但**不记 error**。
+    //   病根：服务端有**两条**结账路径抢同一条派单（端侧上行 / 结果注入自动结账）。
+    //   后到那条拿 409 ⇒ 端侧若把 409 当「失败」⇒ 账上留 error
+    //   ⇒ 用户看到「任务失败」，而服务端其实已 succeeded ⇒ **两本账永久错位**。
+    //   ⇒ 409 是**幂等成功**：本地账销掉、不标失败、不发失败机器事件。
+    if (upload.alreadySettled) {
+      // ⚠️ 按**服务端给的权威终态**决定记不记失败：
+      //   · succeeded（或是未知）⇒ 本地销账、不记失败（服务端已成功，标失败会误导用户）；
+      //   · 失败态（failed/error）⇒ 本地也记失败，两本账**语义一致**。
+      const srvFailed = upload.settledStatus === 'failed' || upload.settledStatus === 'error';
+      markDispatchReported(jobId, srvFailed ? (payload.error || `服务端终态=${upload.settledStatus}`) : null);
+      // ★ [T-165 · D4] 终态 ⇒ 「正在你的电脑上执行 N」的 N 要降下来。
+      this.emitTasks();
+      logDevice(`后台作业结果服务端已结过（409），本地账已销（服务端终态=${upload.settledStatus || '未知'}）: ${jobId}`);
+      return true;
+    }
     markDispatchReported(jobId, payload.error || null);
+    // ★ [T-165 · D4] 作业进终态 ⇒ 「正在你的电脑上执行 N」的 N 要**降下来**
+    //   （否则长跑作业完成后数字永远不降）。
+    this.emitTasks();
     logDevice(`后台作业结果已回传: ${jobId}（${payload.status}）`);
     return true;
   }
@@ -1680,11 +2142,14 @@ class DeviceClient {
           fd.append('deviceId', this.deviceId);
           fd.append('kind', a.kind);
           try {
-            res = await fetch(`${apiBase()}/devices/artifacts`, {
-              method: 'POST',
-              headers: { Authorization: `Bearer ${this.accessToken}` },
-              body: fd,
-            });
+            res = await this.authFetch(
+              `${apiBase()}/devices/artifacts`,
+              {
+                method: 'POST',
+                body: fd,
+              },
+              '产物上传',
+            );
           } catch (e) {
             console.warn(
               `[client-tools/device] 产物上传异常（第 ${attempt}/3 次）:`,
@@ -1893,23 +2358,27 @@ ${note}` : note,
       } catch (_) { /* 非 JSON stdout 用派单 session */ }
     }
     try {
-      const res = await fetch(`${apiBase()}/devices/cc/receipts`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.accessToken}`,
-          'X-Device-Id': this.deviceId,
+      // ★ [T-175] 走 authFetch（401 ⇒ 刷新 token ⇒ 重试一次）。
+      const res = await this.authFetch(
+        `${apiBase()}/devices/cc/receipts`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Device-Id': this.deviceId,
+          },
+          body: JSON.stringify({
+            pending_id: deliveryId,
+            delivery_id: deliveryId,
+            session_id: reportSessionId,
+            status: opts.status,
+            origin: 'pc_cc',
+            from_id: `pc:${tool}`,
+            note: opts.status === 'turn_acked' ? 'turn acked' : 'visible on pc',
+          }),
         },
-        body: JSON.stringify({
-          pending_id: deliveryId,
-          delivery_id: deliveryId,
-          session_id: reportSessionId,
-          status: opts.status,
-          origin: 'pc_cc',
-          from_id: `pc:${tool}`,
-          note: opts.status === 'turn_acked' ? 'turn acked' : 'visible on pc',
-        }),
-      });
+        'CC回执',
+      );
       if (!res.ok && res.status !== 409 && res.status !== 404) {
         const text = await res.text().catch(() => '');
         console.warn('[client-tools/device] cc receipt 回执失败:', res.status, text.slice(0, 160));
@@ -1926,26 +2395,46 @@ ${note}` : note,
    *   · `ok:true`  = 200（已送达）或 409（已结过，幂等成功）
    *   · `ok:false` = 其它（网络 / 401 / 404 / TASK_NOT_FOUND / 5xx）
    *     ⇒ 调用方统一标 `return_failed` + 发机器事件 + 清横幅。
+   *
+   * ★ [T-166 · D1] 新增 `alreadySettled` —— 区分**两种「ok:true」**：
+   *   · 200 ⇒ 本次上报**真的**送达服务端（不是我结的）⇒ 本地账正常销。
+   *   · 409 ⇒ **服务端那边已经结过了**（另一条结账路径抢赢了）⇒
+   *     本地账**照样要销**（否则 PC 账本永远 running、横幅挂着），
+   *     但**不能记 error**（那会让用户以为任务失败，实际服务端已 succeeded）。
+   *     ⇒ 调用方据此**销账但不标失败**。
    */
   private async uploadResult(
     pendingId: string,
     result: ClientToolResult,
-  ): Promise<{ ok: boolean; reason?: string }> {
+  ): Promise<{ ok: boolean; reason?: string; alreadySettled?: boolean; settledStatus?: string | null }> {
     try {
-      const res = await fetch(`${apiBase()}/devices/tasks/${encodeURIComponent(pendingId)}/result`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.accessToken}`,
-          'X-Device-Id': this.deviceId,
+      // ★ [T-175] 走 authFetch —— 401 ⇒ 刷新 token ⇒ 重试一次。
+      //   （这一条是「后台任务回报送不到服务端 ⇒ 横幅不消失 ⇒ Cody 收不到回报」的根因修法。）
+      const res = await this.authFetch(
+        `${apiBase()}/devices/tasks/${encodeURIComponent(pendingId)}/result`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Device-Id': this.deviceId,
+          },
+          body: JSON.stringify({ deviceId: this.deviceId, ...result }),
         },
-        body: JSON.stringify({ deviceId: this.deviceId, ...result }),
-      });
+        'D3结果上行',
+      );
       if (res.ok) return { ok: true };
       // 409 = 别人已经结过了（L-25n）⇒ 收工，不重试。
+      // ★ [T-166 · D1] **明确标记 alreadySettled** ⇒ 调用方知道「服务端已结」，
+      //   本地账要销、但**不是**失败（那会让用户以为任务失败，实际服务端已 succeeded）。
+      //   ⚠️ 顺带读服务端给的**权威终态**（settledStatus）⇒ 服务端判失败时本地也记失败。
       if (res.status === 409) {
-        logDevice(`结果已结过（409），收工: ${pendingId}`);
-        return { ok: true };
+        let settledStatus: string | null = null;
+        try {
+          const body = await res.json().catch(() => null) as { settledStatus?: unknown } | null;
+          if (body && typeof body.settledStatus === 'string') settledStatus = body.settledStatus;
+        } catch (_) { /* 读不到就当不知道（保守：只销账不记失败） */ }
+        logDevice(`结果已结过（409），收工: ${pendingId}${settledStatus ? `（服务端终态=${settledStatus}）` : ''}`);
+        return { ok: true, alreadySettled: true, reason: 'TASK_ALREADY_SETTLED', settledStatus };
       }
       // 其它错误 ⇒ 分类后交调用方标终态（横幅不许残留）。
       const text = await res.text().catch(() => '');

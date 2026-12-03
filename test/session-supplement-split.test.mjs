@@ -285,6 +285,10 @@ test("GC-P28-S5 历史行（metadata.inbox_id）⇒ 同一个合成 id", async (
   // ★ [2026-11-18 · T-039] api.ts 的 401 续期改为委托 `auth-refresh.ts`（单飞只有一份）
   //   ⇒ 临时模块图要把它一起搬进来（auth-refresh.ts 零 import ⇒ 不带别的）。
   writeModule(dir, "auth-refresh", repoSrc("src/lib/auth-refresh.ts"));
+  // ★ [T-288 · 2026-12-01] api.ts 的**运行时**依赖多了一个 `./machine-notice`
+  //   （机器信来源分类的读法 · notice_kind / notice_label / card_ref；
+  //   零 import ⇒ 不带别的）。
+  writeModule(dir, "machine-notice", repoSrc("src/lib/machine-notice.ts"));
   const api = await import(
     writeModule(dir, "api", repoSrc(API), {
       rewriteImports: [
@@ -294,6 +298,7 @@ test("GC-P28-S5 历史行（metadata.inbox_id）⇒ 同一个合成 id", async (
         ["notifications", "./notifications.mjs"],
         ["client-capabilities", "./client-capabilities.mjs"],
         ["sse/turn-identity", "./turn-identity.mjs"],
+        ["machine-notice", "./machine-notice.mjs"],
       ],
     })
   );

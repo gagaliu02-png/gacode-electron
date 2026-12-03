@@ -106,6 +106,7 @@ test("P5 [T-156] 首屏只 map 最近 N 条，nextCursor 指回上一页（老�
     ["turn-identity", "src/lib/sse/turn-identity.ts"],
     ["auth-refresh", "src/lib/auth-refresh.ts"],
     ["rich-events", "src/lib/rich-events.ts"],
+    ["machine-notice", "src/lib/machine-notice.ts"],
   ]) {
     writeModule(dir, name, repoSrc(path));
   }
@@ -114,12 +115,14 @@ test("P5 [T-156] 首屏只 map 最近 N 条，nextCursor 指回上一页（老�
       rewriteImports: [
         ["auth-refresh", "./auth-refresh.mjs"],
         ["rich-events", "./rich-events.mjs"],
+        ["machine-notice", "./machine-notice.mjs"],
         ["sse/turn-key-header", "./turn-key-header.mjs"],
         ["notifications", "./notifications.mjs"],
         ["client-capabilities", "./client-capabilities.mjs"],
         ["sse/turn-identity", "./turn-identity.mjs"],
         ["./auth-refresh", "./auth-refresh.mjs"],
         ["./rich-events", "./rich-events.mjs"],
+        ["./machine-notice", "./machine-notice.mjs"],
         ["./notifications", "./notifications.mjs"],
         ["./client-capabilities", "./client-capabilities.mjs"],
         ["./sse/turn-identity", "./turn-identity.mjs"],
@@ -157,9 +160,10 @@ test("P5 [T-156] 首屏只 map 最近 N 条，nextCursor 指回上一页（老�
     );
   try {
     const r = await api.getHistory("sess-1");
-    assert.equal(r.messages.length, 100, "首屏只保留最近 100 条（不是 500 条全塞进 DOM）");
-    assert.equal(r.messages[0].id, "401", "首屏第一条 = 第 401 条（" + "seq asc）");
-    assert.equal(r.messages[99].id, "500", "首屏最后一条 = 最新那条");
+    // ★ [T-183] 首屏 100 → 30（公网链路慢：100 条要 25s，30 条 ~5s）。
+    assert.equal(r.messages.length, api.HISTORY_INITIAL_LIMIT, "首屏只保留最近 N 条（不是 500 条全塞进 DOM）");
+    assert.equal(r.messages[0].id, "471", "首屏第一条 = 第 471 条（seq asc）");
+    assert.equal(r.messages[r.messages.length - 1].id, "500", "首屏最后一条 = 最新那条");
     // nextCursor = 上一页的 cursor（首屏最老那条之前）⇒ 老消息可达，不会像 1134 那样消失。
     assert.equal(r.nextCursor, "200", "nextCursor 指向上一页 ⇒ 老消息可继续取");
 
@@ -202,6 +206,7 @@ test("P6 [T-156] parsePhasesOnce: 一次 JSON.parse，两份结果同源且不�
     ["turn-identity", "src/lib/sse/turn-identity.ts"],
     ["auth-refresh", "src/lib/auth-refresh.ts"],
     ["rich-events", "src/lib/rich-events.ts"],
+    ["machine-notice", "src/lib/machine-notice.ts"],
   ]) {
     writeModule(dir, name, repoSrc(path));
   }
@@ -210,6 +215,7 @@ test("P6 [T-156] parsePhasesOnce: 一次 JSON.parse，两份结果同源且不�
       rewriteImports: [
         ["auth-refresh", "./auth-refresh.mjs"],
         ["rich-events", "./rich-events.mjs"],
+        ["machine-notice", "./machine-notice.mjs"],
         ["sse/turn-key-header", "./turn-key-header.mjs"],
         ["notifications", "./notifications.mjs"],
         ["client-capabilities", "./client-capabilities.mjs"],
@@ -246,6 +252,7 @@ test("P7 [T-156] getHistory 处理一条消息 ⇒ phases_json 只 JSON.parse �
     ["turn-identity", "src/lib/sse/turn-identity.ts"],
     ["auth-refresh", "src/lib/auth-refresh.ts"],
     ["rich-events", "src/lib/rich-events.ts"],
+    ["machine-notice", "src/lib/machine-notice.ts"],
   ]) {
     writeModule(dir, name, repoSrc(path));
   }
@@ -254,6 +261,7 @@ test("P7 [T-156] getHistory 处理一条消息 ⇒ phases_json 只 JSON.parse �
       rewriteImports: [
         ["auth-refresh", "./auth-refresh.mjs"],
         ["rich-events", "./rich-events.mjs"],
+        ["machine-notice", "./machine-notice.mjs"],
         ["sse/turn-key-header", "./turn-key-header.mjs"],
         ["notifications", "./notifications.mjs"],
         ["client-capabilities", "./client-capabilities.mjs"],

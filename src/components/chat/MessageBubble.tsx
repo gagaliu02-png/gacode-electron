@@ -39,7 +39,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { formatDistanceToNow } from "date-fns";
 import { zhCN } from "date-fns/locale";
 import { Markdown } from "../../lib/markdown";
-import { RichEventBubble, type RichEvent } from "./RichEventBubble";
+import { type RichEvent } from "./RichEventBubble";
 import { MessageMenu, type MessageAction } from "./MessageMenu";
 import { ReferenceFold } from "./ReferenceFold";
 import { QuoteReplyBlock } from "./QuoteReplyBlock";
@@ -47,6 +47,12 @@ import { TtsButton } from "./TtsButton";
 import { ExecutionTimeline, type ExecutionPhase } from "./ExecutionTimeline";
 import { CallTreeCard, type CallTreeNode } from "./CallTreeCard";
 import { FileIcon } from "../ui/Glyphs";
+// ★ [T-288 · 2026-12-01] **机器回报信的渲染条**（按 notice_kind 选图标 / 显示服务端抬头）。
+import { MachineNoticeStrip } from "./MachineNoticeStrip";
+// ★ [B9 · 2026-12-02] 会话里「交给 Cody 的卡片」⇒ 按 `card_ref` 查缓存渲染**真卡片**。
+//   缓存与查表逻辑在 `lib/card-ref.ts`（零 import 纯逻辑，可单测）；视觉与聚合页同源。
+import { CardRefBubble } from "./CardRefBubble";
+import { resolveCardRef, type CardRefMap, type CardRefEventLike } from "../../lib/card-ref";
 // ★ 重构轮 R2-PC (T-12): 终态分类的**表现形态**归到 sse/ 那一套 ——
 //   `presentTerminal` 是**唯一**的「终态 ⇒ 端侧文案/语气/要不要撤正文」判据。
 // ★ RC-5: 「未收到服务端回复」的文案也取**共享层**那一份 (G-3: 一处真值) ——
@@ -60,6 +66,31 @@ import {
 // ============================================================================
 // A2-D4-06 · 渲染层剥图 (抄 web `gacode-web/src/components/chat/MessageBubble.tsx:133-198`)
 // ============================================================================
+
+/**
+ * ★ [T-175] 把「没有 phases 的老数据」的富事件转成 timeline phase。
+ *
+ *   ## 为什么要转
+ *
+ *     老分支 `hasRichEvents && !hasPhases` 会把 thinking / tool_done /
+ *     各类「总结」事件**直接渲在正文里**，且不受 ExecutionTimeline 折叠控制
+ *     ⇒ 流式期间这些内容漏进 assistant 正文，终态后服务端 history 带 phases
+ *     回来又消失（gaga 报的 bug）。
+ *     ⇒ 转成 tool phase 交给 ExecutionTimeline ⇒ 统一走折叠区，行为一致。
+ *
+ *   ## 语义
+ *
+ *     富事件的形状本来就是 `{ type, ... }`，跟 `ExecutionPhase.event` 兼容
+ *     （ExecutionTimeline 展开时就是把它交给 RichEventBubble 渲染）。
+ *     ⚠️ 不丢任何一条事件 —— 只是换个容器。
+ */
+function richEventsToFallbackPhases(events: RichEvent[]): ExecutionPhase[] {
+  return events.map((ev) => ({
+    type: "tool" as const,
+    event: ev as unknown as Record<string, unknown>,
+    ts: Date.now(),
+  }));
+}
 
 /**
  * URL normalize helpers —— 解决「stream-end / 刷新页面后 server 重签 URL 导致
@@ -177,6 +208,41 @@ export interface MessageBubbleProps {
    *   ⚠️ 正文由**服务端**写 ⇒ 端侧只**显示**，**绝不本地合成**（契约 §4.2）。
    */
   isSystemNotice?: boolean;
+  /**
+   * ★ [T-288 · 2026-12-01] **机器信来源分类**（服务端 T-287 起写进 metadata）。
+   *
+   *   六档：`claude_code` / `background_task` / `my_cody` /
+   *   `other_cody_session` / `cron` / `machine_event`（降级档）。
+   *   null = 老消息 ⇒ 渲染走原有兜底，**逐字不变**。
+   */
+  noticeKind?: string | null;
+  /**
+   * ★ [T-288 · 2026-12-01] **服务端写好的中文抬头**（端侧**原样显示**，不合成）。
+   */
+  noticeLabel?: string | null;
+  /**
+   * ★ [T-199 · 2026-11-28] **卡片引用 id** —— 这一行是「交给 Cody」转交的卡片。
+   *
+   *   ⚠️ 判据顺序：**先于**系统注记（契约 §4.2）—— 卡片转交走 `agent_message`。
+   */
+  cardRef?: string | null;
+  /**
+   * ★ [B9 · 2026-12-02] **`card_ref` → 事件的缓存**（会话级，由 ChatDetail 维护）。
+   *
+   *   上下文里只有卡片 ID，卡片内容（标题/摘要/状态）不在消息里 ⇒
+   *   端侧独立拉一份 `GET /assistant/events`（与 Cody Today 聚合页同一份数据）
+   *   建这张表；命中就渲染**真卡片**，未命中退回占位。
+   *
+   *   ⚠️ 为 undefined/null（还没拉回来 / 拉失败）⇒ 全部走占位（老行为，逐字不变）。
+   */
+  cardRefMap?: CardRefMap | null;
+  /**
+   * ★ [B9] 点整张卡片（跳对应详情页 / 会话）。
+   *
+   *   不传 ⇒ 卡片不可点（纯展示）。安卓命中卡片后由 `CodyCardTarget.parse`
+   *   决定落点，PC 侧把决策交给上层（ChatDetail 有 navigate 能力）。
+   */
+  onCardRefClick?: (ev: CardRefEventLike) => void;
   /** chat-id-40: server metadata.quoted_message_id / quoted_content */
   quotedMessageId?: string | null;
   quotedContent?: string | null;
@@ -205,6 +271,15 @@ export interface MessageBubbleProps {
   toolCallCount?: number | null;
   /** ★ 服务端给的**逻辑**思考段数 (T-16) —— 有值则端侧不数帧。 */
   thinkingCount?: number | null;
+  /**
+   * ★ [T-175] **展开时按需拉明细**（首屏不下载思考正文）。
+   *
+   *   首屏服务端剥掉了 thinking 段（`include_phases=0`）⇒ 用户点开折叠区时
+   *   才去 `GET /yinian/messages/:id/phases` 取明细 ⇒ 父组件负责拉 + 回填。
+   */
+  onExpandPhases?: (() => void) | null;
+  /** ★ [T-175] 明细正在加载。 */
+  phasesLoading?: boolean;
   /**
    * ★ 终态分类 (T-12): completed / cancelled / filtered / failed / upstream_lost。
    *   `filtered` = 天眼命中 ⇒ 正文已被端侧撤掉 (purge)。
@@ -446,6 +521,8 @@ function AssistantBubble({
   elapsedMs,
   toolCallCount,
   thinkingCount,
+  onExpandPhases,
+  phasesLoading,
   terminalReason,
   startedAt,
   finishedAt,
@@ -468,6 +545,9 @@ function AssistantBubble({
   | "elapsedMs"
   | "toolCallCount"
   | "thinkingCount"
+  // ★ [T-175] 展开时按需拉明细
+  | "onExpandPhases"
+  | "phasesLoading"
   | "terminalReason"
   | "startedAt"
   | "finishedAt"
@@ -478,6 +558,12 @@ function AssistantBubble({
   const hasCallTree = !!callTree && callTree.length > 0;
   const hasContent = !!content && content.trim().length > 0;
   const hasPhases = !!phases && phases.length > 0;
+  // ★ [T-175] **有计数也算「有执行信息」** ——
+  //   首屏服务端剥掉了 thinking 段 ⇒ 有些消息 `phases` 为空但 `thinkingCount > 0`
+  //   ⇒ ⛔ 老判据（只看 phases）会让这类消息**整个气泡都不渲染**（连折叠区都没了）
+  //   ⇒ 用户看不到「思考 N 次」⇒ 更没法点开去拉明细。
+  const hasPhaseCounts =
+    (toolCallCount ?? 0) > 0 || (thinkingCount ?? 0) > 0;
   const timeAgo = createdAt ? formatAgo(createdAt) : "";
 
   // ====== M2 2A P0-3 实时秒表 (对齐 web `MessageBubble.tsx:221-251`) ======
@@ -535,7 +621,7 @@ function AssistantBubble({
   }
 
   // 空 + 没事件 → 完全不渲染 (流式刚开始那两个 frame)
-  if (!hasContent && !hasRichEvents && !hasCallTree && !hasPhases) return null;
+  if (!hasContent && !hasRichEvents && !hasCallTree && !hasPhases && !hasPhaseCounts) return null;
 
   return (
     <div className="flex justify-start items-start gap-1.5">
@@ -559,7 +645,7 @@ function AssistantBubble({
                思考还没产出正文时, 时间线就已经可见 (web 的气泡容器无条件渲染).
             ★ [批 G8 · 2026-11-02] 加 hasRichEvents: 富事件挪进气泡**内**后,
                「只有工具事件、没有正文」的消息也得有气泡装它 (web 同款). */}
-        {hasContent || hasPhases || hasRichEvents ? (
+        {hasContent || hasPhases || hasRichEvents || hasPhaseCounts ? (
           <div className="rounded-[16px] rounded-bl-[4px] bg-background border border-border text-foreground px-4 py-3 text-sm leading-relaxed shadow-sm">
             {/* A2-D4-02: 思考 / 工具时间线 (正文**上方**, 对齐 web MessageBubble.tsx:396-398).
                 phases 为空 ⇒ 组件自身 return null ⇒ 不渲染空框.
@@ -568,6 +654,9 @@ function AssistantBubble({
               phases={phases ?? []}
               toolCallCount={toolCallCount}
               thinkingCount={thinkingCount}
+              // ★ [T-175] 展开时按需拉明细（首屏不下载思考正文）。
+              onExpand={onExpandPhases ?? null}
+              loading={phasesLoading ?? false}
             />
             {hasContent ? (
               <>
@@ -587,12 +676,22 @@ function AssistantBubble({
                 子气泡里, 而不是直接在正文的地方显示」。
                 ⚠️ 兜底: 极老数据(有 richEvents 却**没有** phases)仍在正文渲染 ——
                    不让任何一条事件凭空消失 (正常路径走不到这里)。 */}
+            {/* ★ [T-175] 修「思考/工具总结漏进正文」——
+                老兜底分支 `hasRichEvents && !hasPhases` 把**所有**富事件
+                （含 thinking / tool_done / 各类「总结」）直接渲在正文里，
+                且**不受 ExecutionTimeline 的折叠控制** ⇒ 流式期间用户看到
+                「上下文思考 / 工具调用结果总结」混在 assistant 正文；
+                等终态后服务端 history 回来（带 phases）⇒ 走正常折叠路径
+                ⇒ 这些内容「又没了」。这正是 gaga 报的 bug。
+                ⇒ 改成：把缺 phases 的富事件**构造成 phases** 交给
+                  ExecutionTimeline ⇒ 统一走折叠区（默认收起，点开才看）。
+                ⚠️ 只在 `hasRichEvents && !hasPhases` 时才合成，正常路径逐字不变。 */}
             {hasRichEvents && !hasPhases ? (
-              <div className="mt-2 flex flex-col gap-2">
-                {richEvents!.map((ev, i) => (
-                  <RichEventBubble key={`ev-${i}-${String(ev.type)}`} event={ev} />
-                ))}
-              </div>
+              <ExecutionTimeline
+                phases={richEventsToFallbackPhases(richEvents!)}
+                toolCallCount={null}
+                thinkingCount={null}
+              />
             ) : null}
             {/* ★ R2-PC (T-12): 终态标记 —— 只有「非正常完成」才显形。
                 ⛔ 天眼 (filtered) 不是错误 ⇒ 用 warn 语气, 不弹红色报错。 */}
@@ -764,21 +863,71 @@ export function MessageBubble(props: MessageBubbleProps & { messageId: string })
     stripImageUrls,
     callTree,
     isSystemNotice,
+    noticeKind,
+    noticeLabel,
+    cardRef,
+    cardRefMap,
+    onCardRefClick,
     ...rest
   } = props;
-  // ★ [2026-11-16] **系统注记**（服务端投递的机器事件行）—— 不是用户说的话。
-  //   · 服务端起轮（订正 30）时落的 role='user' 行，metadata 带
-  //     `source='work_unit_result'` / `skip_transcript=true`
-  //     （判据见 `src/lib/sse/turn-identity.ts` 的 `isSystemNoticeMetadata`）。
-  //   ⇒ 渲染成**居中浅色提示条**，**不是**橙色用户气泡；
-  //   ⇒ **不出现**撤回 / 删除 这类**用户消息专属**操作（早返回 ⇒ 整个 ⋮ 菜单不渲染）。
+  // ★ [T-288 · 2026-12-01] **机器回报信的渲染决策**（契约 §4.2 的三条判据顺序）。
+  //
+  //   ```
+  //   ① card_ref 有值     → 渲染成 Cody 卡片（**最先判**）
+  //   ② isSystemNotice    → 渲染成系统注记条（抬头 + 图标按 notice_kind）
+  //   ③ 其它              → 普通气泡
+  //   ```
+  //
+  //   ⚠️ ① 必须在 ② 之前 —— T-201 踩过这个坑：卡片转交走 `agent_message`
+  //      ⇒ 会被系统注记分支先拦掉。
+  //
   //   ⚠️ 正文由**服务端**写 ⇒ 端侧只**显示**，**绝不本地合成**（契约 §4.2）。
+  if (cardRef) {
+    // ★ [B9 · 2026-12-02] **真卡片渲染**（用户原话：「把 Cody Today 里的样式搬到
+    //   user 发的消息里，只不过真实的上下文其实只是任务 ID，不过前端渲染的时候
+    //   渲染的是完整的卡片内容」）。
+    //
+    //   上下文里只有卡片 ID ⇒ 端侧按 id 查 `GET /assistant/events` 的缓存
+    //   （`lib/card-ref.ts` 的 `buildCardRefMap` / `resolveCardRef`，会话级缓存由
+    //   `routes/ChatDetail.tsx` 维护并透传下来）。
+    //   · 命中 ⇒ 渲染完整卡片（`CardRefBubble`，与聚合页视觉同源）
+    //   · 未命中 ⇒ 保留**占位**（老行为，逐字不变）—— 缓存可能还没回来、
+    //     或那张卡已被删除 ⇒ 不能让这一行凭空消失。
+    const hit = cardRefMap ? resolveCardRef(cardRef, cardRefMap) : null;
+    if (hit) {
+      return (
+        <div className="flex justify-center" data-testid="cody-card-notice">
+          <div className="w-full max-w-[80%]">
+            <CardRefBubble
+              ev={hit}
+              onClick={
+                onCardRefClick ? () => onCardRefClick(hit) : undefined
+              }
+            />
+          </div>
+        </div>
+      );
+    }
+    // ★ [T-199] 占位版 —— 缓存未命中时的降级（与改动前逐字一致）。
+    return (
+      <div className="flex justify-center" data-testid="cody-card-notice">
+        <div className="max-w-[80%] rounded-lg border border-border bg-bg-sunken/60 px-3 py-1.5 text-xs text-fg-muted">
+          Cody 卡片：{cardRef}
+        </div>
+      </div>
+    );
+  }
   if (isSystemNotice) {
     return (
+      // ⚠️ testid 挂在**这一层**（渲染分支的宿主）——
+      //   `test/pc-turn-identity.test.mjs` 的 E6 断言「系统注记要有自己的 testid」
+      //   是对着 MessageBubble 源码查的（渲染层可断言）。
       <div className="flex justify-center" data-testid="system-notice">
-        <div className="max-w-[80%] rounded-lg border border-border bg-bg-sunken/60 px-3 py-1.5 text-xs text-fg-muted">
-          {rest.content}
-        </div>
+        <MachineNoticeStrip
+          text={rest.content}
+          noticeKind={noticeKind}
+          noticeLabel={noticeLabel}
+        />
       </div>
     );
   }

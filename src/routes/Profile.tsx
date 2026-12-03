@@ -31,11 +31,19 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { getProfile, listDeliverables, type ProfileData } from "../lib/api";
+import {
+  getMyDevice,
+  getProfile,
+  listDeliverables,
+  type MyDeviceInfo,
+  type ProfileData,
+} from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { useToast } from "../components/ui/Toast";
 import { Button } from "../components/ui/Button";
 import { ProfileMenuItem } from "../components/profile/ProfileMenuItem";
+// ★ [B7a · 2026-12-02] 「我的电脑」设备状态卡 (安卓 ProfileTab 的 MyDeviceCard 同款)。
+import { MyDeviceCard } from "../components/profile/MyDeviceCard";
 import {
   CheckGlyph,
   ChevronRightIcon,
@@ -44,6 +52,10 @@ import {
   PackageOpenIcon,
 } from "../components/ui/Glyphs";
 import { recordDeletedDeliverables } from "../lib/deliverable-deleted-store";
+// ★ [B6 · T-186-emailfd] 邮箱域自己的信封图标 (不进全站共享的 Glyphs.tsx,
+//   理由见 src/components/mail/MailGlyphs.tsx 的文件头)。
+import { MailIcon } from "../components/mail/MailGlyphs";
+import type { LocalDeviceInfo } from "../lib/device-status";
 
 const GENDER_LABEL: Record<string, string> = {
   male: "男",
@@ -51,6 +63,48 @@ const GENDER_LABEL: Record<string, string> = {
   unspecified: "保密",
   other: "其他",
 };
+
+/**
+ * ★ [B7a] 读**本机**设备状态（主进程 IPC `gacode:client-tool-status`）。
+ *
+ * ## 为什么必须读本机（不能只看服务端）
+ *   服务端 `GET /devices/me` 的 `online` 判据是 `deviceStore.isOnline(userId)` ——
+ *   **该账号有任意一条设备通道连着**就算在线（`deviceStore.js:454-457`），
+ *   **不是**「绑定的那台电脑在线」。
+ *   ⇒ 账号绑的是 A 电脑、用户坐在 B 电脑上时，服务端报 `online: true`，
+ *     但 B 这台电脑**收不到派单** ⇒ 端侧必须看本机的 `connected`。
+ *
+ * ## 读一次就够
+ *   主进程那份状态是**推送式**的（通道断了会推 `device_unbound` 控制帧），
+ *   但本卡只要一个「此刻」的快照 ⇒ 挂载时读一次；读不到（老环境 / 非 Electron）
+ *   就返回 `null` ⇒ 卡片退回纯服务端口径（不会崩）。
+ */
+function useLocalDeviceStatus(): LocalDeviceInfo | null {
+  const [status, setStatus] = useState<LocalDeviceInfo | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void window.gacode?.clientTools
+      ?.status?.()
+      .then((st) => {
+        if (cancelled) return;
+        setStatus({
+          deviceId: st.deviceId,
+          deviceName: st.deviceName,
+          connected: st.connected === true,
+          registered: st.registered === true,
+          unbound: st.unbound === true,
+          replacedDeviceId: st.replacedDeviceId ?? null,
+        });
+      })
+      .catch(() => {
+        /* 读不到 ⇒ 退回纯服务端口径（卡片不会崩） */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  return status;
+}
 
 export function Profile() {
   const navigate = useNavigate();
@@ -87,6 +141,23 @@ export function Profile() {
     !deliverablesFailed && typeof deliverablesData?.total === "number"
       ? deliverablesData.total
       : null;
+
+  // ── ★ [B7a] 「我的电脑」设备状态（安卓 ProfileTab 的 MyDeviceCard 同款）──
+  //
+  //   两路数据合成（理由见 `src/lib/device-status.ts` 的文件头）：
+  //   ① 服务端 `GET /devices/me` ⇒ 回答「**账号**当前绑着哪台电脑」
+  //   ② 本机 `clientTools.status()` ⇒ 回答「**这台**电脑的通道通不通 / 有没有被顶掉」
+  //
+  //   ⚠️ 服务端的 `online` 是**账号级**口径（该账号有任意一条通道连着就算在线）
+  //      ⇒ 不能当「这台电脑能不能收派单」的判据 ⇒ 必须合看本机的 `connected`。
+  const deviceQuery = useQuery({
+    queryKey: ["my-device"],
+    queryFn: getMyDevice,
+    retry: false,
+    staleTime: 30 * 1000,
+  });
+  const localDevice = useLocalDeviceStatus();
+  const deviceInfo: MyDeviceInfo | null = deviceQuery.data ?? null;
 
   const displayName = user?.displayName || user?.username || "User";
   const genderText = user?.gender ? GENDER_LABEL[user.gender] || "保密" : "保密";
@@ -154,6 +225,26 @@ export function Profile() {
             title="IM 配对码"
             subtitle="去微信/元宝绑定本账号"
             onClick={() => navigate("/profile/im-binding")}
+          />
+          {/* ★ [B6 · T-186-emailfd] 邮箱信源配置 — 安卓 ProfileTab 同款
+              (安卓 `ProfileTab.kt:261` 的第三张卡, 顺序也一样: 交付中心 → IM 配对码 → 邮箱信源)。
+              副标题要说清「只交给 AI 处理」, 免得用户以为这儿能看邮件。 */}
+          <ProfileMenuItem
+            icon={<MailIcon className="w-5 h-5" />}
+            title="邮箱信源"
+            subtitle="绑定邮箱，新邮件交给 AI 处理"
+            onClick={() => navigate("/mail-accounts")}
+          />
+        </div>
+
+        {/* ★ [B7a] 「这台电脑」设备状态卡 — 安卓 ProfileTab 的 MyDeviceCard 同款。
+            位置：菜单卡**下面**单独一张（安卓也是独立于菜单项的一张卡）。
+            ⚠️ 它不是菜单项 ⇒ 不带箭头、不可点 ⇒ 用 MyDeviceCard 独立组件。 */}
+        <div className="mt-2">
+          <MyDeviceCard
+            device={deviceInfo}
+            local={localDevice}
+            loading={deviceQuery.isLoading}
           />
         </div>
 

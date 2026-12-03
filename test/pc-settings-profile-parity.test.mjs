@@ -201,11 +201,11 @@ test("GC-G12-5 「我的」页的信息行跟 web 同款 (名字/UID/性别/简�
   );
 });
 
-test("GC-G12-6 「我的」页 = web: 两个菜单卡 (交付中心 / IM 配对码)", () => {
+test("GC-G12-6 「我的」页 = web: 菜单卡 (交付中心 / IM 配对码 / 邮箱信源)", () => {
   assert.deepEqual(
     jsxTitles(PROFILE, "ProfileMenuItem"),
-    ["交付中心", "IM 配对码"],
-    "「我的」页菜单卡必须正好是 交付中心 / IM 配对码 (web 同款)",
+    ["交付中心", "IM 配对码", "邮箱信源"],
+    "「我的」页菜单卡必须正好是 交付中心 / IM 配对码 / 邮箱信源 (web 前两张同款 + 安卓同款的邮箱信源)",
   );
   const code = repoCode(PROFILE);
   assert.ok(
@@ -215,6 +215,15 @@ test("GC-G12-6 「我的」页 = web: 两个菜单卡 (交付中心 / IM 配对�
   assert.ok(
     code.includes("去微信/元宝绑定本账号"),
     "IM 配对码菜单卡要显示同款副标题 (web 同款)",
+  );
+  // ★ [B6 · T-186-emailfd · 2026-12-02] 第三张卡是**安卓同款**补齐的
+  //   (安卓 ProfileTab.kt:261 的 MailAccountsMenuItem, 顺序也一样)。
+  //   ⚠️ web 端**没有**这个页面 (gacode-web 全仓零 mail 路由) ⇒
+  //      这张卡是「PC 对齐**安卓**」的增量, 不是「PC 偏离 web」。
+  //   ⇒ 放在 web 同款的两张**后面**, 顺序照安卓 (交付中心 → IM 配对码 → 邮箱信源)。
+  assert.ok(
+    code.includes("新邮件交给 AI 处理"),
+    "邮箱信源菜单卡要写清「新邮件交给 AI 处理」(别让用户以为这儿能看邮件)",
   );
 });
 

@@ -116,6 +116,9 @@ import { clientCapabilityHeader } from "./client-capabilities";
 // ★ [2026-11-16] **「这一行是不是系统注记」的判据** —— web 是原件端，PC 端逐字抄那一份。
 //   ⛔ 本文件**不许**另写一份判据（两端漂了就对不上）。
 import { isSystemNoticeMetadata } from "./sse/turn-identity";
+// ★ [T-288 · 2026-12-01] **机器信来源分类的读法**（notice_kind / notice_label / card_ref）
+//   —— 口径只有一处（契约 `docs/design/machine-notice-render-contract-2026-12-01.md` §4）。
+import { readCardRef, readNoticeKind, readNoticeLabel } from "./machine-notice";
 
 export async function request<T>(
   path: string,
@@ -338,6 +341,18 @@ export interface ChatSession {
   updatedAt: string;
   createdAt: string;
   hasNewMessage?: boolean;
+  /**
+   * ★ [B4 · PC 端补齐「我的 Cody」] 服务端 `sessionToApi()` 返回的会话类型。
+   *
+   *   · `'cody'`   = 「我的 Cody」固定会话（每用户恰好一条；不可删/不可取消置顶/不可改名）
+   *   · `'normal'` = 普通会话
+   *
+   * ⚠️ **可选字段** ⇒ 老服务端没有这列时为 `undefined` ⇒ 行为与改动前**逐字一致**
+   *    （`getChats` 侧兜底成 `'normal'`，见下）。
+   * ⚠️ 服务端兜底见 `unified-api/src/modules/yinian/yinian.service.js:148`
+   *    （`kind: s.kind ?? 'normal'`）—— 迁移前的老行在 DB 里已被 DEFAULT 填好。
+   */
+  kind?: string;
 }
 
 export interface ChatMessage {
@@ -386,6 +401,39 @@ export interface ChatMessage {
    */
   isSystemNotice?: boolean;
   /**
+   * ★ [T-288 · 2026-12-01] **机器信来源分类**（服务端 T-287 起写进 metadata）。
+   *
+   *   服务端把**所有** inbox 机器信都写成同一句说明 + 同一个 `metadata.source`
+   *   ⇒ 端侧只看到一个值 ⇒ 只能全渲染成「Claude Code 的协作信息」。
+   *   ⇒ 服务端起在 user 行 metadata 里写两个新键：
+   *       · `notice_kind`  —— 机器可读的来源分类（六档枚举）
+   *       · `notice_label` —— 服务端写好的中文抬头
+   *
+   *   ⚠️ **null ≠ "machine_event"**：null = 老消息（服务端没写这个键）
+   *      ⇒ 渲染走原有兜底，**逐字不变**（不突变）。
+   *   ⚠️ 未知分类已被端侧降级成 `machine_event`（不猜）。
+   *
+   *   判据与渲染决策见 `src/lib/machine-notice.ts`（契约 §4）。
+   */
+  noticeKind?: string | null;
+  /**
+   * ★ [T-288 · 2026-12-01] **服务端写好的中文抬头**（端侧**原样显示**，不合成）。
+   *
+   *   ⚠️ null = 服务端没给 ⇒ 端侧退回**裸机器信封**判据
+   *      （那是从机器信封解析出的类别标识，不是端侧编造的文案）。
+   */
+  noticeLabel?: string | null;
+  /**
+   * ★ [T-199 · 2026-11-28] **卡片引用 id** —— 这一行是「交给 Cody」转交的卡片。
+   *
+   *   服务端在 inbox 投递时把 `card_ref` 写进 user 行 metadata（如 `ml:<acc>:<uid>`）。
+   *   ⇒ 端侧据此把这条消息渲染成 **Cody 卡片**，而不是一串文字。
+   *
+   *   ⚠️ **判据顺序**：`card_ref` **先于**系统注记（契约 §4.2）——
+   *      卡片转交走 `agent_message` ⇒ 会被系统注记分支先拦掉（T-201 踩过）。
+   */
+  cardRef?: string | null;
+  /**
    * ★ [订正 28 · L-28r] **收件箱行 id** —— 服务端在「补充」落库时写的
    *   `metadata.inbox_id`。
    *
@@ -399,9 +447,24 @@ export interface ChatMessage {
   inboxId?: string | null;
   phasesJson?: string | null;
   /**
+   * ★ [T-175] **思考段数 / 工具调用次数**（服务端从 `phases_json` 数好给的）。
+   *
+   *   ## 为什么单独给
+   *
+   *     PC 端「点开才拉明细」⇒ 首屏**不下载** `phases_json`（单条上限 64KB）
+   *     ⇒ 但折叠态仍要显示「思考 N 次 · 工具 N 次」⇒ 计数由服务端直接给。
+   *
+   *   ⚠️ 老端（安卓 / web）拿的是完整明细 ⇒ 这俩字段为 null ⇒ 端侧自己数（老口径不变）。
+   */
+  thinkingCount?: number | null;
+  toolCallCount?: number | null;
+  /**
    * A2-D4-02 · 思考 / 工具时间线 —— server 落库的 `phases_json` 解析结果.
    *   解析逻辑见本文件私有 helper `parsePhasesJson`.
    *   缺失 / 脏数据 ⇒ undefined (不是空数组, 免得渲出空 timeline 容器).
+   *
+   * ★ [T-175] PC 端首屏**不填**（明细等点开时按需拉）⇒ 展开时用
+   *   `loadPhasesForMessage()` 补 ⇒ 补齐后再渲染。
    */
   phases?: ExecutionPhase[];
   /**
@@ -457,6 +520,11 @@ export async function getChats(): Promise<{ chats: ChatSession[] }> {
       updated_at: string;
       created_at: string;
       hasNewMessage?: boolean;
+      /**
+       * ★ [B4] 服务端 `sessionToApi()` 已返回 `kind`（'cody' | 'normal'）。
+       *   ⚠️ 老服务端没这字段 ⇒ `undefined` ⇒ 兜底成 'normal'（行为不变）。
+       */
+      kind?: string;
     }>;
     next_cursor: string | null;
   }>("/yinian/sessions");
@@ -468,6 +536,9 @@ export async function getChats(): Promise<{ chats: ChatSession[] }> {
       updatedAt: s.updated_at,
       createdAt: s.created_at,
       hasNewMessage: !!s.hasNewMessage,
+      // ★ [B4] 「我的 Cody」固定会话的标记 —— 端侧据此把它从侧栏列表里排除
+      //   （安卓 `DrawerSessionListViewModel.excludingCodyPinned()` 同款修法）。
+      kind: s.kind ?? "normal",
     })),
   };
 }
@@ -796,8 +867,15 @@ export async function collectHistoryPages<T>(
 
 /** 服务端单页硬上限（schema maximum 200）。 */
 export const HISTORY_PAGE_LIMIT = 200;
-/** 首屏条数 —— 最近 100 条足够覆盖绝大多数会话的可见区。 */
-export const HISTORY_INITIAL_LIMIT = 100;
+/**
+ * 首屏条数 —— ★ [T-183] 100 → 30。
+ *
+ * 生产实测（2026-11-27，本机无代理）：PC 端拉 T148 cody 的最近 100 条历史，
+ * 服务端本机只用 50ms，但公网传输要 25~53 秒 ⇒ 进会话就卡在「等历史」。
+ * 30 条 = ~110KB（原 100 条 = 396KB），实测链路耗时降到 3~7s；
+ * 更早的消息保留「往上滚 → loadOlderMessages」的分页路径，不丢内容。
+ */
+export const HISTORY_INITIAL_LIMIT = 30;
 
 /** 历史行 —— 首屏映射与增量加载共用同一输入类型。 */
 type HistoryRow = {
@@ -812,24 +890,132 @@ type HistoryRow = {
   recalled_at?: string | null;
   /** ★ [T-040] 客户端身份（ULID）—— 认亲必须逐字相等，不猜内容。 */
   client_msg_id?: string | null;
+  // ★ [T-175] **计数**（服务端从 phases_json 数好给的）—— 折叠态显示「思考 N 次 · 工具 N 次」用。
+  //   ⚠️ 服务端只在 `include_phases=0`（PC）时给；老端拿完整明细 ⇒ 这俩字段为 null ⇒ 端侧自己数。
+  thinking_count?: number | null;
+  tool_call_count?: number | null;
+  // ★ [T-181] 服务端 `countPhases()` 实际吐的是 **camelCase**（thinkingCount /
+  //   toolCallCount），跟它自己的注释（thinking_count）不一致 ⇒ 两个都认，
+  //   否则折叠区拿不到计数 ⇒ 「思考 N 次」不显示 ⇒ 用户根本没入口点开。
+  thinkingCount?: number | null;
+  toolCallCount?: number | null;
 };
+
+/** ★ [T-175] 「点开才拉明细」的开关（PC 独有）。
+ *
+ *   · `true`  ⇒ 拉历史时带 `include_phases=0` ⇒ 服务端**不返回** `phases_json`（只给计数）
+ *     ⇒ 首屏不下载几十 KB/条的 thinking + 端侧**不做** JSON.parse
+ *     ⇒ 用户点开折叠区时再调 `GET /yinian/messages/:id/phases` 取明细。
+ *   · `false` ⇒ 老行为（拉完整 phases_json）—— 保留给「明细必须在首屏就有」的场景。
+ *
+ * ⚠️ **服务端默认仍返回完整 phases_json** ⇒ 安卓 / web 行为逐字不变（它们不传这个参数）。
+ */
+const HISTORY_INCLUDE_PHASES = false;
 
 function fetchHistoryPage(
   chatId: string,
-): (cursor: string | null) => Promise<HistoryPage<HistoryRow>> {
-  return async (cursor) => {
+): (cursor: string | null, order?: "asc" | "desc") => Promise<HistoryPage<HistoryRow>> {
+  return async (cursor, order) => {
     const qs = new URLSearchParams({ limit: String(HISTORY_PAGE_LIMIT) });
     if (cursor) qs.set("cursor", cursor);
+    // ★ [T-175] 不要明细 ⇒ 服务端只给计数（thinking_count / tool_call_count）。
+    if (!HISTORY_INCLUDE_PHASES) qs.set("include_phases", "0");
+    // ★ [T-175] 倒序取「最近 N 条」（一次请求，不用从最老的一页翻到尾）。
+    if (order === "desc") qs.set("order", "desc");
     return request<HistoryPage<HistoryRow>>(
       `/yinian/sessions/${chatId}/messages?${qs.toString()}`,
     );
   };
 }
 
+/**
+ * ★ [T-175] **按消息 id 取思考/工具明细**（点开折叠区时调）。
+ *
+ *   ⚠️ 服务端端点：`GET /yinian/messages/:id/phases`
+ *   ⚠️ 归属校验在服务端（不是自己的消息 ⇒ 404）。
+ */
+export async function fetchMessagePhases(
+  messageId: string,
+): Promise<{
+  phases_json: string | null;
+  thinking_count?: number | null;
+  tool_call_count?: number | null;
+  thinkingCount?: number | null;
+  toolCallCount?: number | null;
+}> {
+  return request<{
+    phases_json: string | null;
+    thinking_count?: number | null;
+    tool_call_count?: number | null;
+    thinkingCount?: number | null;
+    toolCallCount?: number | null;
+  }>(`/yinian/messages/${encodeURIComponent(messageId)}/phases`);
+}
+
 /** ★ 首屏：拿到最近 limit 行 + 往前翻的 cursor（旧→新顺序）。 */
 export async function fetchHistoryAroundEnd(
   chatId: string,
   limit: number = HISTORY_INITIAL_LIMIT,
+): Promise<{ rows: HistoryRow[]; oldestCursor: string | null }> {
+  // ★ [T-175] **一次请求**拿最近 N 条（`order=desc`）。
+  //
+  //   ## 为什么改（原来太夸张）
+  //
+  //     服务端原来只有**正序** cursor 分页（`orderBy: {createdAt:'asc'}`）
+  //     ⇒ 端侧要「最近 100 条」只能**从最老的一页一路翻到最尾**
+  //     ⇒ 1000 条会话 = 5 个请求，10000 条 = 50 个
+  //     ⇒ 而**终态后 history 要刷 4 次**（等服务端落库）
+  //     ⇒ 1000 条会话 = **20 个请求**，全只为拿最后 100 条 ⇒ 长会话卡顿主因之一。
+  //
+  //   ## 现在
+  //
+  //     服务端支持 `order=desc` ⇒ **一次请求**拿最近 100 条（最新在前）
+  //     ⇒ 再倒过来成「旧→新」（渲染层要升序）。
+  //     ⇒ `oldestCursor` = 这批里**最老**那条的 id ⇒ 端侧滚到顶时用它继续往前翻。
+  //
+  //   ⚠️ **老服务端不支持 `order`** ⇒ 它会忽略这个参数、仍按正序返回
+  //      ⇒ 那就变成「拿到最老的一页」⇒ 首屏会是老消息。
+  //      ⇒ **必须能识别** ⇒ 见下面的「倒序探测」。
+  const page = await fetchHistoryPage(chatId)(null, "desc");
+  const items = page.items ?? [];
+  // 倒序探测：服务端若**忽略**了 order ⇒ 返回的是**最老**的一页（升序）。
+  //   判据用 **id 数值**（服务端 id 是自增主键 ⇒ desc 时首行 id > 末行 id）
+  //   ⇒ 比 created_at 可靠（同一批消息的时间戳可能完全相同）。
+  const firstId = items.length ? toBigIntSafe(items[0].id) : null;
+  const lastId = items.length ? toBigIntSafe(items[items.length - 1].id) : null;
+  const looksAscending = firstId != null && lastId != null && firstId <= lastId;
+  if (looksAscending) {
+    // ⚠️ **老服务端**（不支持 order）⇒ 接着**这一页**继续翻到尾（不要从头再来
+    //   —— 那会多发一次请求，而且 mock/分页游标会错位）。
+    return fetchHistoryAroundEndByWalking(chatId, limit, page);
+  }
+  const rows = items.slice(0, limit).reverse();
+  const oldest = rows.length ? rows[0] : null;
+  return {
+    rows,
+    // ★ 往前翻的 cursor = 这批里**最老**那条的 id（服务端 desc 时 next_cursor 指向更早）。
+    oldestCursor: oldest ? String(oldest.id) : null,
+  };
+}
+
+/** 把 id 字符串安全地转成可比较的数值（id 是自增主键 ⇒ 数值大小 = 时间先后）。 */
+function toBigIntSafe(id: unknown): number | null {
+  if (id == null) return null;
+  try {
+    const n = BigInt(String(id));
+    // 只在能安全放进 Number 时用数值比较，否则用字符串长度+字典序兜底。
+    if (n <= BigInt(Number.MAX_SAFE_INTEGER)) return Number(n);
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** ★ [T-175] 老服务端（不支持 `order=desc`）的兜底：从最老的一页一路翻到最尾。 */
+async function fetchHistoryAroundEndByWalking(
+  chatId: string,
+  limit: number,
+  firstPage?: HistoryPage<HistoryRow>,
 ): Promise<{ rows: HistoryRow[]; oldestCursor: string | null }> {
   const fetchPage = fetchHistoryPage(chatId);
   const seenCursors = new Set<string>();
@@ -838,7 +1024,9 @@ export async function fetchHistoryAroundEnd(
   let previousCursor: string | null = null;
   let kept: HistoryRow[] = [];
   for (let pageIndex = 0; pageIndex < 100; pageIndex += 1) {
-    const page = await fetchPage(cursor);
+    // ★ [T-175] 第一页用**已经拿到的那页**（老服务端探测那次）⇒ 不重复请求。
+    const page: HistoryPage<HistoryRow> =
+      pageIndex === 0 && firstPage ? firstPage : await fetchPage(cursor);
     const items = page.items ?? [];
     kept = [...kept, ...items].slice(-limit);
     const next = page.next_cursor;
@@ -868,9 +1056,27 @@ export async function loadOlderHistoryPage(
 /** server 行 → 端侧模型 —— getHistory / loadOlderMessages 共用一份映射口径。 */
 function mapHistoryRows(rawRows: HistoryRow[]): ChatMessage[] {
   return rawRows.map((m) => {
-    // ★ [T-156] 一条消息**只解析一次** phases_json ⇒ 两份结果同源派生。
-    //   （先前两行各一次 JSON.parse —— 64KB/条 × 几千条 ⇒ 开会话卡顿。）
+    // ★ [T-175] **thinking 正文服务端已经剥掉了**（`include_phases=0`）⇒
+    //   这里 parse 到的数组**只含 tool 段** ⇒ 体积小 ⇒ 解析便宜。
+    //   ⇒ 仍然解析（为了派生 `richEvents` = 交付物卡片 —— 剥 thinking 不影响它）。
+    //   ⚠️ 思考**明细**（正文）等用户点开折叠区时另拉（`fetchMessagePhases`）。
     const parsedPhases = parsePhasesOnce(m.phases_json);
+    // ★ [T-175] 折叠态要显示的计数（服务端从 phases_json 数好给的）。
+    //   ★ [T-181] 服务端实际吐 camelCase（thinkingCount / toolCallCount），
+    //     注释/契约却写 snake_case ⇒ 两个都读，谁有值用谁；否则折叠区计数恒 0
+    //     ⇒ 「思考 N 次」不显示 ⇒ 用户连点开的入口都没有。
+    const thinkingCount =
+      typeof m.thinking_count === "number"
+        ? m.thinking_count
+        : typeof m.thinkingCount === "number"
+          ? m.thinkingCount
+          : null;
+    const toolCallCount =
+      typeof m.tool_call_count === "number"
+        ? m.tool_call_count
+        : typeof m.toolCallCount === "number"
+          ? m.toolCallCount
+          : null;
     let imageUrls: string[] | undefined;
     let attachedFileIds: string[] | undefined;
     let attachedFileNames: Array<{ fileId: string; name: string }> | undefined;
@@ -879,7 +1085,15 @@ function mapHistoryRows(rawRows: HistoryRow[]): ChatMessage[] {
     let turnKey: string | null | undefined;
     // ★ [2026-11-16] 系统注记判据只有一份：lib/sse/turn-identity.ts。
     let isSystemNotice = false;
-    // ★ [订正 28 · L-28r] 收件箱行 id ⇒ 合成 id `supplement:<inbox_id>`。
+    // ★ [T-288 · 2026-12-01] **机器信来源分类** + **服务端写好的抬头** + **卡片引用**。
+    //   三个键都由服务端写进 user 行 metadata ⇒ 端侧只读。
+    //   ⚠️ 判据/降级规则全在 `lib/machine-notice.ts`（口径只有一处）。
+    let noticeKind: string | null | undefined;
+    let noticeLabel: string | null | undefined;
+    let cardRef: string | null | undefined;
+    // ★ [订正 28 · L-28r] **收件箱行 id** (`metadata.inbox_id`) ——
+    //   「补充」那条 (服务端 flush 时写的 user 行) ⇒ 端侧算合成 id
+    //   `supplement:<inbox_id>` ⇒ 跟直播时插的那条**是同一条** (不重复显示)。
     let inboxId: string | null | undefined;
     // ★ [T-040] 客户端身份（顶层 + metadata 两处都取）。
     let clientMsgId: string | null | undefined;
@@ -906,6 +1120,10 @@ function mapHistoryRows(rawRows: HistoryRow[]): ChatMessage[] {
           turnKey = meta.turnKey;
         }
         isSystemNotice = isSystemNoticeMetadata(meta);
+        // ★ [T-288 · 2026-12-01] 机器信来源分类 / 抬头 / 卡片引用（口径在 lib/machine-notice.ts）。
+        noticeKind = readNoticeKind(meta);
+        noticeLabel = readNoticeLabel(meta);
+        cardRef = readCardRef(meta);
         if (meta?.inbox_id != null && meta.inbox_id !== "") {
           inboxId = String(meta.inbox_id);
         }
@@ -940,7 +1158,11 @@ function mapHistoryRows(rawRows: HistoryRow[]): ChatMessage[] {
       turnKey,
       // ★ [2026-11-16] 系统注记判据（lib/sse/turn-identity.ts）。
       isSystemNotice,
-      // ★ [订正 28] 补充行合成 id 锚点。
+      // ★ [T-288 · 2026-12-01]: 机器信来源分类 / 服务端抬头 / 卡片引用。
+      noticeKind: noticeKind ?? null,
+      noticeLabel: noticeLabel ?? null,
+      cardRef: cardRef ?? null,
+      // ★ [订正 28 · L-28r] 这一行是「补充」(会话收件箱) ⇒ 端侧按它算合成 id。
       inboxId,
       // ★ [T-040] 客户端身份（顶层优先，metadata 兜底）。
       clientMsgId: clientMsgId ?? (typeof m.client_msg_id === "string" ? m.client_msg_id : null),
@@ -948,10 +1170,16 @@ function mapHistoryRows(rawRows: HistoryRow[]): ChatMessage[] {
       recalled: m.recalled ?? false,
       recalledAt: m.recalled_at ?? null,
       // A2-D4-02 · 时间线 —— 缺失 / null / 脏数据 ⇒ undefined（不渲空容器）。
+      //   ★ [T-175] PC 首屏拿到的 phases_json **已剥掉 thinking 段**（服务端剥的）
+      //   ⇒ 这里解析出来的只有 tool 段 ⇒ 思考明细等点开时另拉（fetchMessagePhases）。
       phases: parsedPhases.phases,
       // 任务书 04 P-4 · 富事件 —— 没有它，刷新后交付物卡片全丢。
       //   ★ [T-156] 由 `parsePhasesOnce` 同一次解析派生（不二次 JSON.parse）。
-      richEvents: parsePhasesRichEvents(m.phases_json),
+      //   ★ [T-175] 富事件来自 **tool 段** ⇒ 剥 thinking 不影响它 ⇒ 交付物卡片照常显示。
+      richEvents: parsedPhases.richEvents,
+      // ★ [T-175] 计数（折叠态显示用）—— 服务端从**完整** phases_json 数好给的。
+      thinkingCount,
+      toolCallCount,
     };
   });
 }
@@ -1895,6 +2123,78 @@ export interface ProfileData {
 
 export function getProfile(): Promise<ProfileData> {
   return request<ProfileData>("/gacode/profile");
+}
+
+// =========================================================================
+// 「我的电脑」设备状态（GET /devices/me）
+//
+// ⛔ **这个端点返回裸对象**（不是本仓统一的 `{ok, data}` 信封）——
+//   服务端 `unified-api/src/modules/yinian/device.routes.js:1194` 直接
+//   `reply.code(200).send({ deviceId, deviceName, online, ... })`，
+//   跟 `getStreamState` 同款 ⇒ **走 `request<T>()` 会被当成失败**
+//   （`request` 判 `json.ok`，裸对象没有 `ok` 字段 ⇒ 直接 throw）。
+//   ⇒ 这里自带一次裸 fetch（同 `getStreamState` 的做法与理由）。
+//
+// ⛔ **没绑电脑时 `deviceId` / `deviceName` 是 `null`**（不是 404）
+//   ⇒ 端侧照常显示「还没绑定」，不要当错误。
+// ⛔ **「在线」只有一个真源** = 服务端判的「设备通道当前是否已建立」（L-25t）
+//   ⇒ 端侧**不得**拿 `lastSeenAt` 跟现在比差多少秒来自己判在线。
+// =========================================================================
+
+/** `GET /devices/me` 的响应体（裸对象，字段与服务端逐字对应）。 */
+export interface MyDeviceInfo {
+  deviceId: string | null;
+  deviceName: string | null;
+  online: boolean;
+  lastSeenAt: string | null;
+  replaced: boolean;
+  boundAt: string | null;
+}
+
+/**
+ * 查「这个账号绑了哪台电脑 / 在不在线」。
+ *
+ * @returns 设备信息；**问不到时返回 `null`**（网络失败 / 端点不存在 / 响应体读不出来）
+ *   ⇒ 调用方要能降级显示，**不许**把 `null` 当成「离线」。
+ */
+export async function getMyDevice(): Promise<MyDeviceInfo | null> {
+  let res: Response;
+  try {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    const token = getAccessToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    res = await fetch(`${API_BASE}/devices/me`, {
+      method: "GET",
+      headers,
+      credentials: "include",
+      cache: "no-store",
+    });
+  } catch (err) {
+    // 网络失败 ⇒ 问不到 ⇒ 返回 null（调用方降级显示，别显示成「离线」）。
+    console.warn("[devices/me] 查询失败:", err);
+    return null;
+  }
+  if (!res.ok) {
+    // 404 / 501 ⇒ 端点不存在（老服务端）⇒ 同样按「问不到」处理。
+    console.warn(`[devices/me] HTTP ${res.status} — 问不到设备状态`);
+    return null;
+  }
+  let raw: Partial<MyDeviceInfo> | null = null;
+  try {
+    raw = (await res.json()) as Partial<MyDeviceInfo>;
+  } catch {
+    console.warn("[devices/me] 响应体读不出来");
+    return null;
+  }
+  if (!raw || typeof raw !== "object") return null;
+  return {
+    deviceId: typeof raw.deviceId === "string" ? raw.deviceId : null,
+    deviceName: typeof raw.deviceName === "string" ? raw.deviceName : null,
+    online: raw.online === true,
+    lastSeenAt: typeof raw.lastSeenAt === "string" ? raw.lastSeenAt : null,
+    replaced: raw.replaced === true,
+    boundAt: typeof raw.boundAt === "string" ? raw.boundAt : null,
+  };
 }
 
 export interface UpdateProfileInput {
