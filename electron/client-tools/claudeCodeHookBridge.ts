@@ -72,6 +72,14 @@ export interface AskUserQuestionItem {
   options?: Array<{ label: string; description?: string }>;
 }
 
+/**
+ * 一个问题的答案形状：**单选 = 字符串，多选 = 字符串数组**。
+ *
+ * ⚠️ 依据（CLI 2.1.334 `admitCardAnswer`）：多选题的答案**必须**是数组，
+ *   且长度 ≤ `optionCount + 1`；单选题**必须**是字符串。
+ */
+export type QuestionAnswer = string | string[];
+
 /** 从 hook 原始载荷里认出「这是 AskUserQuestion」。 */
 export function isAskUserQuestion(payload: any): boolean {
   if (!payload || typeof payload !== 'object') return false;
@@ -279,7 +287,7 @@ export function startHookBridge(opts: HookBridgeOptions): Promise<HookBridgeHand
           // ★ [T-296] **AskUserQuestion ⇒ 先问 Cody**（要 answers 才能代点卡片）。
           //   ⚠️ 顺序：**先**问问题（可能等 45s），**后**走原来的转发 ——
           //   否则会拿到一个"恒 allow 但没有 answers"的应答 ⇒ CLI 丢弃 ⇒ 白等。
-          let answers: Record<string, string> | null = null;
+          let answers: Record<string, QuestionAnswer> | null = null;
           let questions: AskUserQuestionItem[] = [];
           if (opts.questionEndpoint && isAskUserQuestion(payload)) {
             questions = extractQuestions(payload);
@@ -381,8 +389,7 @@ export function startHookBridge(opts: HookBridgeOptions): Promise<HookBridgeHand
  *   ⇒ CLI 丢弃这个 allow ⇒ **交回 VC 原卡片给用户自己点**（不卡死）。
  *
  * @returns `answers`（问题原文 → 答案）；拿不到返回 null。
- */
-async function askCodyForAnswers(p: {
+ */async function askCodyForAnswers(p: {
   endpoint: string;
   fetchImpl: FetchLike;
   /** true = fetch 自己负责鉴权（桥不再加 authorization 头）。 */
@@ -392,7 +399,7 @@ async function askCodyForAnswers(p: {
   payload: any;
   questions: AskUserQuestionItem[];
   waitMs: number;
-}): Promise<Record<string, string> | null> {
+}): Promise<Record<string, QuestionAnswer> | null> {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), p.waitMs);
   try {
@@ -420,11 +427,25 @@ async function askCodyForAnswers(p: {
     try { parsed = JSON.parse(raw); } catch (_) { return null; }
     const answers = parsed && (parsed.answers || (parsed.data && parsed.data.answers));
     if (!answers || typeof answers !== 'object') return null;
-    // ★ 只保留**有值**的答案（空串 = 没答上 ⇒ 不写）。
-    const out: Record<string, string> = {};
+    // ★ 只保留**合法**的答案 —— CLI 的 `admitCardAnswer` 会逐条校验，
+    //   一条不合法 ⇒ **整个答案被拒**（工具跑不起来）⇒ 不能"带病提交"。
+    const byQuestion = new Map<string, AskUserQuestionItem>();
+    for (const q of p.questions) byQuestion.set(q.question, q);
+    const out: Record<string, QuestionAnswer> = {};
     for (const [k, v] of Object.entries(answers as Record<string, unknown>)) {
-      const s = typeof v === 'string' ? v : Array.isArray(v) ? v.join(', ') : '';
-      if (s) out[k] = s;
+      const q = byQuestion.get(k);
+      if (!q) continue;                       // ★ 认不出的问题 ⇒ 丢掉
+      const labels = new Set((q.options || []).map((o) => o.label));
+      if (q.multiSelect) {
+        // 多选 ⇒ 必须数组；逐个校验 label；空 ⇒ 不写。
+        const arr = Array.isArray(v) ? v : (typeof v === 'string' ? [v] : []);
+        const clean = arr.filter((x) => typeof x === 'string' && labels.has(x));
+        if (clean.length > 0) out[k] = clean;
+      } else {
+        // 单选 ⇒ 必须字符串；label 要在选项里。
+        const s = typeof v === 'string' ? v : (Array.isArray(v) ? v[0] : '');
+        if (typeof s === 'string' && s && labels.has(s)) out[k] = s;
+      }
     }
     return Object.keys(out).length > 0 ? out : null;
   } catch (_) {
@@ -437,12 +458,26 @@ async function askCodyForAnswers(p: {
 /**
  * ★ [T-296] 把 `answers` 写进 hook 应答的 `updatedInput`。
  *
- * ⚠️ 必须保留 `questions`（**原样**）—— CLI 侧会拿它做问题↔答案的配对校验。
+ * ## ⚠️ 为什么**不**带 `questions`（实测 Claude Code 2.1.334 的二进制得出）
+ *
+ *   CLI 侧 `admitCardAnswer(input, updatedInput)` 的规则（`he()`）：
+ *   · `answers` / `annotations` / `response` / `followUp` = **允许新增**的字段；
+ *   · **其余**字段（`questions` / `title` …）= 必须**与原来展示的完全一致**，
+ *     否则判 `"changed_shown_field"` ⇒ **整个答案被拒**（工具跑不起来）。
+ *   · 而且 CLI 自己会把展示过的 input **合并回去**（`UDs()`）⇒ 我们**不需要**回传 questions。
+ *
+ *   ⇒ 只带 `answers`：**不带 questions** ⇒ 不会触发"改了展示过的字段"。
+ *
+ * ## 答案值的形状
+ *
+ *   · 单选题 ⇒ **字符串**（且必须是某个 option 的 label）。
+ *   · 多选题 ⇒ **字符串数组**（每个元素也必须是 option 的 label）。
+ *   （CLI 的 `admitCardAnswer` 逐条校验：一条不合法 ⇒ 整个答案被拒。）
  */
 export function withAnswers(
   hookResponse: any,
   questions: AskUserQuestionItem[],
-  answers: Record<string, string>,
+  answers: Record<string, QuestionAnswer>,
 ): Record<string, unknown> {
   const base = (hookResponse && typeof hookResponse === 'object' && !Array.isArray(hookResponse))
     ? hookResponse as Record<string, any>
@@ -464,11 +499,8 @@ export function withAnswers(
       decision: {
         ...decision,
         behavior: decision.behavior || 'allow',
-        updatedInput: {
-          ...updatedInput,
-          questions,
-          answers,
-        },
+        // ★ 只加 answers —— 不动 questions/title（那些必须与展示过的一致）。
+        updatedInput: { ...updatedInput, answers },
       },
     },
   };

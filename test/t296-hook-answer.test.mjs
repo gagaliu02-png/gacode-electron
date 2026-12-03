@@ -104,12 +104,14 @@ test('T296-2 · ★ 拿到答案 ⇒ hook 应答带 updatedInput.answers', async
     assert.strictEqual(d.behavior, 'allow');
     // ★ 必须有 answers —— 否则 CLI 丢弃这个 allow（requiresUserInteraction）
     assert.deepStrictEqual(d.updatedInput.answers, { '用哪个方案?': 'B 方案' });
+    // ★ **不能**带 questions —— CLI 的 admitCardAnswer 会判 "changed_shown_field" ⇒ 整个答案被拒
+    assert.strictEqual(d.updatedInput.questions, undefined, '★ 不能回传 questions（会触发 changed_shown_field）');
   } finally {
     await h.close();
   }
 });
 
-test('T296-3 · ★ questions 原样带回', async () => {
+test('T296-3 · ★ 不回传 questions（原样展示过的字段一个都不动）', async () => {
   const permission = fakeUpstream(200, {
     hookResponse: { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } },
   });
@@ -122,13 +124,62 @@ test('T296-3 · ★ questions 原样带回', async () => {
   });
   try {
     const r = await callBridge(h.port, h.token, askPayload());
-    const qs = r.json.hookSpecificOutput.decision.updatedInput.questions;
-    assert.strictEqual(qs.length, 1);
-    assert.strictEqual(qs[0].question, '用哪个方案?');
-    assert.deepStrictEqual(qs[0].options, [
-      { label: 'A 方案', description: '快' },
-      { label: 'B 方案', description: '稳' },
-    ]);
+    const ui = r.json.hookSpecificOutput.decision.updatedInput;
+    assert.deepStrictEqual(Object.keys(ui), ['answers'], '★ updatedInput 里只该有 answers');
+    assert.deepStrictEqual(ui.answers, { '用哪个方案?': 'A 方案' });
+  } finally {
+    await h.close();
+  }
+});
+
+test('T296-3b · ★ 答案值必须是合法 option label（非法的一律丢掉）', async () => {
+  const permission = fakeUpstream(200, {
+    hookResponse: { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } },
+  });
+  const question = fakeUpstream(200, {
+    answers: { '用哪个方案?': '不存在的选项', '别的问题?': 'X' },
+  });
+  const h = await startHookBridge({
+    endpoint: 'http://up.invalid/permission',
+    fetchImpl: permission,
+    questionEndpoint: 'http://up.invalid/question',
+    questionFetchImpl: question,
+  });
+  try {
+    const r = await callBridge(h.port, h.token, askPayload());
+    // ★ 非法 label + 不认识的问题 ⇒ 全部丢掉 ⇒ 不给答案（交回 VC 原卡片）
+    assert.strictEqual(r.json.hookSpecificOutput.decision.updatedInput, undefined);
+  } finally {
+    await h.close();
+  }
+});
+
+test('T296-3c · ★ 多选题的答案必须是数组', async () => {
+  const payload = {
+    session_id: 's',
+    hook_event_name: 'PermissionRequest',
+    tool_name: 'AskUserQuestion',
+    tool_input: {
+      questions: [{
+        question: '选哪些?',
+        multiSelect: true,
+        options: [{ label: 'A' }, { label: 'B' }, { label: 'C' }],
+      }],
+    },
+  };
+  const permission = fakeUpstream(200, {
+    hookResponse: { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } },
+  });
+  const question = fakeUpstream(200, { answers: { '选哪些?': ['A', 'C'] } });
+  const h = await startHookBridge({
+    endpoint: 'http://up.invalid/permission',
+    fetchImpl: permission,
+    questionEndpoint: 'http://up.invalid/question',
+    questionFetchImpl: question,
+  });
+  try {
+    const r = await callBridge(h.port, h.token, payload);
+    assert.deepStrictEqual(r.json.hookSpecificOutput.decision.updatedInput.answers, { '选哪些?': ['A', 'C'] });
   } finally {
     await h.close();
   }
@@ -199,7 +250,7 @@ test('T296-6 · ★ 等答案超上限 ⇒ 不给答案（不无限等）', asyn
   }
 });
 
-test('T296-7 · withAnswers 保持原有字段不丢', () => {
+test('T296-7 · withAnswers 保持原有字段不丢，且只加 answers', () => {
   const out = withAnswers(
     { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } }, extra: 'keep' },
     [{ question: 'Q1', options: [{ label: 'A' }] }],
@@ -209,7 +260,8 @@ test('T296-7 · withAnswers 保持原有字段不丢', () => {
   assert.strictEqual(out.hookSpecificOutput.hookEventName, 'PermissionRequest');
   assert.strictEqual(out.hookSpecificOutput.decision.behavior, 'allow');
   assert.deepStrictEqual(out.hookSpecificOutput.decision.updatedInput.answers, { Q1: 'A' });
-  assert.strictEqual(out.hookSpecificOutput.decision.updatedInput.questions.length, 1);
+  // ★ 不能凭空多出 questions（CLI 会判 changed_shown_field）
+  assert.strictEqual(out.hookSpecificOutput.decision.updatedInput.questions, undefined);
 });
 
 test('T296-8 · 等答案上限必须小于 hook 的 60s timeout', () => {
