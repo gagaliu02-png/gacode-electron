@@ -115,7 +115,14 @@ type FetchLike = (url: string, init: {
 }) => Promise<{ ok: boolean; status: number; json(): Promise<any>; text(): Promise<string> }>;
 
 /** CC 工具路由（Claude Code 侧 list/read/send）。 */
-export type CcToolRoute = 'list' | 'read' | 'send';
+/**
+ * ★ [T-303] CC → gaclaw 的会话工具路由。
+ *
+ * · `send`   —— 主动回报（agent_message，**不结算**派单）
+ * · `report` —— ★ 任务收尾专用：**结构化**上报结果 ⇒ 服务端结算派单 ⇒ 横幅消失
+ *               （取代「靠端侧扫 transcript 找结果块」那条隐式契约）
+ */
+export type CcToolRoute = 'list' | 'read' | 'send' | 'report';
 
 /** 一个 CC 工具请求的处理函数（主进程接线）。 */
 export type CcToolHandler = (route: CcToolRoute, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -224,7 +231,7 @@ export function startHookBridge(opts: HookBridgeOptions): Promise<HookBridgeHand
       let ccRoute: CcToolRoute | null = null;
       try {
         const u = new URL(req.url || '', 'http://127.0.0.1');
-        const m = /^\/cc-tools\/(list|read|send)\/?$/.exec(u.pathname);
+        const m = /^\/cc-tools\/(list|read|send|report)\/?$/.exec(u.pathname);
         if (m) { isCcTool = true; ccRoute = m[1] as CcToolRoute; }
       } catch (_) { /* 非法 URL ⇒ 按普通 hook 走 */ }
 

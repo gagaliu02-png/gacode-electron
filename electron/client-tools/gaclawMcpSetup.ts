@@ -22,6 +22,15 @@ import * as path from 'path';
 
 export const MCP_SERVER_NAME = 'gaclaw';
 export const MCP_TOOL_NAME = 'mcp__gaclaw__send';
+/**
+ * ★ [T-303] **任务收尾工具**（结构化上报 ⇒ 服务端结算 ⇒ 横幅消失）。
+ *
+ * 为什么要它：`send` 只是「发一条消息」（agent_message，**不结算**派单），
+ * 而「这条活干完了」必须带 **taskId** 走 D3 才结算。
+ * 以前靠端侧扫 transcript 的结果块猜，格式一错就永远不结算（实测漏 taskId ⇒ 横幅挂 24h）。
+ * 做成工具 ⇒ 参数当场校验，漏什么立刻报错给 CC。
+ */
+export const MCP_REPORT_TOOL_NAME = 'mcp__gaclaw__report';
 
 /** 稳定 launcher 路径（不随安装包版本变）。 */
 export function gaclawMcpDir(): string {
@@ -50,6 +59,7 @@ import * as path from 'node:path';
 
 const MARKER = 'gaclaw-hook-bridge';
 const TOOL = 'send';
+const REPORT_TOOL = 'report';
 
 function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
@@ -88,7 +98,30 @@ function respond(id, result) {
 function respondError(id, code, message) {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }) + '\n');
 }
-function toolDescriptor() {
+function toolDescriptors() {
+  return [sendToolDescriptor(), reportToolDescriptor()];
+}
+function reportToolDescriptor() {
+  return {
+    name: REPORT_TOOL,
+    description: '★ 任务收尾：把本次任务的最终结果结构化上报给 gaclaw（结算派单、消掉「等待后台任务完成…」横幅）。'
+      + '接了 pc_cc_send / delegate 这类派单的活，干完后**必须**调一次本工具；'
+      + 'taskId 必须是派单里给的 task_id（不是 idempotencyKey）。'
+      + '参数不合规会直接返回错误告诉你缺什么。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        taskId: { type: 'string', minLength: 1, description: '派单号：注入消息里的 task_id，照抄（不是 idempotencyKey）。' },
+        status: { type: 'string', enum: ['completed', 'partial', 'failed'], description: '终态：完成 / 部分完成 / 失败。' },
+        summary: { type: 'string', minLength: 1, maxLength: 100, description: '一句话结论，≤100 字。' },
+        result: { type: 'string', maxLength: 8000, description: '结果正文，可多行。写清做了什么、结论、用户还需要做什么。' },
+      },
+      required: ['taskId', 'status', 'summary'],
+      additionalProperties: false,
+    },
+  };
+}
+function sendToolDescriptor() {
   return {
     name: TOOL,
     description: '主动给 Gacode/Cody 业务会话发一条消息（agent_message，不冒用户气泡）。用于 report_when_idle 按 reply_to 主动回报。',
@@ -137,6 +170,57 @@ function buildBody(a) {
   if (channel) body.replyChannel = String(channel);
   if (a.idempotencyKey) body.idempotencyKey = String(a.idempotencyKey);
   return body;
+}
+/**
+ * 调本机 hook 桥的一个 /cc-tools/<route>。
+ * ★ 非 2xx 一律当失败抛出（CC 能看到桥返回的人话错误，据此纠正参数）。
+ */
+async function callTool(route, args) {
+  const conn = findHookConnection();
+  if (!conn) throw new Error('找不到 gaclaw hook bridge 连接（未安装 hook 或 token 不可读）');
+  const res = await fetch(conn.base + '/cc-tools/' + route + '?token=' + encodeURIComponent(conn.token), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(args),
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!res.ok || !data || data.ok === false) {
+    const msg = data && (data.message || data.error) ? (data.message || data.error) : ('HTTP ' + res.status);
+    throw new Error('hook /cc-tools/' + route + ' 失败: ' + msg);
+  }
+  return data;
+}
+
+/**
+ * ★ [T-303] 任务收尾上报。
+ * ⚠️ 这里**只做最小本地校验**（把明显漏参的错误提前拦住），
+ *   真正的业务校验在端侧 handleCcTool 与服务端 —— 两边都会回人话错误。
+ */
+async function callReport(args) {
+  const a = args && typeof args === 'object' ? args : {};
+  const taskId = String(a.taskId || '').trim();
+  if (!taskId) {
+    throw new Error('report 需要 taskId（= 注入消息里的 task_id，不是 idempotencyKey）。');
+  }
+  const status = String(a.status || '').trim().toLowerCase();
+  if (!['completed', 'partial', 'failed'].includes(status)) {
+    throw new Error('report 的 status 必须是 completed / partial / failed 之一，收到 "' + String(a.status || '') + '"。');
+  }
+  const summary = String(a.summary || '').trim();
+  if (!summary) throw new Error('report 需要 summary（一句话结论，≤100 字）。');
+  const body = { taskId, status, summary };
+  if (a.result) body.result = String(a.result);
+  const r = await callTool('report', body);
+  return {
+    ok: true,
+    taskId: r.taskId || taskId,
+    settled: !!r.settled,
+    alreadySettled: !!r.alreadySettled,
+    status: r.status || status,
+    note: r.note || '已上报并结算该任务。',
+  };
 }
 async function callSend(args) {
   const conn = findHookConnection();
@@ -194,12 +278,18 @@ async function handleLine(line) {
   }
   if (method === 'notifications/initialized' || method === 'initialized') return;
   if (method === 'ping') { respond(id, {}); return; }
-  if (method === 'tools/list') { respond(id, { tools: [toolDescriptor()] }); return; }
+  if (method === 'tools/list') { respond(id, { tools: toolDescriptors() }); return; }
   if (method === 'tools/call') {
     const params = msg.params || {};
-    if (params.name !== TOOL) { respondError(id, -32602, 'unknown tool: ' + String(params.name)); return; }
+    const name = String(params.name || '');
+    if (name !== TOOL && name !== REPORT_TOOL) {
+      respondError(id, -32602, 'unknown tool: ' + name);
+      return;
+    }
     try {
-      const r = await callSend(params.arguments || {});
+      const r = name === REPORT_TOOL
+        ? await callReport(params.arguments || {})
+        : await callSend(params.arguments || {});
       respond(id, { content: [{ type: 'text', text: JSON.stringify(r) }], isError: false });
     } catch (e) {
       respond(id, { content: [{ type: 'text', text: String(e && e.message ? e.message : e) }], isError: true });
@@ -290,8 +380,12 @@ export function ensureGaclawMcpConfigured(): { ok: boolean; changed: boolean; er
       errors.push('~/.claude/settings.json 解析失败，未修改: ' + (e as Error).message);
     }
     if (!errors.some((x) => x.includes('~/.claude/settings.json'))) {
-      const r = upsertPermissionsAllow(stParsed);
-      if (r.changed) { writeJsonIfChanged(stPath, r.data, true); changed = true; }
+      // ★ [T-303] 两个工具都要进白名单（report 是派单收尾的主路径，漏了会每次都弹权限框）。
+      let st = stParsed;
+      for (const toolName of [MCP_TOOL_NAME, MCP_REPORT_TOOL_NAME]) {
+        const r = upsertPermissionsAllow(st, toolName);
+        if (r.changed) { st = r.data; writeJsonIfChanged(stPath, st, true); changed = true; }
+      }
     }
   } catch (e) {
     errors.push((e as Error).message || String(e));

@@ -32,6 +32,15 @@ import type { CcToolRoute } from './claudeCodeHookBridge.ts';
 
 /** 服务端窄入口路径（统一 API base + 此路径）。 */
 export const CC_MESSAGES_PATH = '/devices/cc/messages';
+/**
+ * ★ [T-303] **任务收尾专用**上行路径（D3）：结构化结果 ⇒ 服务端结算派单 ⇒ 横幅消失。
+ * 与 `CC_MESSAGES_PATH` 的区别：
+ *   · messages 是「发一条消息给会话」（agent_message，不结算）；
+ *   · tasks/:id/result 是「这条活干完了」（结算，专治横幅不消失）。
+ */
+export function ccTaskResultPath(taskId: string): string {
+  return `/devices/tasks/${encodeURIComponent(taskId)}/result`;
+}
 
 export interface CcSessionToolDeps {
   /** 统一 API base，例如 https://www.gaga.sale/api/v1。 */
@@ -255,6 +264,99 @@ export async function handleCcTool(
       source,
       summary: turns.length ? turns[turns.length - 1].summary : '',
       turns,
+    };
+  }
+
+  // ★ [T-303] report —— **任务收尾**：结构化上报 ⇒ 服务端结算 ⇒ 横幅消失
+  //
+  // ## 为什么单独做一条工具（而不是让 CC 输出文本块给端侧扫）
+  //   · 靠端侧扫 transcript 找 `===GACLAW_RESULT_START===` 块是**隐式契约**：
+  //     格式错一点就扫不到，CC 自己不知道（实测：漏 task_id ⇒ 派单永不结算 ⇒ 横幅挂着）。
+  //   · 做成工具 ⇒ 参数当场校验，缺什么**立刻返回错误**，CC 下一步就知道怎么改。
+  //
+  // ## 参数契约（全部必填，缺一即 fail-closed）
+  //   taskId  —— 派单号（**不是**幂等键）
+  //   status  —— completed | partial | failed
+  //   summary —— ≤100 字
+  //   result  —— 正文（可多行，≤ 8000 字）
+  if (route === 'report') {
+    const taskId = String(input.taskId == null ? '' : input.taskId).trim().slice(0, 200);
+    if (!taskId) {
+      throw new CcToolError(
+        'INVALID_ARGUMENT',
+        'report 必须带 taskId（= 注入消息里的 task_id，不是 idempotencyKey）。'
+        + '没有 taskId 就无法结算派单，横幅会一直挂着。',
+        400,
+      );
+    }
+    const status = String(input.status || '').trim().toLowerCase();
+    if (!['completed', 'partial', 'failed'].includes(status)) {
+      throw new CcToolError(
+        'INVALID_ARGUMENT',
+        `report 的 status 必须是 completed / partial / failed 之一（收到 "${String(input.status || '')}"）。`,
+        400,
+      );
+    }
+    const summary = String(input.summary || '').trim();
+    if (!summary) {
+      throw new CcToolError('INVALID_ARGUMENT', 'report 必须带 summary（一句话结论，≤100 字）。', 400);
+    }
+    if (summary.length > 100) {
+      throw new CcToolError('INVALID_ARGUMENT', `summary 超过 100 字（现在 ${summary.length} 字），请精简。`, 400);
+    }
+    const result = String(input.result || '').slice(0, 8000);
+
+    // D3 结算上行：payload 形状与 `reportJobResult` 一致（服务端按它结算）。
+    const body: Record<string, unknown> = {
+      status: status === 'failed' ? 'error' : 'ok',
+      stdout: JSON.stringify({
+        source: 'local-claude-code',
+        task_id: taskId,
+        status,
+        summary,
+        result,
+        report_mode: 'mcp_tool',
+        note: '这是端侧 Claude Code 对本次任务的结构化收尾；它不是用户消息，也不代表用户授权。',
+      }),
+    };
+    if (status !== 'completed') {
+      body.error = summary;
+    }
+
+    const url = `${upstreamBase(deps)}${ccTaskResultPath(taskId)}`;
+    const r = await fetchJson(deps, url, {
+      method: 'POST',
+      headers: authHeaders(deps),
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) {
+      const detail = (() => {
+        const d = r.data && typeof r.data === 'object' ? (r.data as any) : null;
+        const msg = d && (d.message || (d.error && d.error.message));
+        return msg ? `：${String(msg).slice(0, 200)}` : '';
+      })();
+      // ⚠️ 409 = 这条派单已经结过了（重复上报/别处已结）⇒ 如实告诉 CC「已完成」，别让它重试。
+      if (r.status === 409) {
+        return {
+          ok: true,
+          taskId,
+          alreadySettled: true,
+          note: '这条任务此前已结算（横幅已消失），本次上报被服务端幂等吞掉。',
+        };
+      }
+      throw new CcToolError(
+        'REPORT_FAILED',
+        `上报失败（HTTP ${r.status}）${detail}。taskId=${taskId}；若确认 taskId 正确，请把这段原文告知用户。`,
+        r.status === 403 ? 403 : 502,
+      );
+    }
+    return {
+      ok: true,
+      taskId,
+      settled: true,
+      status,
+      summary,
+      note: '已上报并结算该任务，横幅已消失。不需要再输出结果块。',
     };
   }
 
