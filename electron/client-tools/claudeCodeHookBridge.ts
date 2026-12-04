@@ -161,6 +161,11 @@ export interface HookBridgeOptions {
   token?: string;
   /** 每次请求的额外字段（userId / channelId 等）。 */
   context?: Record<string, unknown>;
+  /**
+   * ★ [T-302] 查「这个 Claude Code 会话是不是 Cody 在管」（CC session id → 业务会话 id）。
+   * 返回 null ⇒ 不转题 ⇒ 交回 VC 原卡片（绝不把不相干的提问塞给 Cody）。
+   */
+  resolveTargetSession?: (ccSessionId: string) => string | null;
   /** [T-087] Claude Code 会话工具处理器；不传则 /cc-tools/* 返回 404。 */
   ccTools?: CcToolHandler;
 }
@@ -300,6 +305,7 @@ export function startHookBridge(opts: HookBridgeOptions): Promise<HookBridgeHand
               ownAuth: !!opts.questionFetchImpl,
               authorization,
               context: opts.context,
+              resolveTargetSession: opts.resolveTargetSession,
               payload,
               questions,
               waitMs: opts.questionWaitMs ?? QUESTION_WAIT_MS,
@@ -390,13 +396,16 @@ export function startHookBridge(opts: HookBridgeOptions): Promise<HookBridgeHand
  *   ⇒ CLI 丢弃这个 allow ⇒ **交回 VC 原卡片给用户自己点**（不卡死）。
  *
  * @returns `answers`（问题原文 → 答案）；拿不到返回 null。
- */async function askCodyForAnswers(p: {
+ */
+async function askCodyForAnswers(p: {
   endpoint: string;
   fetchImpl: FetchLike;
   /** true = fetch 自己负责鉴权（桥不再加 authorization 头）。 */
   ownAuth?: boolean;
   authorization?: string | null;
   context?: Record<string, unknown>;
+  /** ★ [T-302] CC session id → 管理它的业务会话 id；null = 不转题。 */
+  resolveTargetSession?: (ccSessionId: string) => string | null;
   payload: any;
   questions: AskUserQuestionItem[];
   waitMs: number;
@@ -406,10 +415,15 @@ export function startHookBridge(opts: HookBridgeOptions): Promise<HookBridgeHand
   try {
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (!p.ownAuth && p.authorization) headers.authorization = p.authorization;
-    // ★ 带上 sessionId —— 服务端要靠它把答案回投到**同一个会话**。
-    const sessionId = p.payload && typeof p.payload === 'object'
+    // ★ [T-302] ★ 只转给「Cody 在管」的 CC 会话：
+    //   PC 侧的采集器登记（pc_cc_new / pc_cc_send / notify_when_idle）才有 CC↔业务会话绑定。
+    //   查不到 ⇒ 这是用户自己开的 VS Code 会话 ⇒ **不投给 Cody** ⇒ 交回原卡片。
+    //   ⚠️ 没有 resolver 时也不猜（返回 null）—— 必须显式接线才启用转题。
+    const ccSessionId = p.payload && typeof p.payload === 'object'
       ? String((p.payload as any).session_id || (p.payload as any).sessionId || '')
       : '';
+    const targetSessionId = p.resolveTargetSession ? p.resolveTargetSession(ccSessionId) : null;
+    if (!targetSessionId) return null;
     const res = await p.fetchImpl(p.endpoint, {
       method: 'POST',
       headers,
@@ -417,7 +431,9 @@ export function startHookBridge(opts: HookBridgeOptions): Promise<HookBridgeHand
         ...(p.context || {}),
         toolName: 'AskUserQuestion',
         questions: p.questions,
-        sessionId,
+        // ★ [T-302] 服务端只按 targetSessionId 选目标会话；ccSessionId 仅作诊断。
+        targetSessionId,
+        ccSessionId,
         waitMs: p.waitMs,
       }),
       signal: ac.signal,

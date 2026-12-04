@@ -96,6 +96,8 @@ test('T296-2 · ★ 拿到答案 ⇒ hook 应答带 updatedInput.answers', async
     fetchImpl: permission,
     questionEndpoint: 'http://up.invalid/question',
     questionFetchImpl: question,
+    // ★ [T-302] 测试里显式声明这个 CC 会话由业务会话 'biz-1' 在管。
+    resolveTargetSession: () => 'biz-1',
   });
   try {
     const r = await callBridge(h.port, h.token, askPayload());
@@ -121,6 +123,8 @@ test('T296-3 · ★ 不回传 questions（原样展示过的字段一个都不�
     fetchImpl: permission,
     questionEndpoint: 'http://up.invalid/question',
     questionFetchImpl: question,
+    // ★ [T-302] 测试里显式声明这个 CC 会话由业务会话 'biz-1' 在管。
+    resolveTargetSession: () => 'biz-1',
   });
   try {
     const r = await callBridge(h.port, h.token, askPayload());
@@ -144,6 +148,8 @@ test('T296-3b · ★ 答案值必须是合法 option label（非法的一律丢�
     fetchImpl: permission,
     questionEndpoint: 'http://up.invalid/question',
     questionFetchImpl: question,
+    // ★ [T-302] 测试里显式声明这个 CC 会话由业务会话 'biz-1' 在管。
+    resolveTargetSession: () => 'biz-1',
   });
   try {
     const r = await callBridge(h.port, h.token, askPayload());
@@ -176,6 +182,8 @@ test('T296-3c · ★ 多选题的答案必须是数组', async () => {
     fetchImpl: permission,
     questionEndpoint: 'http://up.invalid/question',
     questionFetchImpl: question,
+    // ★ [T-302] 测试里显式声明这个 CC 会话由业务会话 'biz-1' 在管。
+    resolveTargetSession: () => 'biz-1',
   });
   try {
     const r = await callBridge(h.port, h.token, payload);
@@ -195,6 +203,8 @@ test('T296-4 · ★ 拿不到答案 ⇒ 不给 updatedInput（交回 VC 原卡�
     fetchImpl: permission,
     questionEndpoint: 'http://up.invalid/question',
     questionFetchImpl: question,
+    // ★ [T-302] 测试里显式声明这个 CC 会话由业务会话 'biz-1' 在管。
+    resolveTargetSession: () => 'biz-1',
   });
   try {
     const r = await callBridge(h.port, h.token, askPayload());
@@ -236,6 +246,8 @@ test('T296-6 · ★ 等答案超上限 ⇒ 不给答案（不无限等）', asyn
     fetchImpl: permission,
     questionEndpoint: 'http://up.invalid/question',
     questionFetchImpl: question,
+    // ★ [T-302] 测试里显式声明这个 CC 会话由业务会话 'biz-1' 在管。
+    resolveTargetSession: () => 'biz-1',
     questionWaitMs: 120,
   });
   try {
@@ -269,4 +281,59 @@ test('T296-8 · 等答案上限必须小于 hook 的 timeout（T-298 后为 24h�
   //   契约不变，只是两层都放大了：hook 24h > 桥 23h50m。
   assert.ok(QUESTION_WAIT_MS < 24 * 3600_000, '★ 必须小于 hook 的 24h timeout，否则 hook 先超时');
   assert.ok(QUESTION_WAIT_MS > 60 * 60_000, '★ T-298 后应是小时级（挂一整天等用户回）');
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// [T-302] 按 CC session → 业务会话绑定路由（不再所有提问都发固定 Cody）
+// ═══════════════════════════════════════════════════════════════════════
+
+test('T302-1 · ★ 没有会话绑定 ⇒ 不转给 Cody（交回 VC 原卡片）', async () => {
+  const permission = fakeUpstream(200, {
+    hookResponse: { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } },
+  });
+  const question = fakeUpstream(200, { ok: true, answers: { '用哪个方案?': 'A 方案' } });
+  const h = await startHookBridge({
+    endpoint: 'http://up.invalid/permission',
+    fetchImpl: permission,
+    questionEndpoint: 'http://up.invalid/question',
+    questionFetchImpl: question,
+    resolveTargetSession: () => null, // ★ 用户自己开的会话，没有 Cody 在管
+  });
+  try {
+    const r = await callBridge(h.port, h.token, askPayload());
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(question.calls.length, 0, '★ 没绑定就绝不发 Cody');
+    assert.strictEqual(r.json.hookSpecificOutput.decision.updatedInput, undefined,
+      '★ 交回原卡片，不代点');
+  } finally {
+    await h.close();
+  }
+});
+
+test('T302-2 · ★ 有绑定 ⇒ 只把 targetSessionId + ccSessionId 转给服务端', async () => {
+  const permission = fakeUpstream(200, {
+    hookResponse: { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } },
+  });
+  const question = fakeUpstream(200, { ok: true, answers: { '用哪个方案?': 'B 方案' } });
+  const seen = [];
+  const h = await startHookBridge({
+    endpoint: 'http://up.invalid/permission',
+    fetchImpl: permission,
+    questionEndpoint: 'http://up.invalid/question',
+    questionFetchImpl: question,
+    resolveTargetSession: (cc) => { seen.push(cc); return 'biz-777'; },
+  });
+  try {
+    const r = await callBridge(h.port, h.token, askPayload());
+    assert.strictEqual(r.status, 200);
+    assert.deepStrictEqual(seen, ['sess-abc'], '★ resolver 必须拿到 hook 的真实 session_id');
+    assert.strictEqual(question.calls.length, 1);
+    const body = question.calls[0].body;
+    assert.strictEqual(body.targetSessionId, 'biz-777', '★ 服务端只按目标会话路由');
+    assert.strictEqual(body.ccSessionId, 'sess-abc');
+    assert.strictEqual(body.sessionId, undefined, '★ 不再发旧 sessionId 字段（防误用）');
+    assert.deepStrictEqual(r.json.hookSpecificOutput.decision.updatedInput.answers, { '用哪个方案?': 'B 方案' });
+  } finally {
+    await h.close();
+  }
 });

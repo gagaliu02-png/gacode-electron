@@ -41,6 +41,7 @@ import {
 } from './claudeCodeHookInstall.ts';
 import { handleCcTool } from './ccSessionToolService.ts';
 import { hasClaudeCodeSessions } from './claudeCodeSession.ts';
+import { boundBusinessSessionId } from './ccSessionBinding.ts';
 import * as fs from 'fs';
 
 /**
@@ -121,6 +122,10 @@ export async function ensureStarted(): Promise<HookBridgeHandle> {
         // （deviceClient 在 token 变化时会重注册，deviceId 不变）。
         deviceId: getDeviceId(),
       },
+      // ★ [T-302] 只有 Cody 在管的 CC 会话（pc_cc_* 采集器有 CC↔业务会话绑定）才转题。
+      //   查不到 ⇒ 桥不投给 Cody ⇒ 交回 VC 原卡片（用户自己开的 VS Code 会话不受影响）。
+      resolveTargetSession: (ccSessionId) =>
+        boundBusinessSessionId(ccSessionId),
       // ★ [T-296] AskUserQuestion 的问答端点 —— 桥把问题转过去，**同步等** answers。
       //   拿到 ⇒ 写进 hook 应答的 `updatedInput.answers` ⇒ 等同于用户亲手点了卡片。
       //   拿不到 ⇒ 不给答案 ⇒ 交回 VC 原卡片给用户自己点（不卡死）。

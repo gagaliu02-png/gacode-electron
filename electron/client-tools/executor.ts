@@ -67,6 +67,7 @@ import { buildNotifyPeerMessageContent } from './claudeResultFormat.ts';
 // ★ [T-154-cc] 「端侧兜底」采集器 —— notify_when_idle / pc_cc_new 的结果回投。
 //   没有它，契约承诺的「输出标准结果块由端侧兜底」是**空头支票**（见 T-154-cc 事故）。
 import { ccResultCollector } from './ccResultCollector.ts';
+import { bindCcSession } from './ccSessionBinding.ts';
 // ★ [2026-11-19 · T-068 / T-072] peer notice 读侧：注入后登记订阅，
 //   结果由后台 peer-job 管理器从 transcript 增量裁决。
 import { claudeCodePeerInbox } from './claudeCodePeerInbox.ts';
@@ -966,6 +967,9 @@ async function pcCcSend(
     const r = await sendPeerMessage(sessionId, text, priority, taskId, replyTo);
     if (!r.ok) return fail(`投递失败: ${r.reason || 'unknown'}`);
     touchPersistentSession(sessionId);
+    // ★ [T-302] 记下 CC↔业务会话绑定（独立于采集账，结算/重启都不丢）。
+    //   只有服务端派单传了 sessionId 才绑定 ⇒ 用户自己开的 CC 会话不会进账。
+    if (opts.sessionId) bindCcSession(sessionId, opts.sessionId);
 
     // ④ 先登记映射、再发订阅帧 ⇒ 回执不会落在登记之前。
     const msgId = randomUUID();
@@ -1187,6 +1191,7 @@ async function pcCcNewBg(
   //    ⇒ 顺带 `setPersistentSessionBgId` 也就能命中了（之前按真 id 找记录永远找不到 ⇒ bg_id 永远 null）。
   acquirePersistentSession({ session_id: found.sessionId, cwd: launch.cwd, name: found.name || name });
   setPersistentSessionBgId(found.sessionId, bgId);
+  if (collectEnabled) bindCcSession(found.sessionId, collectBusinessSession);
 
   // 3.5) ★ [T-154-cc] **登记回报采集器**（这一步以前根本不存在 ⇒ 结论永远回不来）。
   //
@@ -1333,6 +1338,8 @@ async function pcCcControl(
     // ★ [T-154-cc] 先把 business_session_id 收成确定值（上面已 fail-closed 过）——
     //   采集器要拿它当「结果投回哪个业务会话」，不能是 undefined。
     const businessSessionId = String(replyTo.business_session_id);
+    // ★ [T-302] notify_when_idle 也是一次明确的「Cody 在管这个 CC 会话」派单 ⇒ 落绑定账。
+    bindCcSession(sessionId, businessSessionId);
     const normalizedReplyTo: PeerReplyTo = {
       ...replyTo,
       business_session_id: businessSessionId,

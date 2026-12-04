@@ -249,6 +249,27 @@ class CcResultCollector {
   }
 
   /**
+   * ★ [T-302] 查这个 Claude Code 会话是由哪个业务会话在管。
+   *
+   * ## ⚠️ 这只是**兜底**，不是绑定账的真相
+   *   · 采集登记**结算后即删** ⇒ 长跑的常驻会话往往已经查不到 ⇒ 路由会漏。
+   *   · 真正的绑定账是 `ccSessionBinding.ts`（独立、持久）⇒ 这里只作补充。
+   *   · 两者都查不到 ⇒ 返回 null ⇒ hook **不转题** ⇒ 交回 VC 原卡片
+   *     （绝不把不相干的提问塞给 Cody）。
+   */
+  boundBusinessSessionId(sessionId: string | null | undefined): string | null {
+    if (!sessionId) return null;
+    const key = String(sessionId);
+    let hit: CollectorJob | null = null;
+    for (const job of this.jobs.values()) {
+      if (job.sessionId !== key && job.ccSessionId !== key) continue;
+      if (!job.businessSessionId) continue;
+      if (!hit || job.startedAt >= hit.startedAt) hit = job;
+    }
+    return hit ? hit.businessSessionId : null;
+  }
+
+  /**
    * 登记一条采集。
    *
    * @returns 登记 key（取消时用）。
