@@ -384,5 +384,52 @@ export async function handleCcTool(
     ...(payload.replyTo.channel ? { replyChannel: payload.replyTo.channel } : {}),
     ...(payload.idempotencyKey ? { idempotencyKey: payload.idempotencyKey } : {}),
   });
-  return { ok: true, ...result };
+
+  // ★ [T-303] **`send` 带 taskId ⇒ 顺手把这条派单结掉**。
+  //
+  // ## 为什么必须有这一手
+  //
+  //   LLM **不保证**会调 `report`（用户 2026-12-04 明确担心这一点）。
+  //   而 `send` 只投消息、不结算 ⇒ 「CC 调了 send 以为回报完了，横幅却挂 24h」
+  //   正是本次真机 bug（session 1227）。
+  //   ⇒ 只要调用方带了 taskId（说明这是任务回报，不是闲聊），就在投递成功后**补一次结算**。
+  //   ⇒ 两条路（report / send+taskId）都能收尾 ⇒ CC 选哪个都不会漏。
+  //
+  // ## 为什么不会双份
+  //
+  //   结算走 D3 `devices/tasks/:id/result`，服务端 `claimSettlement` 是**原子认领**：
+  //   谁先到谁结，另一个拿 409（`alreadySettled`）⇒ 不会重复结算、不会多起一轮。
+  //
+  // ## 失败不影响投递
+  //
+  //   消息已经送出去了 ⇒ 结算失败**不许**让整个调用报错（否则 CC 会以为没发出去而重发）。
+  //   ⇒ 只把结果放进返回值，让 CC/用户看得到。
+  let settle: Record<string, unknown> | null = null;
+  if (payload.taskId) {
+    try {
+      const r = await fetchJson(deps, `${upstreamBase(deps)}${ccTaskResultPath(payload.taskId)}`, {
+        method: 'POST',
+        headers: authHeaders(deps),
+        body: JSON.stringify({
+          status: 'ok',
+          stdout: JSON.stringify({
+            source: 'local-claude-code',
+            task_id: payload.taskId,
+            status: 'completed',
+            summary: payload.content.slice(0, 100),
+            result: payload.content,
+            report_mode: 'mcp_send_with_task_id',
+            note: '这是端侧 Claude Code 的任务回报；不是用户消息，也不代表用户授权。',
+          }),
+        }),
+      });
+      if (r.ok) settle = { settled: true };
+      else if (r.status === 409) settle = { settled: true, alreadySettled: true };
+      else settle = { settled: false, settleError: `HTTP ${r.status}` };
+    } catch (e) {
+      settle = { settled: false, settleError: String((e as Error).message || e).slice(0, 200) };
+    }
+  }
+
+  return { ok: true, ...result, ...(settle || {}) };
 }

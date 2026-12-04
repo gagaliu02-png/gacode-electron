@@ -127,3 +127,71 @@ test('T303-8 · ★ 桥路由与 MCP 工具名都注册了 report', async () => 
   assert.ok(mcp.includes("MCP_REPORT_TOOL_NAME = 'mcp__gaclaw__report'"), '★ 要注册 mcp__gaclaw__report');
   assert.ok(mcp.includes('REPORT_TOOL'), '★ launcher 要分发 report');
 });
+
+// ═══════════════════════════════════════════════════════════════════════
+// [T-303 · 第 1 层] send 带 taskId ⇒ 顺手结算（LLM 不保证会调 report）
+// ═══════════════════════════════════════════════════════════════════════
+
+/** 两个端点都要捕获：send 先打 cc/messages，再打 D3 结算。 */
+function deps2() {
+  const calls = [];
+  const d = {
+    apiBase: () => 'https://api.invalid/api/v1',
+    accessToken: () => 'test-token',
+    deviceId: () => 'device-1',
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      calls.push({ url: u, body: JSON.parse(init.body) });
+      const status = /\/tasks\/.+\/result$/.test(u) ? d.__settleStatus : 200;
+      return { ok: status < 400, status, json: async () => ({ ok: true }), text: async () => '{}' };
+    },
+    __settleStatus: 200,
+  };
+  d.calls = calls;
+  return d;
+}
+
+test('T303-9 · ★ send 带 taskId ⇒ 投递 + 结算（两条路都能收尾）', async () => {
+  const d = deps2();
+  const r = await handleCcTool('send', {
+    toSessionId: '1227',
+    content: '任务干完了',
+    taskId: '897f5e6018015e04aa42d5e3',
+  }, d);
+
+  const urls = d.calls.map((c) => c.url);
+  assert.ok(urls.some((u) => /\/devices\/cc\/messages$/.test(u)), '★ 必须投递消息（用户要看得到）');
+  assert.ok(urls.some((u) => /\/devices\/tasks\/897f5e6018015e04aa42d5e3\/result$/.test(u)),
+    '★ 带 taskId 必须顺手结算 —— 否则横幅挂 24h（本次真机 bug）');
+  assert.strictEqual(r.settled, true);
+});
+
+test('T303-10 · ★ send 不带 taskId ⇒ 只投递，不结算（闲聊不该解账）', async () => {
+  const d = deps2();
+  await handleCcTool('send', { toSessionId: '1227', content: '随便聊两句' }, d);
+  const urls = d.calls.map((c) => c.url);
+  assert.ok(urls.some((u) => /\/devices\/cc\/messages$/.test(u)));
+  assert.ok(!urls.some((u) => /\/tasks\/.+\/result$/.test(u)), '★ 没 taskId 不许动派单账');
+});
+
+test('T303-11 · ★ send 结算拿 409 ⇒ 视为已结，且不影响投递成功', async () => {
+  const d = deps2();
+  d.__settleStatus = 409;
+  const r = await handleCcTool('send', {
+    toSessionId: '1227', content: '回报', taskId: 't-dup',
+  }, d);
+  assert.strictEqual(r.ok, true, '★ 投递已成功，不许因结算 409 报错');
+  assert.strictEqual(r.settled, true);
+  assert.strictEqual(r.alreadySettled, true);
+});
+
+test('T303-12 · ★ send 结算失败也不许让投递报错（避免 CC 重发）', async () => {
+  const d = deps2();
+  d.__settleStatus = 500;
+  const r = await handleCcTool('send', {
+    toSessionId: '1227', content: '回报', taskId: 't-fail',
+  }, d);
+  assert.strictEqual(r.ok, true, '★ 消息已经发出去了，结算失败不能反过来报错');
+  assert.strictEqual(r.settled, false);
+  assert.match(String(r.settleError), /500/);
+});

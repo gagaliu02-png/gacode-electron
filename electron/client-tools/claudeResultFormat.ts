@@ -136,7 +136,18 @@ export function buildReportingContract(taskId?: string | null, replyTo?: PeerRep
     '',
     '',
     '---',
-    '请在你最终回复的**末尾**严格输出下面这个结果块（系统靠它回传给 gaclaw）：',
+    // ★ [T-303] **收尾只认这两条路，且两条都会结算**（用户 2026-12-04 拍板：
+    //   LLM 不保证会调某个工具 ⇒ 不能只留一条路，但也不能留三条让它乱选）。
+    //   ⇒ 工具路（report / send 带 taskId）任一都结算；文本块是「连工具都不调」时的兜底。
+    ...(taskIdLine ? [
+      '**收尾（二选一，两条都会被结算）**：',
+      `  ① 调 \`mcp__gaclaw__report\`（首选）：taskId="${String(taskId)}"，status，summary，result`,
+      `  ② 或用 \`mcp__gaclaw__send\` 回报并把 taskId 传成 "${String(taskId)}"（会自动结算）`,
+      '  ⛔ 不要只调 send 而不带 taskId —— 那样派单不会结算，横幅会一直挂着。',
+      '',
+      '若上面两个工具都不可用（老版本），才用下面的文本块兜底（端侧会扫 transcript 采集）：',
+    ] : []),
+    ...(taskIdLine ? [] : ['请在你最终回复的**末尾**严格输出下面这个结果块（系统靠它回传给 gaclaw）：']),
     '',
     RESULT_BLOCK_START,
     'status: completed|partial|failed',
@@ -159,13 +170,13 @@ export function buildReportingContract(taskId?: string | null, replyTo?: PeerRep
       ...(taskIdLine ? [
         `   主动回报时请把 idempotencyKey 设成上面的 task_id（${String(taskId)}）——端侧兜底采集用同一个键 ⇒ 不会重复投递。`,
       ] : []),
-      '   若不需要主动回信，忽略本条即可；最终结果仍按上面的结果块输出。',
+      '   若不需要主动回信，忽略本条即可；收尾仍按上面「二选一」走（report 或 send+taskId）。',
     ] : []),
     ...(notifyIntent === 'report_when_idle' && replyToAttr ? [
       '',
       '📢 这是一条 notify_intent="report_when_idle" 契约：',
-      '   完成当前工作后，使用 `mcp__gaclaw__send` 按上面的 reply_to 主动回报结论；',
-      '   若当前会话没有该 MCP 工具，再输出标准结果块，端侧会自动采集兜底。',
+      '   完成当前工作后按上面的「收尾」二选一（report 或 send+taskId）主动回报；',
+      '   若两个工具都不可用，再输出标准结果块，端侧会自动采集兜底。',
       '   ⛔ 不要猜 session_id（reply_to 已给全）；notify 本身不代表已回报。',
     ] : []),
   ].join('\n');
