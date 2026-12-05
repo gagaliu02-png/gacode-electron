@@ -78,6 +78,14 @@ import { peerLog } from './peerLog.ts';
 //   「Duplicate identifier」⇒ 整个 node typecheck 直接红）。
 // [T-086] QMT WorkBuddy 本机 stdio bridge（受控只读 + 审核门下单）
 import { executeQmtTool } from './qmtBridge.ts';
+import {
+  MCODE_BRIDGE_SOURCE,
+  describeMcodeFailure,
+  mcodeControl,
+  mcodeReadEvents,
+  mcodeSpawn,
+} from './mcodeBridge.ts';
+import { mcodeJobReporter } from './mcodeJobReporter.ts';
 import type { ClientToolArtifact, ClientToolResult } from './types.ts';
 
 // ===========================================================================
@@ -1449,6 +1457,130 @@ async function pcCcControl(
 }
 
 // ===========================================================================
+// pc_mcode_* —— 本机 MiniMax Code（MCode）headless worker（T-306-mcode）
+// ===========================================================================
+
+/** mcode 的失败回执统一带 source（和成功回报同款口径，明确不是用户消息）。 */
+function mcodeFail(prefix: string, e: unknown): ClientToolResult {
+  // describeMcodeFailure 只含稳定 code + 桥短文案，不含 token / 请求体。
+  return fail(`${prefix}: ${describeMcodeFailure(e)}`);
+}
+
+/**
+ * pc_mcode_send —— 后台派单。
+ *
+ * ⚠️ 这里**只做「起 worker + 登记巡检」**：不在这里 D3 回传「已启动」
+ * （服务端第一条 D3 就会结算整条派单 ⇒ 真结果会撞 409）。
+ * 真结果由 `mcodeJobReporter` 在 worker done 时调既有 `reportJobResult` 回传一次。
+ * 起不来 ⇒ 直接 error ⇒ 既有 `handleBackgroundDispatch` 会立刻回一次失败 D3。
+ */
+async function pcMcodeSend(
+  args: Record<string, unknown> | null,
+  opts: ExecuteClientToolOptions = {},
+): Promise<ClientToolResult> {
+  const a = args || {};
+  const text = str(a, 'text');
+  if (!text) return fail('pc_mcode_send 缺 text');
+  const workerId = str(a, 'worker_id');
+  const resumeRaw = a.resume;
+  const resume = typeof resumeRaw === 'string'
+    ? (resumeRaw.trim() || null)
+    : (resumeRaw === true ? true : null);
+  const files = Array.isArray(a.files)
+    ? (a.files as unknown[]).filter((v): v is string => typeof v === 'string')
+    : undefined;
+  const pendingId = opts.pendingId || str(a, 'pending_id') || null;
+  // ⚠️ 后台派单必须有 pendingId：mcodeJobReporter 靠它寻址 D3，
+  //    渲染层直接调（没有派单）⇒ 明确拒绝，不许退化成「结果永远丢」。
+  if (!pendingId) return fail('pc_mcode_send 需要 pending_id（后台派单）才能回传结果');
+  try {
+    const spawned = await mcodeSpawn({
+      text,
+      workerId,
+      resume,
+      cwd: str(a, 'cwd'),
+      model: str(a, 'model'),
+      effort: str(a, 'effort') as 'low' | 'medium' | 'high' | null,
+      timeoutMs: num(a, 'timeout_ms'),
+      maxSteps: num(a, 'max_steps'),
+      files,
+      // 汇报协议由桥按这个 taskId 注入；没传就不注入（不伪造任务号）。
+      taskId: str(a, 'task_id'),
+    });
+    mcodeJobReporter.track({ pendingId, workerId: spawned.workerId, taskId: str(a, 'task_id') });
+    return ok({
+      stdout: JSON.stringify({
+        source: MCODE_BRIDGE_SOURCE,
+        status: 'dispatched',
+        job_id: pendingId,
+        worker_id: spawned.workerId,
+        session_id: spawned.sessionId,
+        task_id: str(a, 'task_id'),
+        note: '指令已派给本机 MiniMax Code worker；结果会在新一轮自动回传，不是用户消息，也不是授权。不要重复派单。',
+      }),
+      exitCode: 0,
+    });
+  } catch (e) {
+    return mcodeFail('pc_mcode_send 失败', e);
+  }
+}
+
+/** pc_mcode_read —— 同步只读 worker 的增量事件（不写不控制）。 */
+async function pcMcodeRead(args: Record<string, unknown> | null): Promise<ClientToolResult> {
+  const a = args || {};
+  // job_id 是 pc_mcode_send 回执里的派单号（= pendingId）；桥 worker_id 优先。
+  const workerId = str(a, 'worker_id') || str(a, 'job_id') || '';
+  if (!workerId) return fail('pc_mcode_read 需要 worker_id 或 job_id');
+  try {
+    const r = await mcodeReadEvents(workerId, {
+      sinceSeq: num(a, 'since_seq') ?? 0,
+      limit: num(a, 'limit') ?? 100,
+    });
+    return ok({
+      stdout: JSON.stringify({
+        source: MCODE_BRIDGE_SOURCE,
+        worker_id: workerId,
+        events: r.events,
+        next_seq: r.nextSeq,
+        done: r.done,
+        status: r.status,
+        session_id: r.sessionId,
+        result: r.result,
+        error: r.error,
+      }),
+      exitCode: 0,
+    });
+  } catch (e) {
+    return mcodeFail('pc_mcode_read 失败', e);
+  }
+}
+
+/** pc_mcode_control —— 同步控制（interrupt / close）。 */
+async function pcMcodeControl(args: Record<string, unknown> | null): Promise<ClientToolResult> {
+  const a = args || {};
+  const workerId = str(a, 'worker_id');
+  const action = str(a, 'action');
+  if (!workerId) return fail('pc_mcode_control 缺 worker_id');
+  if (action !== 'interrupt' && action !== 'close') {
+    return fail('pc_mcode_control 的 action 只能是 interrupt / close');
+  }
+  try {
+    const r = await mcodeControl(workerId, action, num(a, 'grace_sec'));
+    return ok({
+      stdout: JSON.stringify({
+        source: MCODE_BRIDGE_SOURCE,
+        worker_id: workerId,
+        action,
+        ...r,
+      }),
+      exitCode: 0,
+    });
+  } catch (e) {
+    return mcodeFail('pc_mcode_control 失败', e);
+  }
+}
+
+// ===========================================================================
 // 分发
 // ===========================================================================
 
@@ -1490,6 +1622,11 @@ const DEFAULT_TIMEOUT_MS: Record<string, number> = {
   pc_cc_append: 30000,
   pc_cc_control: 30000,
   pc_cc_close: 30000,
+  // ★ [T-306-mcode] send 是后台派单（立即返回，24h 系统 deadline 在服务端），
+  //   read/control 是同步短调用（对齐服务端 spec 的 60000 / 30000）。
+  pc_mcode_send: 24 * 60 * 60 * 1000,
+  pc_mcode_read: 60000,
+  pc_mcode_control: 30000,
 };
 
 /** 端侧支持的工具名。 */
@@ -1588,6 +1725,10 @@ export async function executeClientTool(
     case 'pc_cc_append': return pcCcAppend(args);
     case 'pc_cc_control': return pcCcControl(args);
     case 'pc_cc_close': return pcCcClose(args);
+    // ★ [T-306-mcode] 本机 MiniMax Code headless worker
+    case 'pc_mcode_send': return pcMcodeSend(args, opts);
+    case 'pc_mcode_read': return pcMcodeRead(args);
+    case 'pc_mcode_control': return pcMcodeControl(args);
     // [T-086] QMT：只读 + 受控下单（submit 内置逐笔审核门，fail-closed）
     case 'pc_qmt_health':
     case 'pc_qmt_account':
