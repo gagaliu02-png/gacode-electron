@@ -30,6 +30,11 @@ export const MCODE_BRIDGE_ERRORS = {
   prompt_rejected: 'prompt_rejected',
   bridge_request_failed: 'bridge_request_failed',
   bridge_timeout: 'bridge_timeout',
+  // ★ [T-306-mcode] 桌面根会话投递的前置校验失败码（桥 404/400/503）。
+  session_not_found: 'session_not_found',
+  subagent_session: 'subagent_session',
+  workspace_mismatch: 'workspace_mismatch',
+  sessions_unavailable: 'sessions_unavailable',
 } as const;
 
 export type McodeBridgeErrorCode =
@@ -105,6 +110,32 @@ export interface McodeWorkersResult {
 export interface McodeActionResult {
   ok: boolean;
   [key: string]: unknown;
+}
+
+/** GET /sessions 里一个桌面会话的公开字段（**不含消息内容**）。 */
+export interface McodeSessionView {
+  sessionId: string;
+  title: string | null;
+  agentName: string | null;
+  workspaceDir: string | null;
+  status: string;
+  updatedAt: number | null;
+  pinned: boolean;
+  /** 根会话才能被 pc_mcode_session_send 推进；子代理推不进去。 */
+  root: boolean;
+}
+
+export interface McodeSessionsResult {
+  source: string;
+  sessions: McodeSessionView[];
+  total: number;
+}
+
+export interface McodeSessionSendInput {
+  sessionId: string;
+  text: string;
+  permission?: 'smart' | 'full' | 'off' | null;
+  timeoutMs?: number | null;
 }
 
 /** 一次桥请求的可注入依赖（测试用；生产走默认值）。 */
@@ -191,14 +222,43 @@ function resolveConfig(deps: McodeBridgeDeps): ResolvedBridgeConfig {
 }
 
 /** 桥 HTTP 状态码 + body.error → 端侧稳定失败。 message 只取桥的短文案，绝不回显请求体/token。 */
-function failureFromResponse(status: number, body: unknown): McodeBridgeFailure {
+function failureFromResponse(status: number, body: unknown, route = ''): McodeBridgeFailure {
   const code = body && typeof body === 'object' && !Array.isArray(body)
     ? String((body as Record<string, unknown>).error || '')
     : '';
+  // ★ [T-306-mcode] 桌面会话两条路由：裸 404 / 裸 503 也要归到会话族，
+  //   否则老桥（未实现 /sessions）会被通用分支误报成 worker_not_found。
+  const isSessionList = route.startsWith('/sessions');
+  const isSessionSend = route.startsWith('/session/send');
   if (status === 401 || status === 403) {
     return {
       code: MCODE_BRIDGE_ERRORS.bridge_auth_failed,
       message: 'MCode bridge 拒绝访问（admin token 无效或过期）',
+    };
+  }
+  // ★ [T-306-mcode] 桌面根会话的 code 先于通用 status 判定（否则 404 会被当成 worker_not_found）。
+  if (code === 'SESSION_NOT_FOUND') {
+    return { code: MCODE_BRIDGE_ERRORS.session_not_found, message: 'MCode 桌面会话不存在（请用 pc_mcode_list 看已确认的 session_id）' };
+  }
+  if (code === 'SUBAGENT_SESSION') {
+    return { code: MCODE_BRIDGE_ERRORS.subagent_session, message: '子代理会话不能直接投递（只接受根会话）' };
+  }
+  if (code === 'WORKSPACE_MISMATCH') {
+    return { code: MCODE_BRIDGE_ERRORS.workspace_mismatch, message: '会话的工作目录与投递 cwd 不一致' };
+  }
+  if (code === 'MCODE_SESSIONS_UNAVAILABLE') {
+    return { code: MCODE_BRIDGE_ERRORS.sessions_unavailable, message: '本机 MCode 桌面会话列表不可用' };
+  }
+  if (isSessionList && (status === 404 || status === 503)) {
+    return {
+      code: MCODE_BRIDGE_ERRORS.sessions_unavailable,
+      message: '本机 MCode bridge 未提供桌面会话列表（/sessions 不可用，可能是旧版桥）',
+    };
+  }
+  if (isSessionSend && status === 404) {
+    return {
+      code: MCODE_BRIDGE_ERRORS.session_not_found,
+      message: 'MCode bridge 未找到该桌面会话（或当前桥不支持 /session/send）',
     };
   }
   if (status === 404 || code === 'WORKER_NOT_FOUND') {
@@ -246,7 +306,7 @@ async function bridgeJson<T>(
     });
     let parsed: unknown = null;
     try { parsed = await res.json(); } catch { /* 非 JSON ⇒ 下面按状态码报错 */ }
-    if (!res.ok) throw bridgeFailureFrom(failureFromResponse(res.status, parsed));
+    if (!res.ok) throw bridgeFailureFrom(failureFromResponse(res.status, parsed, route));
     if (!parsed || typeof parsed !== 'object') {
       throw bridgeFailure(MCODE_BRIDGE_ERRORS.bridge_request_failed, 'MCode bridge 返回了非 JSON 响应');
     }
@@ -363,6 +423,64 @@ export async function mcodeListWorkers(
     : Math.max(1, Math.floor(opts.limit));
   const sliced = limit === undefined ? workers.slice(offset) : workers.slice(offset, offset + limit);
   return { workers: sliced, truncated: total > offset + sliced.length, total };
+}
+
+/**
+ * ★ [T-306-mcode] GET /sessions —— 本机 MCode **桌面根会话**只读快照。
+ *
+ * 默认只列根会话（子代理推不进去）；`includeSubagents` 才带子代理。
+ * 只透传公开字段：不带消息内容、不带 token。
+ */
+export async function mcodeListSessions(
+  opts: { includeSubagents?: boolean } = {},
+  deps: McodeBridgeDeps = {},
+): Promise<McodeSessionsResult> {
+  const cfg = resolveConfig(deps);
+  const route = opts.includeSubagents ? '/sessions?includeSubagents=1' : '/sessions';
+  const r = await bridgeJson<{ ok: boolean; source?: string; total?: number; sessions?: unknown[] }>(
+    cfg, 'GET', route,
+  );
+  const raw = Array.isArray(r.sessions) ? r.sessions : [];
+  const sessions: McodeSessionView[] = raw.map((x) => {
+    const s = x && typeof x === 'object' ? (x as Record<string, unknown>) : {};
+    return {
+      sessionId: String(s.sessionId || ''),
+      title: s.title ? String(s.title) : null,
+      agentName: s.agentName ? String(s.agentName) : null,
+      workspaceDir: s.workspaceDir ? String(s.workspaceDir) : null,
+      status: String(s.status || ''),
+      updatedAt: s.updatedAt === undefined || s.updatedAt === null ? null : Number(s.updatedAt) || 0,
+      pinned: s.pinned === true,
+      root: s.root === true,
+    };
+  }).filter((s) => !!s.sessionId);
+  return {
+    source: String(r.source || 'mcode-desktop'),
+    sessions,
+    total: Number(r.total) || sessions.length,
+  };
+}
+
+/**
+ * ★ [T-306-mcode] POST /session/send —— 把一条消息推进**已有的桌面根会话**。
+ *
+ * 桥投递即返回（不等那一轮跑完）；本函数只回投递回执，不读结果、不碰 reporter。
+ * 前置校验失败（404 SESSION_NOT_FOUND / 400 SUBAGENT_SESSION / 400 WORKSPACE_MISMATCH /
+ * 503 MCODE_UNAVAILABLE）由 `failureFromResponse` 映射成端侧稳定 code。
+ */
+export async function mcodeSessionSend(
+  input: McodeSessionSendInput,
+  deps: McodeBridgeDeps = {},
+): Promise<McodeActionResult> {
+  const cfg = resolveConfig(deps);
+  const sessionId = String(input.sessionId || '').trim();
+  const text = String(input.text || '').trim();
+  if (!sessionId) throw bridgeFailure(MCODE_BRIDGE_ERRORS.session_not_found, 'pc_mcode_session_send 缺 session_id');
+  if (!text) throw bridgeFailure(MCODE_BRIDGE_ERRORS.prompt_rejected, 'pc_mcode_session_send 缺 text');
+  const body: Record<string, unknown> = { sessionId, text };
+  if (input.permission) body.permission = input.permission;
+  if (input.timeoutMs !== undefined && input.timeoutMs !== null) body.timeoutMs = input.timeoutMs;
+  return await bridgeJson<McodeActionResult>(cfg, 'POST', '/session/send', body);
 }
 
 /** 增量读事件（long-poll wait 由调用方控制；这里不传 wait，避免占住同步工具）。 */

@@ -83,8 +83,11 @@ import {
   describeMcodeFailure,
   mcodeAppendToWorker,
   mcodeControl,
+  mcodeFailureCode,
+  mcodeListSessions,
   mcodeListWorkers,
   mcodeReadEvents,
+  mcodeSessionSend,
   mcodeSpawn,
 } from './mcodeBridge.ts';
 import { mcodeJobReporter } from './mcodeJobReporter.ts';
@@ -1583,25 +1586,53 @@ async function pcMcodeControl(args: Record<string, unknown> | null): Promise<Cli
 }
 
 /**
- * pc_mcode_list —— 本机 MCode worker 只读快照。
+ * pc_mcode_list —— 本机 MCode worker 只读快照 + 桌面根会话段。
  *
  * limit/offset 是服务端下的**分页提示**：桥的 GET /workers 返回全量，
  * 这里本地按提示裁一段并在结果里标 `truncated`/`total`，让上层看得出是不是全量。
+ * `sessions` 段（默认带，`include_sessions:false` 关）只透传桥的公开字段：
+ * 不带消息内容、不带 token；`root` 标出哪些能被 pc_mcode_session_send 推进。
+ * 桌面会话列表不可用 ⇒ 只让 sessions 段带 `available:false`，**workers 段照常返回**。
  * 返回体只含公开字段，绝不带 token。
  */
 async function pcMcodeList(args: Record<string, unknown> | null): Promise<ClientToolResult> {
   const a = args || {};
+  const wantSessions = a.include_sessions !== false;
   try {
     const r = await mcodeListWorkers({
       limit: num(a, 'limit'),
       offset: num(a, 'offset'),
     });
+    let sessions: Record<string, unknown>;
+    if (wantSessions) {
+      try {
+        const s = await mcodeListSessions({});
+        sessions = {
+          available: true,
+          source: s.source,
+          total: s.total,
+          sessions: s.sessions,
+          note: 'root=true 的会话才能被 pc_mcode_session_send 推进；子代理推不进去。',
+        };
+      } catch (e) {
+        sessions = {
+          available: false,
+          error_code: mcodeFailureCode(e),
+          error: describeMcodeFailure(e),
+          sessions: [],
+          note: '桌面会话列表不可用（workers 段不受影响）；只可用 pc_mcode_send / pc_mcode_append 操作 worker。',
+        };
+      }
+    } else {
+      sessions = { available: false, sessions: [], note: '调用方指定 include_sessions=false，未取桌面会话段。' };
+    }
     return ok({
       stdout: JSON.stringify({
         source: MCODE_BRIDGE_SOURCE,
         workers: r.workers,
         total: r.total,
         truncated: r.truncated,
+        sessions,
         note: r.truncated
           ? '分页提示已应用：只返回一段，完整列表共 total 个 worker。'
           : '全量快照（本机当前在跑的 MCode worker）。',
@@ -1650,6 +1681,52 @@ async function pcMcodeAppend(args: Record<string, unknown> | null): Promise<Clie
     });
   } catch (e) {
     return mcodeFail('pc_mcode_append 失败', e);
+  }
+}
+
+/**
+ * pc_mcode_session_send —— 把一条消息推进**已有的 MCode 桌面根会话**（fire-and-forget）。
+ *
+ * ★ [T-306-mcode] 与 `pc_mcode_append` 同口径的「四不」：
+ *   **不派工、不建 work_unit / pending、不碰 mcodeJobReporter、不订阅回报、不等结果**。
+ *   桥投递即返回（会话自己跑那一轮）⇒ 这里只回投递回执 ⇒ 不会重复派单、不会挂待结算 pending。
+ *
+ * 权限默认 `full`（gaga 拍板）；`session_id` 必须是 pc_mcode_list 确认过的**根会话**。
+ */
+async function pcMcodeSessionSend(args: Record<string, unknown> | null): Promise<ClientToolResult> {
+  const a = args || {};
+  const sessionId = str(a, 'session_id');
+  const text = str(a, 'text');
+  if (!sessionId) return fail('pc_mcode_session_send 缺 session_id');
+  if (!text) return fail('pc_mcode_session_send 缺 text');
+  const permission = (str(a, 'permission') || 'full') as 'smart' | 'full' | 'off';
+  if (!['smart', 'full', 'off'].includes(permission)) {
+    return fail(`pc_mcode_session_send 的 permission 只能是 smart / full / off（收到 ${permission}）`);
+  }
+  const timeoutSec = num(a, 'timeout_sec');
+  try {
+    const r = await mcodeSessionSend({
+      sessionId,
+      text,
+      permission,
+      timeoutMs: timeoutSec === null ? null : Math.floor(timeoutSec * 1000),
+    });
+    return ok({
+      stdout: JSON.stringify({
+        source: MCODE_BRIDGE_SOURCE,
+        tool: 'pc_mcode_session_send',
+        status: 'ok',
+        delivered: true,
+        accepted: r.accepted === true,
+        awaits_result: false,
+        session_id: sessionId,
+        permission,
+        note: '已把消息推进本机 MCode 桌面根会话；它会自己跑一轮，但这里不等结果、也没有订阅回报。不要重复派单。',
+      }),
+      exitCode: 0,
+    });
+  } catch (e) {
+    return mcodeFail('pc_mcode_session_send 失败', e);
   }
 }
 
@@ -1702,6 +1779,7 @@ const DEFAULT_TIMEOUT_MS: Record<string, number> = {
   pc_mcode_control: 30000,
   pc_mcode_list: 30000,
   pc_mcode_append: 30000, // 只等本机写通道回执，不等 worker 结果
+  pc_mcode_session_send: 30000, // 只等本机投递回执，不等会话那一轮跑完
 };
 
 /** 端侧支持的工具名。 */
@@ -1806,6 +1884,7 @@ export async function executeClientTool(
     case 'pc_mcode_control': return pcMcodeControl(args);
     case 'pc_mcode_list': return pcMcodeList(args);
     case 'pc_mcode_append': return pcMcodeAppend(args);
+    case 'pc_mcode_session_send': return pcMcodeSessionSend(args);
     // [T-086] QMT：只读 + 受控下单（submit 内置逐笔审核门，fail-closed）
     case 'pc_qmt_health':
     case 'pc_qmt_account':

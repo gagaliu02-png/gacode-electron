@@ -110,9 +110,11 @@ const RULES: Record<string, Rule> = {
     minLength: { worker_id: 1 },
     maxLength: { worker_id: 200, action: 32 },
   },
-  // ★ [T-306-mcode] 只读快照：limit/offset 是服务端给端侧的**分页提示**，老端可忽略。
+  // ★ [T-306-mcode] 只读快照：limit/offset 是服务端给端侧的**分页提示**，老端可忽略；
+  //   include_sessions 默认 true（带上桌面根会话段）。
   pc_mcode_list: {
     intRange: { limit: [1, 1000], offset: [0, 1000000] },
+    bool: ['include_sessions'],
   },
   // ★ [T-306-mcode] fire-and-forget 补充信息：task_id 只是关联/幂等键，不是 work_unit id。
   pc_mcode_append: {
@@ -120,6 +122,15 @@ const RULES: Record<string, Rule> = {
     string: ['worker_id', 'text', 'task_id'],
     minLength: { worker_id: 1, text: 1, task_id: 1 },
     maxLength: { worker_id: 200, text: 100000, task_id: 200 },
+  },
+  // ★ [T-306-mcode] 推进**已有的桌面根会话**：session_id 必须是 pc_mcode_list 确认过的根会话 id。
+  pc_mcode_session_send: {
+    required: ['session_id', 'text'],
+    string: ['session_id', 'text'],
+    enum: { permission: ['smart', 'full', 'off'] },
+    intRange: { timeout_sec: [1, 86400] },
+    minLength: { session_id: 1, text: 1 },
+    maxLength: { session_id: 200, text: 100000 },
   },
   pc_claude: { required: ['task'], string: ['task', 'cwd'], intRange: { max_turns: [1, 1000] }, minLength: { task: 1 }, maxLength: { task: 100000, cwd: 1000 } },
   pc_cc_new: { required: ['task'], string: ['task', 'cwd'], intRange: { max_turns: [1, 1000] }, minLength: { task: 1 }, maxLength: { task: 100000, cwd: 1000 } },

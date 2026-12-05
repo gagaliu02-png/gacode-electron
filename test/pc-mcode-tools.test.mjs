@@ -15,6 +15,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { stripTypeScriptTypes } from 'node:module';
 
 const ROOT = process.cwd();
 
@@ -260,10 +261,11 @@ test('M-06 · token 纪律：只走 Authorization 头；不进 URL / error / D3 
   let errText = '';
   try { await bridge.mcodeSpawn({ text: 'x' }, BASE_DEPS(badFetch, home)); } catch (e) { errText = JSON.stringify(e); }
   assert.equal(errText.includes(FAKE_TOKEN), false);
-  // executor 的五个 case 必须存在（源码级断言，防漏接线）
+  // executor 的六个 case 必须存在（源码级断言，防漏接线）
   const executorSrc = fs.readFileSync(path.join(ROOT, 'electron/client-tools/executor.ts'), 'utf8');
   for (const tool of [
     'pc_mcode_send', 'pc_mcode_read', 'pc_mcode_control', 'pc_mcode_list', 'pc_mcode_append',
+    'pc_mcode_session_send',
   ]) {
     assert.match(executorSrc, new RegExp(`case '${tool}'`));
   }
@@ -361,4 +363,235 @@ test('M-10 · 新工具复用既有错误码映射 + token 不进日志/回传�
     assert.equal(c.authHeader, `Bearer ${FAKE_TOKEN}`);
     assert.equal(JSON.stringify(c.body).includes(FAKE_TOKEN), false);
   }
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// [T-306-mcode 增量] 桌面根会话：pc_mcode_session_send + pc_mcode_list.sessions
+// ═══════════════════════════════════════════════════════════════════════
+
+test('M-11 · pc_mcode_session_send 参数规则：根会话 id + text 必填，permission 枚举，timeout_sec', () => {
+  const good = validateClientToolArgs('pc_mcode_session_send', {
+    session_id: 'sess-1', text: '继续', permission: 'full', timeout_sec: 30,
+  });
+  assert.equal(good.ok, true, JSON.stringify(good));
+  assert.equal(validateClientToolArgs('pc_mcode_session_send', {}).ok, false);
+  assert.equal(validateClientToolArgs('pc_mcode_session_send', { text: 'x' }).ok, false);
+  assert.equal(validateClientToolArgs('pc_mcode_session_send', { session_id: 's', text: '' }).ok, false);
+  assert.equal(validateClientToolArgs('pc_mcode_session_send', { session_id: 's', text: 'x', permission: 'root' }).ok, false);
+  assert.equal(validateClientToolArgs('pc_mcode_session_send', { session_id: 's', text: 'x', timeout_sec: 0 }).ok, false);
+  // 内部字段不许出现在模型参数里
+  assert.equal(validateClientToolArgs('pc_mcode_session_send', { session_id: 's', text: 'x', pending_id: 'evil' }).ok, false);
+  // pc_mcode_list 新增 bool 参数
+  assert.equal(validateClientToolArgs('pc_mcode_list', { include_sessions: false }).ok, true);
+  assert.equal(validateClientToolArgs('pc_mcode_list', { include_sessions: 'no' }).ok, false);
+});
+
+test('M-12 · mcodeListSessions：打 /sessions、只透传公开字段、标 root', async () => {
+  const { fetchImpl, calls } = makeFetch(() => ({
+    status: 200,
+    body: {
+      ok: true,
+      source: 'mcode-desktop',
+      total: 2,
+      sessions: [
+        {
+          sessionId: 'root-1', title: '根会话', agentName: 'MCode', workspaceDir: 'D:/ws',
+          status: 'idle', updatedAt: 1700000000000, pinned: true, root: true,
+          messages: [{ role: 'user', text: 'SECRET' }], someToken: 'must-not-leak',
+        },
+        { sessionId: 'sub-1', root: false, status: 'busy' },
+      ],
+    },
+  }));
+  const deps = BASE_DEPS(fetchImpl);
+  const r = await bridge.mcodeListSessions({}, deps);
+  assert.equal(r.source, 'mcode-desktop');
+  assert.equal(r.total, 2);
+  assert.deepEqual(r.sessions.map((s) => s.sessionId), ['root-1', 'sub-1']);
+  assert.equal(r.sessions[0].root, true);
+  assert.equal(r.sessions[0].pinned, true);
+  const text = JSON.stringify(r);
+  assert.equal(text.includes('SECRET'), false, '不许带消息内容');
+  assert.equal(text.includes('must-not-leak'), false, '不许带内部 token 字段');
+  assert.ok(calls[0].url.endsWith('/sessions'), calls[0].url);
+  await bridge.mcodeListSessions({ includeSubagents: true }, deps);
+  assert.ok(calls[1].url.includes('includeSubagents=1'));
+});
+
+test('M-13 · mcodeSessionSend：打 /session/send、默认 full、只回投递回执', async () => {
+  const { fetchImpl, calls } = makeFetch(() => ({
+    status: 200,
+    body: { ok: true, sessionId: 'root-1', accepted: true, permission: 'full', spawned: true },
+  }));
+  const deps = BASE_DEPS(fetchImpl);
+  const r = await bridge.mcodeSessionSend({ sessionId: 'root-1', text: '继续' }, deps);
+  assert.equal(r.accepted, true);
+  assert.equal(r.spawned, true);
+  assert.deepEqual(calls[0].body, { sessionId: 'root-1', text: '继续' });
+  assert.ok(calls[0].url.endsWith('/session/send'));
+  // 显式权限 + 超时换算由 executor 负责（这里验证桥只透传）
+  await bridge.mcodeSessionSend({ sessionId: 'root-1', text: 'x', permission: 'smart', timeoutMs: 30000 }, deps);
+  assert.equal(calls[1].body.permission, 'smart');
+  assert.equal(calls[1].body.timeoutMs, 30000);
+  // 参数校验在桥层也 fail-closed
+  await assert.rejects(
+    () => bridge.mcodeSessionSend({ sessionId: '', text: 'x' }, deps),
+    (e) => e.code === 'session_not_found',
+  );
+});
+
+test('M-14 · 错误码映射：404/400/503 四种 session 前置失败复用既有映射层', async () => {
+  const map = [
+    [404, 'SESSION_NOT_FOUND', 'session_not_found'],
+    [400, 'SUBAGENT_SESSION', 'subagent_session'],
+    [400, 'WORKSPACE_MISMATCH', 'workspace_mismatch'],
+    [503, 'MCODE_UNAVAILABLE', 'mcode_unavailable'],
+    [503, 'MCODE_SESSIONS_UNAVAILABLE', 'sessions_unavailable'],
+  ];
+  for (const [status, code, expected] of map) {
+    const { fetchImpl } = makeFetch(() => ({ status, body: { error: code, message: 'err' } }));
+    await assert.rejects(
+      () => bridge.mcodeSessionSend({ sessionId: 'root-1', text: 'x' }, BASE_DEPS(fetchImpl)),
+      (e) => e.code === expected && !JSON.stringify(e).includes(FAKE_TOKEN),
+    );
+  }
+});
+
+test('M-14b · 旧版桥（未实现 /sessions、/session/send）的裸 404/503 按路由归到会话族', async () => {
+  // 裸 404（桥的真实旧版响应：{"error":"not found"}）不许被误报成 worker_not_found
+  const { fetchImpl } = makeFetch(() => ({ status: 404, body: { error: 'not found' } }));
+  const deps = BASE_DEPS(fetchImpl);
+  await assert.rejects(
+    () => bridge.mcodeListSessions({}, deps),
+    (e) => e.code === 'sessions_unavailable',
+  );
+  await assert.rejects(
+    () => bridge.mcodeSessionSend({ sessionId: 'root-1', text: 'x' }, deps),
+    (e) => e.code === 'session_not_found',
+  );
+  // worker 路由的 404 仍是 worker_not_found（口径不被新分支污染）
+  await assert.rejects(
+    () => bridge.mcodeReadEvents('w-1', {}, deps),
+    (e) => e.code === 'worker_not_found',
+  );
+});
+
+/**
+ * 从 executor.ts 里抽出指定函数体，用 Node 自带类型剥离后构造独立函数求值。
+ * 目的：对真实源码做行为级断言（不复制实现、不 import electron），
+ * 同时保持与仓库既有「源码级断言」测试同款做法。
+ */
+async function evalExecutorFn(name, fnDeps) {
+  const src = fs.readFileSync(path.join(ROOT, 'electron/client-tools/executor.ts'), 'utf8');
+  const start = src.indexOf(`async function ${name}(`);
+  assert.ok(start >= 0, `应找到 ${name}`);
+  // 从函数起点找配对的右花括号（顶层 intersect 函数体足够：内部块花括号成对）
+  let depth = 0;
+  let end = -1;
+  for (let i = src.indexOf('{', start); i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') { depth--; if (depth === 0) { end = i + 1; break; } }
+  }
+  assert.ok(end > start, `应找到 ${name} 函数体结尾`);
+  const native = stripTypeScriptTypes(src.slice(start, end));
+  const names = Object.keys(fnDeps);
+  // eslint-disable-next-line no-new-func
+  const factory = new Function(...names, `${native}\nreturn ${name};`);
+  return factory(...names.map((n) => fnDeps[n]));
+}
+
+test('M-15 · executor：session_send 是 FIRE-AND-FORGET（四不），list 的 sessions 段优雅降级', async () => {
+  // —— session_send：只回投递回执，不碰 reporter / pending / D3 ——
+  const sessionsSrc = fs.readFileSync(path.join(ROOT, 'electron/client-tools/executor.ts'), 'utf8');
+  const sessionFnSrc = sessionsSrc.match(/async function pcMcodeSessionSend\([\s\S]*?\n\}/);
+  assert.ok(sessionFnSrc, '应找到 pcMcodeSessionSend 函数体');
+  for (const banned of [
+    'mcodeJobReporter', 'reportJobResult', 'work_unit', 'pending_id', 'mcodeSpawn', 'mcodeReadEvents',
+  ]) {
+    assert.equal(sessionFnSrc[0].includes(banned), false, `session_send 不得触碰 ${banned}`);
+  }
+  const fn = await evalExecutorFn('pcMcodeSessionSend', {
+    str: (a, k) => (typeof a?.[k] === 'string' && a[k].trim() ? a[k].trim() : null),
+    num: (a, k) => (a?.[k] === undefined ? null : Number(a[k])),
+    fail: (error) => ({ status: 'error', error }),
+    ok: (extra) => ({ status: 'ok', ...extra }),
+    MCODE_BRIDGE_SOURCE: 'local-mcode-code',
+    mcodeSessionSend: async (input) => ({ ok: true, sessionId: input.sessionId, accepted: true }),
+    mcodeFail: (p, e) => ({ status: 'error', error: `${p}: ${e}` }),
+  });
+  const r = await fn({ session_id: 'root-1', text: '继续' });
+  assert.equal(r.status, 'ok');
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.status, 'ok');
+  assert.equal(out.delivered, true);
+  assert.equal(out.accepted, true);
+  assert.equal(out.awaits_result, false);
+  assert.equal(out.permission, 'full', '权限默认 full');
+  assert.equal(out.session_id, 'root-1');
+  assert.match(out.note, /不要重复派单/);
+
+  // —— list：sessions 段默认带；桥返回 sessions_unavailable ⇒ workers 段照常 ——
+  const listFn = await evalExecutorFn('pcMcodeList', {
+    num: (a, k) => (a?.[k] === undefined ? null : Number(a[k])),
+    ok: (extra) => ({ status: 'ok', ...extra }),
+    fail: (error) => ({ status: 'error', error }),
+    MCODE_BRIDGE_SOURCE: 'local-mcode-code',
+    mcodeListWorkers: async () => ({
+      workers: [{ workerId: 'w-1', status: 'running' }], total: 1, truncated: false,
+    }),
+    mcodeListSessions: async () => ({
+      source: 'mcode-desktop', total: 1,
+      sessions: [{ sessionId: 'root-1', root: true, status: 'idle' }],
+    }),
+    mcodeFailureCode: () => 'sessions_unavailable',
+    describeMcodeFailure: (e) => `sessions_unavailable: ${e.message}`,
+    mcodeFail: (p, e) => ({ status: 'error', error: `${p}: ${e}` }),
+  });
+  const okList = JSON.parse((await listFn({})).stdout);
+  assert.equal(okList.workers.length, 1, 'workers 段保持不变');
+  assert.equal(okList.sessions.available, true);
+  assert.equal(okList.sessions.sessions[0].root, true, 'root 标记让上层知道哪些能推');
+  const noSessions = JSON.parse((await listFn({ include_sessions: false })).stdout);
+  assert.equal(noSessions.workers.length, 1);
+  assert.equal(noSessions.sessions.available, false);
+
+  const degradedFn = await evalExecutorFn('pcMcodeList', {
+    num: (a, k) => (a?.[k] === undefined ? null : Number(a[k])),
+    ok: (extra) => ({ status: 'ok', ...extra }),
+    fail: (error) => ({ status: 'error', error }),
+    MCODE_BRIDGE_SOURCE: 'local-mcode-code',
+    mcodeListWorkers: async () => ({
+      workers: [{ workerId: 'w-1', status: 'running' }], total: 1, truncated: false,
+    }),
+    mcodeListSessions: async () => { throw new Error('MCODE_SESSIONS_UNAVAILABLE'); },
+    mcodeFailureCode: () => 'sessions_unavailable',
+    describeMcodeFailure: (e) => `sessions_unavailable: ${e.message}`,
+    mcodeFail: (p, e) => ({ status: 'error', error: `${p}: ${e}` }),
+  });
+  const degraded = JSON.parse((await degradedFn({})).stdout);
+  assert.equal(degraded.workers.length, 1, 'sessions 不可用不影响 workers 段');
+  assert.equal(degraded.sessions.available, false);
+  assert.equal(degraded.sessions.error_code, 'sessions_unavailable');
+  assert.equal(degraded.sessions.sessions.length, 0);
+
+  // 旧版桥真实场景：sessions 路由裸 404（端侧映射成 sessions_unavailable）⇒ workers 照常。
+  const legacyFn = await evalExecutorFn('pcMcodeList', {
+    num: (a, k) => (a?.[k] === undefined ? null : Number(a[k])),
+    ok: (extra) => ({ status: 'ok', ...extra }),
+    fail: (error) => ({ status: 'error', error }),
+    MCODE_BRIDGE_SOURCE: 'local-mcode-code',
+    mcodeListWorkers: async () => ({
+      workers: [{ workerId: 'w-1', status: 'running' }], total: 1, truncated: false,
+    }),
+    mcodeListSessions: async () => {
+      const e = new Error('not found'); e.code = 'sessions_unavailable'; throw e;
+    },
+    mcodeFailureCode: () => 'sessions_unavailable',
+    describeMcodeFailure: (e) => `sessions_unavailable: ${e.message}`,
+    mcodeFail: (p, e) => ({ status: 'error', error: `${p}: ${e}` }),
+  });
+  const legacy = JSON.parse((await legacyFn({})).stdout);
+  assert.equal(legacy.workers.length, 1, '旧版桥也不能让 list 整体失败');
+  assert.equal(legacy.sessions.available, false);
+  assert.equal(legacy.sessions.error_code, 'sessions_unavailable');
 });
