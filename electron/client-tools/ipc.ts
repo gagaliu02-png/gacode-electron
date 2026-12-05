@@ -29,6 +29,8 @@ import * as claudeHook from './claudeCodeHookService.ts';
 import { localTasks } from './localTasks';
 // ★ [2026-11-13 · 订正 27 · B6] 后台作业：巡检（跑完 ⇒ 回传服务端）+ 界面接线。
 import { jobReporter } from './jobReporter';
+// ★ [T-306-mcode] MCode 后台 worker 巡检：走既有 reportJobResult（T-303 双路保结算），不造新路径。
+import { mcodeJobReporter } from './mcodeJobReporter';
 import { listJobInfos, onJobsChanged, emitJobsChanged } from './jobView';
 // ★ [2026-11-17] 后台作业表自动清理（append-only jsonl 不压缩会一直涨）。
 import { startJobPruner, clearFinishedJobs } from './localJobs.ts';
@@ -256,6 +258,9 @@ export function registerClientToolIpc(): void {
   // 巡检（`jobReporter`）在**主进程**跑：定时看「作业跑完没」⇒ 回传服务端（D3）
   // ⇒ 服务端另起一轮 agent 汇报，落回原会话（L-27c / L-27l）。
   jobReporter.start((jobId, payload) => deviceClient.reportJobResult(jobId, payload));
+
+  // ★ [T-306-mcode] MCode worker 结果巡检：done ⇒ 调**既有** reportJobResult 回传一次。
+  mcodeJobReporter.start((jobId, payload) => deviceClient.reportJobResult(jobId, payload));
 
   // ★ [2026-11-19 · T-068 / T-072] peer notice 读侧：接上唯一的 D3 回传入口，
   //   并扫 dispatchLedger 给重启前遗留的 pc_cc_send 报一次失败（防孤儿挂 24h）。

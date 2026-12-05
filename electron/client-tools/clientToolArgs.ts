@@ -22,6 +22,12 @@ type Rule = {
   intRange?: Record<string, [number, number]>
   minLength?: Record<string, number>
   maxLength?: Record<string, number>
+  /** 服务端 schema 的 anyOf：列出的键至少给一个（目前仅 pc_mcode_read 用）。 */
+  anyOf?: string[][]
+  /** string | boolean 这类联合类型（目前仅 pc_mcode_send.resume 用）。 */
+  stringOrBool?: string[]
+  /** string[] 类型（目前仅 pc_mcode_send.files 用）。 */
+  stringArray?: string[]
   /**
    * ★ [T-119] **服务端注入**的传输字段（不是模型传的）⇒ 允许出现在 args 里。
    *
@@ -66,6 +72,44 @@ const RULES: Record<string, Rule> = {
     // ★ [T-119] notify_when_idle 的回信地址由服务端注入（模型伪造的已在服务端被拒）。
     transport: ['reply_to_business_session_id', 'reply_to_cc_session_id', 'reply_channel'],
   },
+  // ★ [T-306-mcode] 本机 MCode worker 三件套。口径对齐服务端 client-tools.js 的 JSON schema；
+  //   `task_id` / `pending_id` / `reply_to_*` 是服务端注入的派单字段（对齐 pc_cc_send），不是模型参数。
+  pc_mcode_send: {
+    required: ['text'],
+    string: [
+      'text', 'worker_id', 'cwd', 'model', 'effort', 'task_id',
+      // `resume` 服务端 schema 是 string|boolean ⇒ 这里只做非 enum 的宽松类型校验（见 validate 分支）。
+    ],
+    number: ['timeout_ms', 'max_steps'],
+    enum: { effort: ['low', 'medium', 'high'], permission: ['full'] },
+    intRange: { timeout_ms: [1, 86400000], max_steps: [1, 100000] },
+    minLength: { text: 1, worker_id: 1, cwd: 1, model: 1, task_id: 1 },
+    maxLength: {
+      text: 100000, worker_id: 200, cwd: 1000, model: 200, effort: 16,
+      permission: 16, task_id: 200,
+    },
+    stringOrBool: ['resume'],
+    stringArray: ['files'],
+    transport: [
+      'reply_to', 'reply_to_business_session_id', 'reply_to_cc_session_id',
+      'reply_channel', 'pending_id',
+    ],
+  },
+  pc_mcode_read: {
+    string: ['worker_id', 'job_id'],
+    anyOf: [['worker_id', 'job_id']],
+    intRange: { since_seq: [0, 2147483647], limit: [1, 1000] },
+    minLength: { worker_id: 1, job_id: 1 },
+    maxLength: { worker_id: 200, job_id: 200 },
+  },
+  pc_mcode_control: {
+    required: ['worker_id', 'action'],
+    string: ['worker_id', 'action'],
+    number: ['grace_sec'],
+    enum: { action: ['interrupt', 'close'] },
+    minLength: { worker_id: 1 },
+    maxLength: { worker_id: 200, action: 32 },
+  },
   pc_claude: { required: ['task'], string: ['task', 'cwd'], intRange: { max_turns: [1, 1000] }, minLength: { task: 1 }, maxLength: { task: 100000, cwd: 1000 } },
   pc_cc_new: { required: ['task'], string: ['task', 'cwd'], intRange: { max_turns: [1, 1000] }, minLength: { task: 1 }, maxLength: { task: 100000, cwd: 1000 } },
   pc_job_start: { required: ['command'], string: ['command', 'cwd'], minLength: { command: 1 }, maxLength: { command: 100000, cwd: 1000 } },
@@ -91,6 +135,9 @@ function allowedKeys(rule: Rule): Set<string> {
   for (const k of Object.keys(rule.intRange || {})) keys.add(k);
   for (const k of Object.keys(rule.minLength || {})) keys.add(k);
   for (const k of Object.keys(rule.maxLength || {})) keys.add(k);
+  for (const group of rule.anyOf || []) for (const k of group) keys.add(k);
+  for (const k of rule.stringOrBool || []) keys.add(k);
+  for (const k of rule.stringArray || []) keys.add(k);
   // ★ [T-119] 服务端注入的传输字段也算「允许的键」⇒ 不被当成模型污染。
   for (const k of rule.transport || []) keys.add(k);
   return keys;
@@ -105,6 +152,14 @@ export function validateClientToolArgs(tool: string, args: Record<string, unknow
     const v = a[k];
     return v === undefined || v === null || (typeof v === 'string' && !v.trim());
   });
+  for (const group of rule.anyOf || []) {
+    if (!group.some((k) => {
+      const v = a[k];
+      return v !== undefined && v !== null && !(typeof v === 'string' && !v.trim());
+    })) {
+      missing.push(group.join('|'));
+    }
+  }
   const unknown = Object.keys(a).filter((k) => !allowed.has(k) && (
     COMMON_INTERNAL_FIELDS.has(k) || k.includes('reply') || k.includes('receipt') || k.includes('envelope')
   ));
@@ -112,6 +167,14 @@ export function validateClientToolArgs(tool: string, args: Record<string, unknow
   for (const k of rule.string || []) if (a[k] !== undefined && typeof a[k] !== 'string') invalid.push(k);
   for (const k of rule.bool || []) if (a[k] !== undefined && typeof a[k] !== 'boolean') invalid.push(k);
   for (const k of rule.number || []) if (a[k] !== undefined && typeof a[k] !== 'number' && typeof a[k] !== 'string') invalid.push(k);
+  for (const k of rule.stringOrBool || []) {
+    if (a[k] !== undefined && typeof a[k] !== 'string' && typeof a[k] !== 'boolean') invalid.push(k);
+  }
+  for (const k of rule.stringArray || []) {
+    if (a[k] !== undefined && (!Array.isArray(a[k]) || (a[k] as unknown[]).some((v) => typeof v !== 'string'))) {
+      invalid.push(k);
+    }
+  }
   for (const [k, values] of Object.entries(rule.enum || {})) {
     if (a[k] !== undefined && !values.includes(a[k])) invalid.push(k);
   }

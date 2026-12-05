@@ -92,9 +92,10 @@ export function probeJobExecutor(): JobCapabilityProbe {
  *              `qmt` = 本机 QMT bridge 命令/配置存在（`qmtBridge.ts`，T-086）。
  *              `bash` = 本机**有 Git Bash**（`bashPath.ts` 探测到 bash.exe，T-159）。
  *              `powershell` = 本机**有 PowerShell**（`powershellPath.ts` 探测到解释器，T-160）。
+ *              `mcodeCode` = 本机 MCode bridge 在跑且 CLI 可用（T-306-mcode，独立键）。
  */
 export function buildCapabilityString(
-  flags: { pty: boolean; job: boolean; browser?: boolean; claudeCode?: boolean; qmt?: boolean; bash?: boolean; powershell?: boolean },
+  flags: { pty: boolean; job: boolean; browser?: boolean; claudeCode?: boolean; qmt?: boolean; bash?: boolean; powershell?: boolean; mcodeCode?: boolean },
 ): string {
   const parts = ['client-tools=1'];
   if (flags.pty) parts.push('pty=1');
@@ -117,5 +118,9 @@ export function buildCapabilityString(
   //   ⚠️ **独立键**（既不复用 `bash` 也不复用 `pty`）⇒ 与 `pc_bash` 互不干扰：
   //   装了 bash 没装 PowerShell 的机器只拿 `pc_bash`，反之亦然。
   if (flags.powershell) parts.push('powershell=1');
+  // ★ [T-306-mcode] 独立键 `mcode-code`（**绝不借 claude-code**）：
+  //   服务端 pc_mcode_* spec 的 capabilities = [client-tools, mcode-code] ⇒ 不声明就不下发。
+  //   判据 = 本机 bridge 健康 + CLI 可用（见 deviceClient.deviceCapabilities）。
+  if (flags.mcodeCode) parts.push('mcode-code=1');
   return parts.join(',');
 }

@@ -51,6 +51,7 @@ import {
 // ★ [T-165 · D3/D4] 进程存活判定 + pid 复用防护（D3 判死 / D4 长跑任务纳入）
 import { isProcessAlive, isStartedSinceProcessStart } from './proc.ts';
 import { buildCapabilityString, probeJobExecutor } from './jobCapability.ts';
+import { mcodeBridgeHealth, readMcodeAdminToken } from './mcodeBridge.ts';
 // [2026-11-15 · 订正 31 · M0.5] 浏览器池接线状态 ⇒ 决定要不要声明 browser=1
 import { hasBrowserTabPool } from './browser.ts';
 // [2026-11-17 · T-020] Claude Code 管控能力判据
@@ -340,8 +341,41 @@ function logDevice(msg: string): void {
  *   ⇒ 下面的探针只当**诊断**用（这台机器能不能真的起进程），不参与能力判定。
  */
 let _capabilitiesCache: string | null = null;
+/**
+ * [T-306-mcode] 本机 MCode bridge 的健康快照。
+ * · undefined = 还没探测完 ⇒ 不声明 mcode-code（安全降级：不把能力凭空多报）；
+ * · true = 桥在跑且 CLI 可用 ⇒ 声明独立键 mcode-code=1；
+ * · false = 没配置 token / 桥没起 / CLI 不可用 ⇒ 不下发 pc_mcode_*。
+ */
+let _mcodeReady: boolean | undefined = undefined;
+let _mcodeProbeStarted = false;
+
+/** 后台探一次本机桥（只 loopback，2s 超时；token 只留在 mcodeBridge 内存里）。 */
+function startMcodeCapabilityProbe(): void {
+  if (_mcodeProbeStarted) return;
+  _mcodeProbeStarted = true;
+  if (!readMcodeAdminToken()) {
+    _mcodeReady = false;
+    return;
+  }
+  void mcodeBridgeHealth({ timeoutMs: 2000 }).then((health) => {
+    _mcodeReady = health.ok === true && !!health.cli && !!health.cli.version;
+    _capabilitiesCache = null; // 探测完刷新能力串（下次 deviceCapabilities() 取最新）
+    logDevice(
+      _mcodeReady
+        ? `本机 MCode bridge 可用（CLI ${health.cli?.version || '?'}）⇒ 声明 mcode-code=1（pc_mcode_* 可下发）`
+        : '本机 MCode bridge 不可用 ⇒ 不声明 mcode-code（pc_mcode_* 不下发）',
+    );
+  }).catch(() => {
+    _mcodeReady = false;
+    _capabilitiesCache = null;
+    logDevice('本机 MCode bridge 探测失败 ⇒ 不声明 mcode-code（pc_mcode_* 不下发）');
+  });
+}
+
 export function deviceCapabilities(): string {
   if (_capabilitiesCache) return _capabilitiesCache;
+  startMcodeCapabilityProbe();
   let pty = false;
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -375,7 +409,11 @@ export function deviceCapabilities(): string {
   //   ⚠️ 独立能力键（既不复用 `bash` 也不复用 `pty`）⇒ 与 `pc_bash` 互不干扰：
   //   没装 PowerShell 的机器**不该**收到 `pc_powershell` ⇒ 否则模型调了必然失败 ⇒ 整轮空转。
   const powershell = powershellExists();
-  _capabilitiesCache = buildCapabilityString({ pty, job: true, browser, claudeCode, qmt, bash, powershell });
+  // ★ [T-306-mcode] 独立键 mcode-code：只认本机桥健康 + CLI 可用（探测未完成时安全降级不下发）。
+  const mcodeCode = _mcodeReady === true;
+  _capabilitiesCache = buildCapabilityString({
+    pty, job: true, browser, claudeCode, qmt, bash, powershell, mcodeCode,
+  });
   if (browser) {
     logDevice('浏览器池已接线 ⇒ 能力表声明 browser=1（pc_browser_* 可下发）');
   }
@@ -391,6 +429,9 @@ export function deviceCapabilities(): string {
     logDevice('本机有 PowerShell ⇒ 能力表声明 powershell=1（pc_powershell 可下发）');
   } else {
     logDevice('本机没找到 PowerShell ⇒ 不声明 powershell（pc_powershell 不下发）');
+  }
+  if (mcodeCode) {
+    logDevice('本机 MCode bridge 健康 ⇒ 能力表声明 mcode-code=1（pc_mcode_* 可下发）');
   }
   return _capabilitiesCache;
 }
