@@ -81,7 +81,9 @@ import { executeQmtTool } from './qmtBridge.ts';
 import {
   MCODE_BRIDGE_SOURCE,
   describeMcodeFailure,
+  mcodeAppendToWorker,
   mcodeControl,
+  mcodeListWorkers,
   mcodeReadEvents,
   mcodeSpawn,
 } from './mcodeBridge.ts';
@@ -1580,6 +1582,77 @@ async function pcMcodeControl(args: Record<string, unknown> | null): Promise<Cli
   }
 }
 
+/**
+ * pc_mcode_list —— 本机 MCode worker 只读快照。
+ *
+ * limit/offset 是服务端下的**分页提示**：桥的 GET /workers 返回全量，
+ * 这里本地按提示裁一段并在结果里标 `truncated`/`total`，让上层看得出是不是全量。
+ * 返回体只含公开字段，绝不带 token。
+ */
+async function pcMcodeList(args: Record<string, unknown> | null): Promise<ClientToolResult> {
+  const a = args || {};
+  try {
+    const r = await mcodeListWorkers({
+      limit: num(a, 'limit'),
+      offset: num(a, 'offset'),
+    });
+    return ok({
+      stdout: JSON.stringify({
+        source: MCODE_BRIDGE_SOURCE,
+        workers: r.workers,
+        total: r.total,
+        truncated: r.truncated,
+        note: r.truncated
+          ? '分页提示已应用：只返回一段，完整列表共 total 个 worker。'
+          : '全量快照（本机当前在跑的 MCode worker）。',
+      }),
+      exitCode: 0,
+    });
+  } catch (e) {
+    return mcodeFail('pc_mcode_list 失败', e);
+  }
+}
+
+/**
+ * pc_mcode_append —— 给已有 worker 追加补充信息（fire-and-forget）。
+ *
+ * ★ [T-306-mcode] 与 `pc_mcode_send(worker_id)` 的本质差异：
+ *   · `send` 是**后台派单**：有 pending_id → mcodeJobReporter 订阅 → D3 回传结算；
+ *   · `append` 只是往同一 thread 的队列塞一条补充信息：
+ *     **不派工、不建 work_unit、不订阅回报、不等结果**，只回投递回执。
+ *   ⇒ 这里绝不碰 mcodeJobReporter / reportJobResult ⇒ 不会重复派单、不会挂待结算 pending。
+ */
+async function pcMcodeAppend(args: Record<string, unknown> | null): Promise<ClientToolResult> {
+  const a = args || {};
+  const workerId = str(a, 'worker_id');
+  const text = str(a, 'text');
+  if (!workerId) return fail('pc_mcode_append 缺 worker_id');
+  if (!text) return fail('pc_mcode_append 缺 text');
+  const taskId = str(a, 'task_id');
+  try {
+    const r = await mcodeAppendToWorker(workerId, text);
+    return ok({
+      stdout: JSON.stringify({
+        source: MCODE_BRIDGE_SOURCE,
+        tool: 'pc_mcode_append',
+        append_kind: 'pc_mcode_append',
+        status: 'ok',
+        delivered: true,
+        accepted: true,
+        queued: !!r.queued,
+        visible: false,
+        awaits_result: false,
+        worker_id: workerId,
+        ...(taskId ? { task_id: taskId } : {}),
+        note: '已把补充信息追加到本机 MCode worker 的下一轮；不代表它已处理，也没有订阅结果回报。不要重复派单。',
+      }),
+      exitCode: 0,
+    });
+  } catch (e) {
+    return mcodeFail('pc_mcode_append 失败', e);
+  }
+}
+
 // ===========================================================================
 // 分发
 // ===========================================================================
@@ -1627,6 +1700,8 @@ const DEFAULT_TIMEOUT_MS: Record<string, number> = {
   pc_mcode_send: 24 * 60 * 60 * 1000,
   pc_mcode_read: 60000,
   pc_mcode_control: 30000,
+  pc_mcode_list: 30000,
+  pc_mcode_append: 30000, // 只等本机写通道回执，不等 worker 结果
 };
 
 /** 端侧支持的工具名。 */
@@ -1729,6 +1804,8 @@ export async function executeClientTool(
     case 'pc_mcode_send': return pcMcodeSend(args, opts);
     case 'pc_mcode_read': return pcMcodeRead(args);
     case 'pc_mcode_control': return pcMcodeControl(args);
+    case 'pc_mcode_list': return pcMcodeList(args);
+    case 'pc_mcode_append': return pcMcodeAppend(args);
     // [T-086] QMT：只读 + 受控下单（submit 内置逐笔审核门，fail-closed）
     case 'pc_qmt_health':
     case 'pc_qmt_account':

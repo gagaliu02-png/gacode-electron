@@ -82,6 +82,26 @@ export interface McodeEventsResult {
   error: Record<string, unknown> | null;
 }
 
+/** GET /workers 里一个 worker 的只读快照（与桥 worker-manager.view() 同字段）。 */
+export interface McodeWorkerView {
+  workerId: string;
+  sessionId: string | null;
+  status: string;
+  cwd: string;
+  model: string | null;
+  startedAt: number;
+  lastSeq: number;
+  error: Record<string, unknown> | string | null;
+  pendingQueue: number;
+}
+
+export interface McodeWorkersResult {
+  workers: McodeWorkerView[];
+  /** 服务端 limit/offset 是「提示」，桥不支持 ⇒ 这里如实标全量。 */
+  truncated: boolean;
+  total: number;
+}
+
 export interface McodeActionResult {
   ok: boolean;
   [key: string]: unknown;
@@ -311,6 +331,40 @@ export async function mcodeSpawn(
   return { workerId: String(r.workerId), sessionId: r.sessionId ? String(r.sessionId) : null };
 }
 
+/** GET /workers —— 本机 worker 只读快照（桥不支持服务端分页参数 ⇒ 本地按提示裁一段）。 */
+export async function mcodeListWorkers(
+  opts: { limit?: number | null; offset?: number | null } = {},
+  deps: McodeBridgeDeps = {},
+): Promise<McodeWorkersResult> {
+  const cfg = resolveConfig(deps);
+  const r = await bridgeJson<{ ok: boolean; workers?: unknown[] }>(cfg, 'GET', '/workers');
+  const raw = Array.isArray(r.workers) ? r.workers : [];
+  // 桥返回的 worker view 字段固定；只挑公开字段，绝不回显 token / 内部 thread 句柄。
+  const workers: McodeWorkerView[] = raw.map((x) => {
+    const w = x && typeof x === 'object' ? (x as Record<string, unknown>) : {};
+    return {
+      workerId: String(w.workerId || ''),
+      sessionId: w.sessionId ? String(w.sessionId) : null,
+      status: String(w.status || ''),
+      cwd: String(w.cwd || ''),
+      model: w.model ? String(w.model) : null,
+      startedAt: Number(w.startedAt) || 0,
+      lastSeq: Number(w.lastSeq) || 0,
+      error: w.error && typeof w.error === 'object'
+        ? (w.error as Record<string, unknown>)
+        : (typeof w.error === 'string' ? w.error : null),
+      pendingQueue: Number(w.pendingQueue) || 0,
+    };
+  }).filter((w) => !!w.workerId);
+  const total = workers.length;
+  const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+  const limit = opts.limit === undefined || opts.limit === null
+    ? undefined
+    : Math.max(1, Math.floor(opts.limit));
+  const sliced = limit === undefined ? workers.slice(offset) : workers.slice(offset, offset + limit);
+  return { workers: sliced, truncated: total > offset + sliced.length, total };
+}
+
 /** 增量读事件（long-poll wait 由调用方控制；这里不传 wait，避免占住同步工具）。 */
 export async function mcodeReadEvents(
   workerId: string,
@@ -348,6 +402,23 @@ export async function mcodeSendToWorker(
     workerId: String(workerId || ''),
     text: String(text || '').trim(),
   });
+}
+
+/**
+ * ★ [T-306-mcode] `pc_mcode_append` 的投递通道：fire-and-forget。
+ *
+ * 与 `mcodeSendToWorker` 打的是**同一条**桥路由 `POST /worker/send` —— 区别在调用方的语义：
+ * · `send`：MCode 自己派单后的续轮，端侧有 background pending + 结果订阅（pc_mcode_send 派工路径）；
+ * · `append`：纯补充信息投递，**不派工、不建 work_unit、不订阅回报、不等结果**。
+ *
+ * 本函数只回投递回执（桥的 `{ok:true,queued:true}`），不读 events、不碰 reporter。
+ */
+export async function mcodeAppendToWorker(
+  workerId: string,
+  text: string,
+  deps: McodeBridgeDeps = {},
+): Promise<McodeActionResult> {
+  return await mcodeSendToWorker(workerId, text, deps);
 }
 
 /** 控制一个 worker：interrupt / close。 */

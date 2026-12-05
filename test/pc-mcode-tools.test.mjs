@@ -260,9 +260,105 @@ test('M-06 · token 纪律：只走 Authorization 头；不进 URL / error / D3 
   let errText = '';
   try { await bridge.mcodeSpawn({ text: 'x' }, BASE_DEPS(badFetch, home)); } catch (e) { errText = JSON.stringify(e); }
   assert.equal(errText.includes(FAKE_TOKEN), false);
-  // executor 的三个 case 必须存在（源码级断言，防漏接线）
+  // executor 的五个 case 必须存在（源码级断言，防漏接线）
   const executorSrc = fs.readFileSync(path.join(ROOT, 'electron/client-tools/executor.ts'), 'utf8');
-  for (const tool of ['pc_mcode_send', 'pc_mcode_read', 'pc_mcode_control']) {
+  for (const tool of [
+    'pc_mcode_send', 'pc_mcode_read', 'pc_mcode_control', 'pc_mcode_list', 'pc_mcode_append',
+  ]) {
     assert.match(executorSrc, new RegExp(`case '${tool}'`));
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// [T-306-mcode 增量] pc_mcode_list / pc_mcode_append
+// ═══════════════════════════════════════════════════════════════════════
+
+test('M-07 · pc_mcode_list 参数规则：limit/offset 可选整数，拒绝内部字段', () => {
+  assert.equal(validateClientToolArgs('pc_mcode_list', {}).ok, true);
+  assert.equal(validateClientToolArgs('pc_mcode_list', { limit: 10, offset: 5 }).ok, true);
+  assert.equal(validateClientToolArgs('pc_mcode_list', { limit: 0 }).ok, false);
+  assert.equal(validateClientToolArgs('pc_mcode_list', { offset: -1 }).ok, false);
+  assert.equal(validateClientToolArgs('pc_mcode_list', { delivery_id: 'evil' }).ok, false);
+});
+
+test('M-08 · mcodeListWorkers：调 /workers、映射字段、分页提示如实标 truncated', async () => {
+  const { fetchImpl, calls } = makeFetch(() => ({
+    status: 200,
+    body: {
+      ok: true,
+      workers: [
+        {
+          workerId: 'w-1', sessionId: 's-1', status: 'running', cwd: 'D:/x',
+          model: null, startedAt: 123, lastSeq: 7, error: null, pendingQueue: 1,
+          secretInternalField: 'must-not-leak',
+        },
+        { workerId: 'w-2', sessionId: null, status: 'done', cwd: 'D:/y' },
+      ],
+    },
+  }));
+  const deps = BASE_DEPS(fetchImpl);
+  const full = await bridge.mcodeListWorkers({}, deps);
+  assert.equal(full.total, 2);
+  assert.equal(full.truncated, false);
+  assert.deepEqual(full.workers.map((w) => w.workerId), ['w-1', 'w-2']);
+  assert.equal(full.workers[0].lastSeq, 7);
+  assert.equal(full.workers[0].pendingQueue, 1);
+  assert.equal(JSON.stringify(full).includes('secretInternalField'), false, '只挑公开字段');
+  assert.ok(calls[0].url.endsWith('/workers'));
+  assert.equal(calls[0].hasAuth, true);
+
+  const page = await bridge.mcodeListWorkers({ limit: 1, offset: 0 }, deps);
+  assert.deepEqual(page.workers.map((w) => w.workerId), ['w-1']);
+  assert.equal(page.total, 2);
+  assert.equal(page.truncated, true, '还有没返回的 worker ⇒ 标全量提示');
+});
+
+test('M-09 · append：只回投递回执，不建 pending / 不订阅 reporter / 不写 work_unit', async () => {
+  const { fetchImpl, calls } = makeFetch(() => ({ status: 200, body: { ok: true, queued: true } }));
+  const deps = BASE_DEPS(fetchImpl);
+  const r = await bridge.mcodeAppendToWorker('w-1', '补充一下', deps);
+  assert.equal(r.queued, true);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].url.endsWith('/worker/send'));
+  assert.equal(calls[0].method, 'POST');
+  assert.deepEqual(calls[0].body, { workerId: 'w-1', text: '补充一下' });
+
+  // 源码级证明：pcMcodeAppend 函数体里没有后台派单 / 结算 / 订阅路径。
+  const executorSrc = fs.readFileSync(path.join(ROOT, 'electron/client-tools/executor.ts'), 'utf8');
+  const m = executorSrc.match(/async function pcMcodeAppend\([\s\S]*?\n\}/);
+  assert.ok(m, '应找到 pcMcodeAppend 函数体');
+  for (const banned of [
+    'mcodeJobReporter', 'reportJobResult', 'work_unit', 'pendingId', 'mcodeSpawn', 'mcodeReadEvents',
+  ]) {
+    assert.equal(m[0].includes(banned), false, `append 不得触碰 ${banned}`);
+  }
+  // 参数规则：worker_id/text 必填，task_id 只是关联键
+  assert.equal(validateClientToolArgs('pc_mcode_append', { worker_id: 'w-1', text: 'x' }).ok, true);
+  assert.equal(validateClientToolArgs('pc_mcode_append', { text: 'x' }).ok, false);
+  assert.equal(validateClientToolArgs('pc_mcode_append', { worker_id: 'w-1' }).ok, false);
+  assert.equal(validateClientToolArgs('pc_mcode_append', { worker_id: 'w-1', text: 'x', task_id: 'T-9' }).ok, true);
+});
+
+test('M-10 · 新工具复用既有错误码映射 + token 不进日志/回传体', async () => {
+  // list：503 ⇒ mcode_unavailable（与既有 send/read/control 同码）
+  const { fetchImpl: badFetch } = makeFetch(() => ({
+    status: 503, body: { error: 'MCODE_UNAVAILABLE', message: 'no cli' },
+  }));
+  await assert.rejects(
+    () => bridge.mcodeListWorkers({}, BASE_DEPS(badFetch)),
+    (e) => e.code === 'mcode_unavailable' && !JSON.stringify(e).includes(FAKE_TOKEN),
+  );
+  // append：404 WORKER_NOT_FOUND ⇒ worker_not_found（同码）
+  const { fetchImpl: missingFetch, calls } = makeFetch(() => ({
+    status: 404, body: { error: 'WORKER_NOT_FOUND', message: 'gone' },
+  }));
+  await assert.rejects(
+    () => bridge.mcodeAppendToWorker('gone', 'x', BASE_DEPS(missingFetch)),
+    (e) => e.code === 'worker_not_found',
+  );
+  for (const c of calls) {
+    assert.equal(c.url.includes(FAKE_TOKEN), false);
+    assert.equal(c.authHeader, `Bearer ${FAKE_TOKEN}`);
+    assert.equal(JSON.stringify(c.body).includes(FAKE_TOKEN), false);
   }
 });
