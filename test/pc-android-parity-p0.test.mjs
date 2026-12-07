@@ -196,14 +196,22 @@ test("W2 节流的 key 必须是长度桶，不是内容本身", () => {
 test("W3 列表最后一道闸真的接上了（所有 return 都过 finalize）", () => {
   const c = code(DETAIL);
   assert.ok(c.includes("dedupeByIdKeepingRicher"), "ChatDetail 必须接线同 id 去重");
-  // 每个出列表的 return 都要包 finalize —— 漏一个就等于没兜住。
-  // ⚠️ 正则容许 `finalize(` 与 `orderByTurnSegment(` 之间换行（多行写法是合法的）。
-  const returns = [...c.matchAll(/return (finalize\(\s*)?orderByTurnSegment/g)];
+  // 每个出列表的 return 都要包一道（继承 id + 去重）—— 漏一个就等于没兜住。
+  //
+  // ★ [PC-20261207-12] 出口从 `finalize(...)` 换成了 `finish(...)`
+  //   （`finish = finalize(adoptLocalIds(rows))`：先让服务端行继承本地 id，再去重）。
+  //   判据跟着改成认 `finish(`。
+  const returns = [...c.matchAll(/return (finish\(\s*)?orderByTurnSegment/g)];
   assert.ok(returns.length >= 3, `应能认出 3 处出列表的 return（实际 ${returns.length}）`);
   const unwrapped = returns.filter((m) => !m[1]);
   assert.deepEqual(
     unwrapped.map((m) => m[0]),
     [],
-    "所有出列表的 return 都必须包 finalize(...)（漏一处 = 那道闸没兜住）",
+    "所有出列表的 return 都必须包 finish(...)（漏一处 = 那道闸没兜住）",
+  );
+  // `finish` 必须真的做两件事，且顺序是「先继承 id、再去重」。
+  assert.ok(
+    /const finish = \(rows: ChatMessageModel\[\]\): ChatMessageModel\[\] =>\s*\n\s*finalize\(adoptLocalIds\(rows\)\)/.test(c),
+    "★ finish 必须是 finalize(adoptLocalIds(rows)) —— 顺序不能反（继承后才会出现同 id 需要合并）",
   );
 });

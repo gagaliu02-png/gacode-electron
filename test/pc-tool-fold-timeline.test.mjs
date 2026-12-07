@@ -136,7 +136,7 @@ test("GC-G9-5 tool_start / tool_done 不按 id 合并 (安卓同款: phases 是�
 test("GC-G9-6 折叠区渲染在 Markdown 正文之前 (安卓同款位置)", () => {
   const code = clean(BUBBLE);
   const timelineIdx = code.indexOf("<ExecutionTimeline");
-  const markdownIdx = code.indexOf("<Markdown>{markdownContent}</Markdown>");
+  const markdownIdx = code.indexOf("<Markdown streaming={showCursor}>{markdownContent}</Markdown>");
   assert.ok(timelineIdx > 0, "抠不到 ExecutionTimeline");
   assert.ok(markdownIdx > 0, "抠不到正文 Markdown");
   assert.ok(

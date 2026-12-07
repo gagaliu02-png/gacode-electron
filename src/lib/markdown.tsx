@@ -78,6 +78,13 @@ export interface MarkdownProps {
    */
   cutCodeBlocks?: boolean;
   /**
+   * ★ [PC-20261207-11] 这一条是否仍在**流式中**（透传给 `MdMarkdown`）。
+   *
+   * · `true`  ⇒ 块切分按**长度桶**节流（流式气泡必须传它，否则每帧重切块）；
+   * · `false`（默认）⇒ 终态 / 历史消息：一次全量重切，既有行为不变。
+   */
+  streaming?: boolean;
+  /**
    * 图片点击回调（**覆盖**内置的全屏预览）。
    *
    * - **不传（默认）** ⇒ 点缩略图打开**内置全屏预览**（原生 `<dialog>`，
@@ -100,6 +107,7 @@ export function Markdown({
   size = "chat",
   cutCodeBlocks = false,
   onImageClick,
+  streaming = false,
 }: MarkdownProps) {
   // 图片全屏预览 —— web `Markdown.tsx:139-178` 同款：`MarkdownImage` 自持 lightbox 状态
   const [lightboxUrl, setLightboxUrl] = React.useState<string | null>(null);
@@ -116,6 +124,7 @@ export function Markdown({
         size={size}
         cutCodeBlocks={cutCodeBlocks}
         onImageClick={handleImageClick}
+        streaming={streaming}
       />
       {lightboxUrl ? (
         <ImageLightbox src={lightboxUrl} onClose={() => setLightboxUrl(null)} />

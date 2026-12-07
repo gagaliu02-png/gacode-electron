@@ -386,13 +386,16 @@ test("GC-P28-S6b 切开的补充气泡插在**流式气泡之前**（顺序 = [A
     "★ 必须有「切开的气泡」这一组（withCutRows）",
   );
   const memoIdx = code.indexOf("const withCutRows: ChatMessageModel[] = [");
-  const memo = code.slice(memoIdx, memoIdx + 4000);
+  // ★ [PC-20261207-12] 窗口从 4000 放宽到 9000 —— 这中间新增了 `adoptLocalIds`
+  //   （服务端行继承本地 id 那段），4000 已经盖不到最终 return。
+  const memo = code.slice(memoIdx, memoIdx + 9000);
   const cutIdx = memo.indexOf("...cutRows.map(");
   assert.ok(cutIdx > 0, "★ 切开的气泡必须拼进 messages 列表");
   // ⚠️ [T-114 · 2026-11-23] 这条断言从「**源码字面量**」改成「**语义形状**」：
   //   段序归位（`orderByTurnSegment`）包在了最终返回外面 ⇒ 字面量变成
   //   `orderByTurnSegment([...withCutRows, streamingMsg])`。
   //   ⇒ 判据改成「withCutRows 在前、streamingMsg 在后」的**相对顺序**（语义不变）。
+  // ★ [PC-20261207-12] 外面又包了一层 `finish(...)`（继承 id + 去重）⇒ 仍用相对顺序判。
   const streamIdx = memo.search(/withCutRows[^\]]*streamingMsg/);
   assert.ok(streamIdx > 0, "★ 流式行必须拼在切开的气泡**之后**（= 续答进新气泡）");
   assert.ok(

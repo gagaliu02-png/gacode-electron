@@ -221,6 +221,10 @@ import { parseDeletedDeliverables } from "../lib/chat-sse";
 //   本阶段**未接进 ChatDetail**（终态撤行仍走既有 T-114/T-138 认亲+递增重试），
 //   仅为未来收敛保留；此处只 import 实际接线用的 mergeKeyOf，避免死引用。
 import { mergeKeyOf } from "../lib/optimistic-merge";
+// ★ [PC-20261207-12] **本地行的稳定 id**（对齐安卓 `stableOptimisticId`）。
+//   原来流式行用 `streaming-<时间戳>-<随机>` ⇒ 终态换服务端行时 key 变化
+//   ⇒ React 卸载重建 ⇒ Markdown 缓存失效 ⇒ 整块重新排版。
+import { stableLocalRowId, assistantAnchorAfter, isLocalRowId } from "../lib/row-identity";
 // ★ [PC-20261207-08 · P0] **同 id 只留一条** —— 列表身份的最后一道闸（对齐安卓
 //   `MessageMerger.dedupeByIdKeepingRicher`：那边不兜会崩，React 不兜是两条气泡）。
 import { dedupeByIdKeepingRicher } from "../lib/dedupe-by-id";
@@ -331,9 +335,6 @@ import {
 } from "./Home";
 
 // 标签 id — 临时 assistant message 用, server 真 messageId 回来后替换
-function streamingId(): string {
-  return `streaming-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-}
 
 // =========================================================================
 // RC-7 · 重连的「恢复信号」事件源
@@ -1059,13 +1060,7 @@ export function ChatDetail() {
       ...olderMessages.filter((m) => !initialIds.has(m.id)),
       ...initial,
     ];
-    // ★ [2026-11-13] 给历史行**补上这一轮的计时**（本地时钟兜底口径）。
-    //   背景: 终态帧一到, `clearLocalRow()` 把**流式行**撤掉 ⇒ 屏幕上换成了
-    //   服务端历史行 ⇒ 而历史行没有 startedAt/elapsedMs ⇒ 秒表（「已执行 N 秒」）
-    //   **在轮次结束的瞬间消失**（web 靠 store 里那条消息一直带着 startedAt/finishedAt
-    //   ⇒ 不消失）。
-    //   ⇒ 端侧自己记一份「这一轮跑了多久」，按 turnKey 认亲后补回历史行。
-    //   认亲顺序: ① turnKey 精确命中 → ② 本会话最后一轮（兜底，老服务端没 turnKey 时用）。
+
     const lastAssistantIdx = raw.reduce(
       (acc, m, idx) => (m.role === "assistant" ? idx : acc),
       -1,
@@ -1083,6 +1078,23 @@ export function ChatDetail() {
         //   · 服务端 flush 时写的那条 user 行带 `metadata.inbox_id`（api.getHistory
         //     已解析成 `m.inboxId`）⇒ 端侧算**同一个** id
         //   ⇒ 跟直播时插的那条**是同一条** ⇒ 刷新前后都只显示一遍（不重复）。
+        //
+        // ★ [PC-20261207-12] **本地行已在列表里 ⇒ 服务端行继承它的 id**（对齐安卓）。
+        //
+        //   ## 为什么必须这样做
+        //
+        //     React 的 key 是 `row.id`。流式行现在是稳定 id（`local-assistant-...`），
+        //     而服务端行默认用 `hist-<serverId>`。终态换成服务端行时 key 变了
+        //     ⇒ **卸载重建** ⇒ Markdown 缓存销毁 ⇒ 整块重新排版。
+        //
+        //     安卓的同款做法在 `YinianChatRepository.kt:909`：
+        //       `val target = candidates.firstOrNull { it.id < 0L } ?: candidates.first()`
+        //     —— 服务端字段**搬进本地那一行**，id 连续性不变。
+        //
+        //   ## 判据只认身份（`mergeKeyOf`），不认正文
+        //
+        //     `mergeKeyOf` 已有三套键（`supp:` / `cid:` / `tk:`），跟认亲用的是**同一份**判据。
+        //     ⛔ 绝不拿「正文相同」去猜 —— 那是本仓反复踩过的坑。
         id: m.inboxId ? supplementRowId(m.inboxId) : m.id,
         // ★ [订正 28 · L-28r] 服务端那一行的**真 id**（撤回 / 删除要用它 ——
         //   上面那个 id 可能是合成 id `supplement:<inbox_id>`）。
@@ -1140,6 +1152,9 @@ export function ChatDetail() {
     // ★ [T-180] `phasesDetailCache` 必须进依赖 —— 否则「点开 → 拉到明细 → setState」
     //   只会让组件重渲染，这个 useMemo 却因依赖没变直接复用旧数组
     //   ⇒ 回填的 thinking 永远到不了气泡 ⇒ 用户点开只有工具记录（本次报障根因）。
+    //
+    // ★ [PC-20261207-12] 新增的四个依赖 —— `localIdForServerRow` 要从它们里找同身份的本地行。
+    //   漏一个 ⇒ 服务端行拿不到本地 id ⇒ key 变化 ⇒ 卸载重建（白改）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [historyQuery.data, olderMessages, chatId, phasesDetailCache]);
 
@@ -1874,7 +1889,71 @@ export function ChatDetail() {
     //   ⚠️ 没有重复时返回**同一引用** ⇒ 上层 memo 不会白失效。
     const finalize = (rows: ChatMessageModel[]): ChatMessageModel[] =>
       dedupeByIdKeepingRicher(rows) as ChatMessageModel[];
-    if (!liveRow) return finalize(orderByTurnSegment(withCutRows));
+
+    /**
+     * ★ [PC-20261207-12] **服务端行继承本地行的 id**（对齐安卓 `YinianChatRepository.kt:909`）。
+     *
+     * ## 为什么必须这样做
+     *
+     *   React 的 key 是 `row.id`。流式行现在是稳定 id（`local-assistant-...`），
+     *   而服务端行默认用 `hist-<serverId>`。终态换成服务端行时 key 变了
+     *   ⇒ **卸载重建** ⇒ `MdMarkdown` 的 cacheRef 销毁 ⇒ 全量重解析 ⇒ 整块重新排版。
+     *
+     *   安卓的同款做法：`val target = candidates.firstOrNull { it.id < 0L } ?: candidates.first()`
+     *   —— 服务端字段**搬进本地那一行**，id 连续性不变。
+     *
+     * ## 判据只认身份，不认正文
+     *
+     *   `mergeKeyOf` 的三套键（`supp:` / `cid:` / `tk:`）—— 与认亲用的是**同一份**判据。
+     *   ⛔ 绝不拿「正文相同」去猜（本仓反复踩过的坑）。
+     *
+     * ## 为什么放在这里（而不是 baseMessages 里）
+     *
+     *   `baseMessages` 声明在 `pendingUserMsg` / `frozenAssistantRow` / `cutRows` 这些
+     *   state **之前**（1055 行 vs 1230~1462 行）⇒ 在它的 useMemo 里闭包捕获会触发
+     *   「block-scoped variable used before declaration」。
+     *   这里在所有 state 之后 ⇒ 可以安全读取。
+     */
+    const adoptLocalIds = (rows: ChatMessageModel[]): ChatMessageModel[] => {
+      const candidates: Array<{ id: string } | null | undefined> = [
+        pendingUserMsg,
+        frozenAssistantRow,
+        ...cutRows,
+      ];
+      let changed = false;
+      const out = rows.map((row) => {
+        // 只改「还没有本地 id」的行（本地行自身已经是目标 id，跳过）。
+        if (isLocalRowId(row.id)) return row;
+        const key = mergeKeyOf(row);
+        if (!key) return row;
+        for (const c of candidates) {
+          if (!c) continue;
+          if (mergeKeyOf(c as never) === key) {
+            changed = true;
+            return { ...row, id: c.id };
+          }
+        }
+        // 本轮流式行（`liveRow` 没有走 mergeKeyOf 的对象形态，单独判）
+        if (
+          liveRow &&
+          liveRow.turnKey &&
+          row.role === "assistant" &&
+          row.turnKey === liveRow.turnKey &&
+          !isLocalRowId(liveRow.id)
+        ) {
+          changed = true;
+          return { ...row, id: liveRow.id };
+        }
+        return row;
+      });
+      return changed ? out : rows;
+    };
+
+    /** 出列表的统一出口：先继承本地 id，再去重（顺序不能反 —— 继承后才会出现同 id 需要合并）。 */
+    const finish = (rows: ChatMessageModel[]): ChatMessageModel[] =>
+      finalize(adoptLocalIds(rows));
+
+    if (!liveRow) return finish(orderByTurnSegment(withCutRows));
     const streamingMsg: ChatMessageModel = {
       id: liveRow.id,
       role: "assistant",
@@ -1940,7 +2019,7 @@ export function ChatDetail() {
           (sameTurn.phases?.length ?? 0) > (streamingMsg.phases?.length ?? 0)
             ? sameTurn.phases
             : streamingMsg.phases;
-        return finalize(
+        return finish(
           orderByTurnSegment([
             ...withCutRows.filter((m) => m !== sameTurn),
             streamingMsg,
@@ -1948,7 +2027,7 @@ export function ChatDetail() {
         );
       }
     }
-    return finalize(orderByTurnSegment([...withCutRows, streamingMsg]));
+    return finish(orderByTurnSegment([...withCutRows, streamingMsg]));
   }, [
     baseMessages,
     streamingAssistantId,
@@ -2156,6 +2235,13 @@ export function ChatDetail() {
    *   发起流 = `streaming-*`; 只读接入流 = `attach-<chatId>`。
    */
   const localRowIdRef = useRef<string | null>(null);
+  /**
+   * ★ [PC-20261207-12] **本轮的锚点**（毫秒）—— 行 id 的唯一来源。
+   *
+   * 每轮在 `sendInternal` 开头落一次（或 attach 建行时落一次），之后本轮所有
+   * 「本地行 id」都从它派生。⛔ 不许中途重算（重算 ⇒ id 变化 ⇒ 卸载重建）。
+   */
+  const turnAnchorRef = useRef<number | null>(null);
 
   /** 清掉本机的流式行 (终态 / 取消 / 出错 / 切会话)。 */
   const clearLocalRow = useCallback(() => {
@@ -2511,8 +2597,18 @@ export function ChatDetail() {
       // 建早了会挂一个空气泡。
       const ensureRow = () => {
         if (localRowIdRef.current) return;
-        localRowIdRef.current =
-          rowPrefix === "attach" ? `attach-${chatId}` : streamingId();
+        // ★ [PC-20261207-12] **接入流也走稳定 id**（原来 attach 是 `attach-<chatId>`，
+        //   同一会话多次接入会撞同一个 id —— 反而更糟）。
+        //   锚点：本端发送的轮已在 `sendInternal` 落过 ⇒ 复用；
+        //         服务端起的轮 / 刷新后接入 ⇒ 此刻落一次（本轮内不再变）。
+        if (turnAnchorRef.current == null) {
+          turnAnchorRef.current = Date.now();
+        }
+        localRowIdRef.current = stableLocalRowId(
+          chatId ?? "",
+          "assistant",
+          assistantAnchorAfter(turnAnchorRef.current),
+        );
         setStreamingAssistantId(localRowIdRef.current);
         // ★ [2026-11-13] **接回**（attach）路径也要起表 ——
         //   否则「接回来的一轮」没有秒表（直播路径在 `startStream` 里起表了）。
@@ -2909,8 +3005,24 @@ export function ChatDetail() {
       ownTurnSessionIdRef.current = chatId;
       // 本机的聊天流**占着**（泵队列要等它彻底收掉才能起下一轮）。
       streamBusyRef.current = true;
+      // ★ [PC-20261207-12] **本轮的锚点** —— 只在这里取一次，之后全程复用。
+      //
+      //   ## 为什么必须当场落定
+      //
+      //     行 id 由 `stableLocalRowId(sessionId, role, anchorTs)` 算出来。
+      //     锚点若事后重算（再调一次 `Date.now()`）⇒ 算出**不同的 id** ⇒
+      //     React key 变化 ⇒ 卸载重建 ⇒ Markdown 缓存失效 ⇒ 整块重新排版。
+      //     ⇒ 所以锚点存进 `turnAnchorRef`，本轮所有的 id 都从它派生。
+      //
+      //   ⚠️ 必须声明在 `localRowIdRef.current` 赋值**之前**（assistant 行要用它）。
+      const turnUserAnchor = Date.now();
+      turnAnchorRef.current = turnUserAnchor;
+      const turnAssistantAnchor = assistantAnchorAfter(turnUserAnchor);
+
       // 重置流式态
-      localRowIdRef.current = streamingId();
+      // ★ [PC-20261207-12] 流式行 id 用**本轮锚点**派生 ⇒ 从这一刻起固定不变。
+      //   原来是 `streamingId()`（时间戳+随机）⇒ 终态换服务端行时 key 变化 ⇒ 卸载重建。
+      localRowIdRef.current = stableLocalRowId(chatId, "assistant", turnAssistantAnchor);
       setStreamingAssistantId(localRowIdRef.current);
       setStreamingContent("");
       setStreamingEvents([]);
@@ -2966,10 +3078,13 @@ export function ChatDetail() {
       //   乐观行**带着**它 ⇒ history 回来时能**精确**认亲（不用再靠「同内容」猜）.
       //   ⚠️ 泵队列 ⇒ **沿用队列项那一个**（不然服务端认不出「同一条」⇒ 写第二条 user 行）.
       const clientMsgId = clientMsgIdOverride || generateClientMsgId();
+
       // ★ [批 G8] 乐观上屏 —— 立刻把**本轮用户消息**插进列表 (不等服务端 history)。
       //   附件名从 attachments 里取 (与 web 的 attachedFileNames 同口径)。
       setPendingUserMsg({
-        id: `pending-user-${Date.now()}`,
+        // ★ [PC-20261207-12] 稳定 id（原来是 `pending-user-${Date.now()}`，
+        //   每次重算都不同 ⇒ 与行 id 稳定化的目标冲突）。
+        id: stableLocalRowId(chatId, "user", turnUserAnchor),
         content: text,
         clientMsgId,
         imageUrls: imageUrls.length > 0 ? imageUrls : undefined,
@@ -2981,7 +3096,7 @@ export function ChatDetail() {
                 name: a.name ?? "文件",
               }))
             : undefined,
-        createdAt: new Date().toISOString(),
+        createdAt: new Date(turnUserAnchor).toISOString(),
       });
 
       // M3 3B: 知识库引用 id 列表 — 合并来源 (跟 web chat/[id]/page.tsx:759-774 同款):

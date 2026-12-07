@@ -86,6 +86,8 @@ import {
   type MdTextLine,
   type MdUrlSpan,
 } from "./parser";
+// ★ [PC-20261207-11] 块切分的长度桶节流（对齐安卓 StreamingTextRenderPolicy）。
+import { renderBucketOf } from "./render-bucket";
 
 // ============================================================================
 // 类型
@@ -143,6 +145,16 @@ export interface MdMarkdownProps {
    * ⚠️ **可选**：不传 ⇒ 图片块行为与 M3/M4 批**完全一致**（不可点）。
    */
   onImageClick?: (url: string) => void;
+  /**
+   * ★ [PC-20261207-11] 这一条是否仍在**流式中**（对齐安卓 `StreamingMessageText` 的 `streaming` 形参）。
+   *
+   * · `true`  ⇒ 块切分按**长度桶**节流（≤4000 字逐字、之后每 512 字才重切一次）；
+   * · `false`（默认）⇒ 终态：强制**全量重切一次**，并让后续正文变更也能触发重算。
+   *
+   * ⚠️ 默认 `false` ⇒ 历史消息 / 知识库等既有调用点**行为不变**（它们本来就是一次全量）。
+   *   只有流式气泡需要显式传 `true`。
+   */
+  streaming?: boolean;
 }
 
 // ============================================================================
@@ -736,6 +748,37 @@ export function MdRenderer({
  *   新增尾部才重新切块、前缀块按引用复用，配合 `MdBlockView` 的 memo，
  *   每帧成本只与「新增的尾部」成正比。缓存挂在组件实例的 ref 上（不动用共享全局状态）。
  *   非流式（历史消息）第一次渲染走全量，之后文本不变 ⇒ 直接命中缓存。
+ *
+ * ★ [PC-20261207-11] **再加一层长度桶节流**（对齐安卓 `StreamingTextRenderPolicy`）。
+ *
+ *   ## 为什么增量解析还不够
+ *
+ *     增量复用解决的是「重算成本」，但**没解决「块结构每帧都可能变」**：
+ *     流式期间 `src` 每帧都变 ⇒ 这个 useMemo 每帧都跑 ⇒ 尾块重解析 ⇒
+ *     半截表格/未闭合围栏/未成型的 HR 每帧都可能翻一次类型 ⇒ **视觉持续微抖**。
+ *
+ *     安卓的做法是把「块切分」挂在一个**长度桶号**上：短文本逐字、长文本每 512 字
+ *     才重切一次 ⇒ 块结构在两桶之间是完全稳定的。
+ *
+ *   ## 依赖的取法（关键）
+ *
+ *     `[bucket, cutCodeBlocks, src, streaming]` —— 四个都在。
+ *
+ *     ⚠️ **不能只留 `[bucket, cutCodeBlocks]`**（安卓可以，因为 Compose 的
+ *       `remember` 闭包会读到新 content；React 的 useMemo 闭包会**捕获旧的** `src`）。
+ *       所以 `src` 必须留在依赖里 —— 那节流就失效了。
+ *
+ *     ⇒ 正解：**用 ref 持有最新 src，桶号变化时才真正重算**。
+ *       依赖只留 `[bucket, cutCodeBlocks]`，闭包里读 `srcRef.current`。
+ *       这样：
+ *         · 同一桶内的帧 ⇒ 依赖没变 ⇒ **不重算**（复用上次的 blocks）✅
+ *         · 跨桶的帧 ⇒ 依赖变了 ⇒ 用**当时最新**的 src 重算 ✅
+ *         · 终态 ⇒ `streaming=false` ⇒ bucket 变哨兵 ⇒ 强制全量重切一次 ✅
+ *
+ *     ⚠️ 终态之后正文若再变（reconcile / 历史刷新）：`bucket` 恒为哨兵不会变，
+ *       但 `streaming` 已在依赖里 —— 它同样不变。⇒ 这种情况靠 `parseMarkdownIncremental`
+ *       的缓存失效兜底（它内部比对 `src === prev.text`，不等就走增量/全量）。
+ *       为保险起见，非流式下**把长度也并进 bucket**，让"正文变了"能触发一次重算。
  */
 export function MdMarkdown({
   text,
@@ -743,16 +786,32 @@ export function MdMarkdown({
   size = "chat",
   className,
   onImageClick,
+  streaming = false,
 }: MdMarkdownProps): React.ReactElement {
   const src = text ?? "";
   const cacheRef = React.useRef<MdIncrementalCache | null>(null);
+  // ★ 最新 src 的 ref —— 让 useMemo 的闭包能读到「这一帧」的文本，
+  //   而不必把 src 放进依赖（放进去就等于没节流）。
+  const srcRef = React.useRef(src);
+  srcRef.current = src;
+
+  const bucket = renderBucketOf(src, streaming);
+  // 非流式：把长度并进 key ⇒ 终态之后正文再变（reconcile / 刷新）也能重算。
+  // 流式：桶号已经含长度语义，用桶号即可。
+  const blockKey = streaming ? bucket : `${bucket}:${src.length}`;
+
   const blocks = React.useMemo(
     () => {
-      const result = parseMarkdownIncremental(src, { cutCodeBlocks }, cacheRef.current);
+      const result = parseMarkdownIncremental(
+        srcRef.current,
+        { cutCodeBlocks },
+        cacheRef.current,
+      );
       cacheRef.current = result.cache;
       return result.blocks;
     },
-    [src, cutCodeBlocks],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [blockKey, cutCodeBlocks],
   );
   return (
     <MdRenderer

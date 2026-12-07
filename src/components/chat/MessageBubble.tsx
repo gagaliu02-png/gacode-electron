@@ -772,7 +772,10 @@ function AssistantBubble({
             />
             {hasContent ? (
               <>
-                <Markdown>{markdownContent}</Markdown>
+                {/* ★ [PC-20261207-11] 流式气泡必须传 `streaming` —— 否则块切分每帧重切，
+                    块结构（半截表格 / 未闭合围栏）持续翻转 ⇒ 视觉微抖。
+                    ≥4000 字后每 512 字才重切一次；终态强制全量重切一次（对齐安卓）。 */}
+                <Markdown streaming={showCursor}>{markdownContent}</Markdown>
                 {showCursor ? (
                   <span
                     aria-hidden="true"

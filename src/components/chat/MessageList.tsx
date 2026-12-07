@@ -404,8 +404,36 @@ export function MessageList({
         return sticky;
       });
       if (enabled) setScrollTop(el.scrollTop);
-      // ★ [T-156] 滚到顶 60px 内 ⇒ 按需加载更早的消息（只在有下一页时）。
-      if (onLoadOlder && hasOlder && !loadingOlder && el.scrollTop <= 60) {
+      // ★ [T-156] 按需加载更早的消息。
+      //
+      // ★ [PC-20261207-13] **触发条件从「滚到顶 60px」改成「距顶还剩一屏」**（对齐 MiniMax）。
+      //
+      //   ## 为什么原来的不够
+      //
+      //     原来 `el.scrollTop <= 60` ⇒ **用户已经滚到底了才发请求** ⇒ 必然看到
+      //     「停一下、然后内容突然出现」。
+      //
+      //   ## MiniMax 的做法（解包源码 `page-f09abfdde0373421.js:574807`）
+      //
+      //     ```js
+      //     if (!i && n && t && !(r > 10)) return { limit: 80, before: t };
+      //     ```
+      //     首个可见消息的序号 ≤ 10 时就开始预取 —— 用户还在看第 10 条，
+      //     第 1~80 条已经在路上了 ⇒ 滚到顶之前数据就到 ⇒ **无感**。
+      //
+      //   ## 这里的等价条件
+      //
+      //     `scrollTop <= 一屏高度` ⇒ 相当于「再滚一屏就到顶」⇒ 提前一屏预取。
+      //     ⚠️ 不用 `windowRange.start <= 10`：那是虚拟滚动的索引口径，
+      //       而 `windowRange` 在 `enabled=false`（未启用虚拟滚动）时恒为全量，
+      //       判据会失效。用像素距离更稳（与下面的 autoFollow 阈值同一套量纲）。
+      const prefetchDistance = Math.max(60, el.clientHeight);
+      if (
+        onLoadOlder &&
+        hasOlder &&
+        !loadingOlder &&
+        el.scrollTop <= prefetchDistance
+      ) {
         const key = `${messages[0]?.id ?? ""}:${messages.length}`;
         if (olderRequestedRef.current !== key) {
           olderRequestedRef.current = key;

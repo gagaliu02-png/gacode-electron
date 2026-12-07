@@ -186,7 +186,7 @@ test("M1 秒表上移：作为 summaryLabel 交给时间线，底部不再渲染
 test("M2 时间行必须渲染在正文**上方**", () => {
   const c = code(BUBBLE);
   const timelineIdx = c.indexOf("<ExecutionTimeline");
-  const markdownIdx = c.indexOf("<Markdown>{markdownContent}</Markdown>");
+  const markdownIdx = c.indexOf("<Markdown streaming={showCursor}>{markdownContent}</Markdown>");
   assert.ok(timelineIdx > 0 && markdownIdx > 0, "抠不到时间线 / 正文");
   assert.ok(timelineIdx < markdownIdx, "时间行必须在正文上方");
 });
