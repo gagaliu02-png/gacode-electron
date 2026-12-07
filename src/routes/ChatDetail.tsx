@@ -217,12 +217,10 @@ import { parseDeletedDeliverables } from "../lib/chat-sse";
 // ★ [PC-阶段4 · 2026-12-07] **乐观屏身份合并（mergeKey upsert）** ——
 //   「一条消息只有一个身份」的判据只在 `lib/optimistic-merge.ts`（零依赖、可断言）。
 //   ⛔ 别处不许再写第二套「正文相等」的猜法。
-import {
-  mergeKeyOf,
-  mergeContentNoRegress,
-  planSettle,
-  SETTLE_TIMEOUT_MS,
-} from "../lib/optimistic-merge";
+//   注：`mergeContentNoRegress` / `planSettle` / `SETTLE_TIMEOUT_MS` 是纯函数与单测契约，
+//   本阶段**未接进 ChatDetail**（终态撤行仍走既有 T-114/T-138 认亲+递增重试），
+//   仅为未来收敛保留；此处只 import 实际接线用的 mergeKeyOf，避免死引用。
+import { mergeKeyOf } from "../lib/optimistic-merge";
 // ★ [2026-11-14 · 订正 28 · L-28r] **补充边界** —— 「这里插进来一条补充」。
 //   ⛔ 判据与切法都在零依赖的 `lib/supplement-boundary.ts`（可被断言脚本直接跑）。
 import {
