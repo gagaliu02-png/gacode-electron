@@ -221,6 +221,9 @@ import { parseDeletedDeliverables } from "../lib/chat-sse";
 //   本阶段**未接进 ChatDetail**（终态撤行仍走既有 T-114/T-138 认亲+递增重试），
 //   仅为未来收敛保留；此处只 import 实际接线用的 mergeKeyOf，避免死引用。
 import { mergeKeyOf } from "../lib/optimistic-merge";
+// ★ [PC-20261207-08 · P0] **同 id 只留一条** —— 列表身份的最后一道闸（对齐安卓
+//   `MessageMerger.dedupeByIdKeepingRicher`：那边不兜会崩，React 不兜是两条气泡）。
+import { dedupeByIdKeepingRicher } from "../lib/dedupe-by-id";
 // ★ [2026-11-14 · 订正 28 · L-28r] **补充边界** —— 「这里插进来一条补充」。
 //   ⛔ 判据与切法都在零依赖的 `lib/supplement-boundary.ts`（可被断言脚本直接跑）。
 import {
@@ -1836,7 +1839,19 @@ export function ChatDetail() {
           terminalReason: streamingTurnMeta.terminalReason,
         }
       : frozenAssistantRow;
-    if (!liveRow) return orderByTurnSegment(withCutRows);
+    // ★ [PC-20261207-08 · P0] **列表身份的最后一道闸：同 id 只留一条**。
+    //   对齐安卓 `MessageMerger.dedupeByIdKeepingRicher`（那边不兜会 **崩**：
+    //   Compose LazyColumn 的 key 唯一性是硬约束；React 只警告，但会**渲染两条气泡**）。
+    //
+    //   上面的归并各按各的口径判重（正文 / client_msg_id / turnKey / inbox_id）
+    //   ⇒ 只要两边的口径对不上（正文被归一化过、身份还没回填、Room 快照滞后……），
+    //   同一条就会漏过去。⇒ 这里做一道**与判据无关**的兜底。
+    //
+    //   ⚠️ 位置在**所有**归并 + 排序之后（最后一道）⇒ 只影响 id 重复的行，老行为逐字不变。
+    //   ⚠️ 没有重复时返回**同一引用** ⇒ 上层 memo 不会白失效。
+    const finalize = (rows: ChatMessageModel[]): ChatMessageModel[] =>
+      dedupeByIdKeepingRicher(rows) as ChatMessageModel[];
+    if (!liveRow) return finalize(orderByTurnSegment(withCutRows));
     const streamingMsg: ChatMessageModel = {
       id: liveRow.id,
       role: "assistant",
@@ -1902,13 +1917,15 @@ export function ChatDetail() {
           (sameTurn.phases?.length ?? 0) > (streamingMsg.phases?.length ?? 0)
             ? sameTurn.phases
             : streamingMsg.phases;
-        return orderByTurnSegment([
-          ...withCutRows.filter((m) => m !== sameTurn),
-          streamingMsg,
-        ]);
+        return finalize(
+          orderByTurnSegment([
+            ...withCutRows.filter((m) => m !== sameTurn),
+            streamingMsg,
+          ]),
+        );
       }
     }
-    return orderByTurnSegment([...withCutRows, streamingMsg]);
+    return finalize(orderByTurnSegment([...withCutRows, streamingMsg]));
   }, [
     baseMessages,
     streamingAssistantId,

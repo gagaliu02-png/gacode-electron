@@ -46,8 +46,11 @@ import {
 } from "../ui/Glyphs";
 // ★ 重构轮 R2-web (T-16 / T-17): 计数与合并的**口径**归到 sse/ 那一套。
 //   · `renderPhases` —— 相邻 thinking 的合并**只有这一处** (主路径原样 / 兼容分支合并);
-//   · `countPhases`  —— 端侧兜底计数 (服务端给了权威值时**不用**它)。
+//   · 计数已随「标题改成执行时间」删掉（见 [PC-20261207-07]）。
 import { renderPhases, type SsePhase } from "../../lib/sse/turn-record";
+// ★ [PC-20261207-08 · P0] 思考正文的**限量 + 节流**（对齐安卓 ThinkingRenderPolicy）：
+//   整段塞进 <pre> 会触发整段排版；长思考（几十 KB）一展开就是一次长任务。
+import { bucketOf, tailForRender } from "../../lib/thinking-render";
 // ★ [批 G9 · 2026-11-04] 归一层 (死类型 / 未知类型跳过) —— 与正文渲染同一口径。
 import { normalizeRichEvent } from "../../lib/rich-events";
 // ★ [批 G9 · 2026-11-04] tool phase 渲染成完整卡片 (安卓 ToolPhaseRow 同款)。
@@ -128,6 +131,86 @@ export interface ExecutionTimelineProps {
  *   ⇒ 计数不再上标题 ⇒ 这两个只为标题服务的函数没有调用方了。
  *   ⚠️ 服务端权威计数 `thinkingCount` / `toolCallCount` 仍照常用（判「有没有可展开内容」）。
  */
+
+// ════════════════════════════════════════════════════════════
+// ThinkingPhaseRow — 单条思考（限量 + 节流）
+// ════════════════════════════════════════════════════════════
+
+/**
+ * ★ [PC-20261207-08 · P0] 思考正文的渲染 —— 对齐安卓 `ThinkingRenderPolicy`。
+ *
+ * ## 为什么单独一个组件
+ *
+ *   流式期 `phases` **每帧换引用** ⇒ 展开态每帧重渲染。把思考行拆出来后，
+ *   节流的 `bucketOf(text)` 只影响这一个子组件，工具卡片行不受牵连。
+ *
+ * ## 两条策略（见 `lib/thinking-render.ts`）
+ *
+ *   · 折叠态：只取前 80 字做一行预览（**不**做限量，因为只要 80 字）；
+ *   · 展开态：`tailForRender` 只画**尾部 8000 字**，并按 `bucketOf` 节流
+ *     ⇒ 短思考照旧逐字可见；长思考每 4096 字才换一次显示段（不会每帧重排版）。
+ *
+ * ⛔ **只限量"画出来的"** —— `text` 本身一个字不动，完整内容仍在服务端 `phases_json`。
+ */
+function ThinkingPhaseRow({
+  index,
+  text,
+  isOpen,
+  onToggle,
+}: {
+  index: number;
+  text: string;
+  isOpen: boolean;
+  onToggle: () => void;
+}) {
+  // 折叠态的一行预览 —— 只要 80 字，不走限量/节流（overhead 可忽略）。
+  const oneLine = useMemo(() => {
+    const t = text.trim();
+    return t.length > 80 ? `${t.slice(0, 80)}…` : t;
+  }, [text]);
+
+  // ★ 节流的桶号：`text.length` 分桶（**不用内容**当 key —— 内容每帧都变，等于没节流）。
+  const bucket = bucketOf(text);
+  // ★ 展开态才做限量 + 节流；折叠态直接 null（省掉这活）。
+  const preview = useMemo(
+    () => (isOpen ? tailForRender(text).trim() : ""),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isOpen, bucket],
+  );
+  const truncated = isOpen && text.length > preview.length;
+
+  return (
+    <div className="px-2.5 py-1.5">
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={isOpen}
+        className="w-full flex items-start gap-1.5 text-left hover:opacity-80"
+      >
+        <BrainIcon className="w-3 h-3 mt-0.5 shrink-0 opacity-70" />
+        <span className="flex-1 min-w-0">
+          {isOpen ? (
+            <span className="font-medium">思考 #{index + 1}</span>
+          ) : (
+            <span className="line-clamp-1">
+              <span className="font-medium">思考 #{index + 1}</span>
+              {oneLine ? <span className="opacity-70"> · {oneLine}</span> : null}
+            </span>
+          )}
+        </span>
+      </button>
+      {isOpen && preview ? (
+        <pre
+          data-testid="thinking-body"
+          data-truncated={truncated ? "1" : "0"}
+          className="mt-1.5 ml-4 p-2 rounded bg-bg-base border border-border/40 text-[11px] whitespace-pre-wrap font-mono max-h-48 overflow-y-auto"
+        >
+          {preview}
+        </pre>
+      ) : null}
+    </div>
+  );
+}
 
 // ════════════════════════════════════════════════════════════
 // ExecutionTimeline
@@ -277,38 +360,14 @@ export function ExecutionTimeline({
         >
           {rendered.map((p, idx) => {
             if (p.type === "thinking") {
-              const isOpen = openThinkingIdx === idx;
-              const preview = (p.text ?? "").trim();
-              const oneLine =
-                preview.length > 80 ? preview.slice(0, 80) + "…" : preview;
               return (
-                <div key={`p-${idx}`} className="px-2.5 py-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setOpenThinkingIdx(isOpen ? null : idx)}
-                    aria-expanded={isOpen}
-                    className="w-full flex items-start gap-1.5 text-left hover:opacity-80"
-                  >
-                    <BrainIcon className="w-3 h-3 mt-0.5 shrink-0 opacity-70" />
-                    <span className="flex-1 min-w-0">
-                      {isOpen ? (
-                        <span className="font-medium">思考 #{idx + 1}</span>
-                      ) : (
-                        <span className="line-clamp-1">
-                          <span className="font-medium">思考 #{idx + 1}</span>
-                          {oneLine ? (
-                            <span className="opacity-70"> · {oneLine}</span>
-                          ) : null}
-                        </span>
-                      )}
-                    </span>
-                  </button>
-                  {isOpen && preview ? (
-                    <pre className="mt-1.5 ml-4 p-2 rounded bg-bg-base border border-border/40 text-[11px] whitespace-pre-wrap font-mono max-h-48 overflow-y-auto">
-                      {preview}
-                    </pre>
-                  ) : null}
-                </div>
+                <ThinkingPhaseRow
+                  key={`p-${idx}`}
+                  index={idx}
+                  text={p.text ?? ""}
+                  isOpen={openThinkingIdx === idx}
+                  onToggle={() => setOpenThinkingIdx(openThinkingIdx === idx ? null : idx)}
+                />
               );
             }
             // ── tool phase ────────────────────────────────────────────
