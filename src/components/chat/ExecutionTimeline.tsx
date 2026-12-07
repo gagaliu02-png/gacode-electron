@@ -229,9 +229,12 @@ export function ExecutionTimeline({
 
   return (
     // ★ [PC-20261207-06] 去掉浅底 + 边框 + 圆角卡片 —— 改成 MiniMax 同款
-    //   「一行细线」：外层只留极小上间距，不再有 rounded/border/bg 卡片外观。
+    //   「一行细线」：外层只留间距，不再有 rounded/border/bg 卡片外观。
+    // ★ [PC-20261207-06b] 与正文拉开空隙：思考行是独立的一条过程信息，
+    //   紧贴正文会看起来像正文的第一行。`mb-2` 保证它与下方 Markdown 正文
+    //   有明确分隔（正文自己不带上边距，间距只能由这里给）。
     <div
-      className="mt-1 text-xs text-fg-muted"
+      className="mt-1 mb-2 text-xs text-fg-muted"
       // 给端到端冒烟测试一个稳定 hook
       data-testid="execution-timeline"
     >

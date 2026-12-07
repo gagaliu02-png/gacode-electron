@@ -21,7 +21,15 @@ test("F1 外层容器不是浅底边框卡片", () => {
   for (const bad of ["rounded-md", "bg-bg-sunken", "border border-border", "overflow-hidden"]) {
     assert.ok(!around.includes(bad), `外层又出现了卡片样式：${bad}`);
   }
-  assert.ok(around.includes("mt-1 text-xs text-fg-muted"), "外层应是无背景细线行容器");
+  assert.ok(around.includes("text-xs text-fg-muted"), "外层应是无背景细线行容器");
+});
+
+test("F1b 思考行与正文之间有明确空隙", () => {
+  const idx = src.indexOf('data-testid="execution-timeline"');
+  const around = src.slice(Math.max(0, idx - 400), idx + 200);
+  // 正文（Markdown）自己不带上边距 ⇒ 间距只能由思考行给。
+  // 没有底部间距时，思考行会紧贴正文，看起来像正文的第一行（用户报障）。
+  assert.ok(/\bmb-\d/.test(around), "思考行外层必须带底部间距（mb-*），否则会贴住正文");
 });
 
 test("F2 四种文案分支都在（对齐 MiniMax 观感）", () => {
