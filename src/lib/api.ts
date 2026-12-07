@@ -1054,6 +1054,48 @@ export async function loadOlderHistoryPage(
 }
 
 /** server 行 → 端侧模型 —— getHistory / loadOlderMessages 共用一份映射口径。 */
+/**
+ * ★ [PC-阶段4 · 2026-12-07] **按 client_msg_id 精准取那一行**（乐观屏 upsert 用）。
+ *
+ *   服务端端点（已上线）：`GET /yinian/sessions/:id/messages?client_msg_id=…`
+ *   （`yinian.routes.js` 的 `listMessagesQuerySchema` + `yinian.service.js::listChatMessages`）。
+ *
+ *   ## 为什么需要它
+ *
+ *     收到 `user_row_created` 后，端侧知道「服务端已经有了这一行、它的 id 是 X」，
+ *     但**手上没有那一行的完整数据**（正文/附件/metadata 都在服务端）。
+ *     老办法是「整表重拉 history 等服务端落库」⇒ 那就是双写窗口的来源。
+ *     ⇒ 按身份**只拉这一行**，直接并进缓存，乐观行立刻退休。
+ *
+ *   ⚠️ **老服务端不认这个 query** ⇒ 会当没传 ⇒ 返回普通一页 ⇒ 这里只挑
+ *     身份逐字相等的那一条；挑不到 ⇒ 返回 null ⇒ 调用方静默回落（行为不变）。
+ *   ⚠️ 归属校验在服务端（不是自己的会话 ⇒ 404）⇒ 这里包一层 try，失败即 null。
+ */
+export async function getMessageByClientMsgId(
+  chatId: string,
+  clientMsgId: string,
+): Promise<ChatMessage | null> {
+  const cid = (clientMsgId ?? "").trim();
+  if (!chatId || !cid) return null;
+  const qs = new URLSearchParams({ client_msg_id: cid, limit: "50" });
+  if (!HISTORY_INCLUDE_PHASES) qs.set("include_phases", "0");
+  let page: HistoryPage<HistoryRow>;
+  try {
+    page = await request<HistoryPage<HistoryRow>>(
+      `/yinian/sessions/${chatId}/messages?${qs.toString()}`,
+    );
+  } catch {
+    return null;
+  }
+  const rows = page.items ?? [];
+  // 服务端认这个 query ⇒ 只会返回那一条；老服务端会返回一页 ⇒ 这里按身份挑。
+  const hit = rows.find(
+    (r) => typeof r.client_msg_id === "string" && r.client_msg_id === cid,
+  );
+  if (!hit) return null;
+  return mapHistoryRows([hit])[0] ?? null;
+}
+
 function mapHistoryRows(rawRows: HistoryRow[]): ChatMessage[] {
   return rawRows.map((m) => {
     // ★ [T-175] **thinking 正文服务端已经剥掉了**（`include_phases=0`）⇒

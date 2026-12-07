@@ -79,8 +79,10 @@ import { createSseBackoff, createSseWatchdog } from "./sse-reconnect";
 import {
   readDisposition,
   readUserMessageProcessed,
+  readUserRowCreated,
   type ChatDisposition,
   type UserMessageProcessedEvent,
+  type UserRowCreatedEvent,
 } from "./session-events";
 // ★ [P2-4′ · 2026-11-17] 看门狗的**分级 + 休眠抑制**开关（PM 拍板：新路就是默认路）。
 import { readP2Flags } from "./p2-features";
@@ -193,6 +195,14 @@ export interface UseChatStreamOptions {
    */
   onUserMessageProcessed?: (ev: UserMessageProcessedEvent) => void;
   /**
+   * ★ [PC-阶段4 · 2026-12-07] **新轮 user 行刚落库**（服务端 `user_row_created`）。
+   *
+   *   端侧按 `clientMsgId` 与乐观行做 upsert（原地顶替，不删不插）。
+   *   ⚠️ 老服务端不发这个事件 ⇒ 回调不触发 ⇒ 走现有 history 认亲兜底，行为不变。
+   *   ⚠️ 与 ack 一样**必须在归一之前读**（它不是富事件，归一会丢掉它）。
+   */
+  onUserRowCreated?: (ev: UserRowCreatedEvent) => void;
+  /**
    * ★ [P2-1 · 2026-11-17] 服务端把这条消息**排进队列**了（202 ⇒ `disposition:'queued'`）。
    *
    *   · 这一轮**没有**被发起 ⇒ 不会有帧来 ⇒ 宿主层据此收掉「等首帧」的流式行
@@ -253,6 +263,14 @@ export interface AttachChatStreamOptions {
    *   ⇒ 服务端**也会**把 ack 帧推给它）⇒ 同样要消费。
    */
   onUserMessageProcessed?: (ev: UserMessageProcessedEvent) => void;
+  /**
+   * ★ [PC-阶段4 · 2026-12-07] **新轮 user 行刚落库**（服务端 `user_row_created`）。
+   *
+   *   端侧按 `clientMsgId` 与乐观行做 upsert（原地顶替，不删不插）。
+   *   ⚠️ 老服务端不发这个事件 ⇒ 回调不触发 ⇒ 走现有 history 认亲兜底，行为不变。
+   *   ⚠️ 与 ack 一样**必须在归一之前读**（它不是富事件，归一会丢掉它）。
+   */
+  onUserRowCreated?: (ev: UserRowCreatedEvent) => void;
   /**
    * ★ RC-3 (契约订正 19): 端侧记住的服务端**进程级** epoch ⇒ attach 时带回去。
    * 有值 ⇒ 请求带 `X-Turn-Epoch`; 没有 ⇒ 不带 (行为与改动前逐字一致)。
@@ -441,6 +459,14 @@ export function useChatStream(): ChatStreamHandle {
         epoch?: string | null;
         // ★ [P2-2]: 双发 ack（会话级）—— 这一帧**必须在归一之前**读。
         onUserMessageProcessed?: (ev: UserMessageProcessedEvent) => void;
+  /**
+   * ★ [PC-阶段4 · 2026-12-07] **新轮 user 行刚落库**（服务端 `user_row_created`）。
+   *
+   *   端侧按 `clientMsgId` 与乐观行做 upsert（原地顶替，不删不插）。
+   *   ⚠️ 老服务端不发这个事件 ⇒ 回调不触发 ⇒ 走现有 history 认亲兜底，行为不变。
+   *   ⚠️ 与 ack 一样**必须在归一之前读**（它不是富事件，归一会丢掉它）。
+   */
+  onUserRowCreated?: (ev: UserRowCreatedEvent) => void;
         // ★ [P2-1]: 服务端把这条排进队列了（202）。
         onQueued?: (info: {
           disposition: ChatDisposition | null;
@@ -584,6 +610,16 @@ export function useChatStream(): ChatStreamHandle {
           //   `user_message_processed` 不是富事件 ⇒ `normalizeChatChunk` 的
           //   「未知 type 跳过」会把它**丢掉** ⇒ 读晚了就永远收不到。
           //   这一帧**只有** ack（没有 content / done）⇒ 消费掉，不喂渲染层。
+          // ★ [PC-阶段4] user 行落库事件 —— 同样必须在归一之前读。
+          const created = readUserRowCreated(payload);
+          if (created) {
+            try {
+              opts.onUserRowCreated?.(created);
+            } catch (e) {
+              console.warn("[gacode-sse] onUserRowCreated 回调抛异常 (忽略)", e);
+            }
+            return;
+          }
           const ack = readUserMessageProcessed(payload);
           if (ack) {
             try {
@@ -838,6 +874,14 @@ export function useChatStream(): ChatStreamHandle {
                     );
                   }
                 },
+                // ★ [PC-阶段4] user 行落库（服务端 user_row_created）—— 透传给宿主层。
+                onUserRowCreated: (ev) => {
+                  try {
+                    opts.onUserRowCreated?.(ev);
+                  } catch (e) {
+                    console.warn("[gacode-sse] onUserRowCreated 回调抛异常 (忽略)", e);
+                  }
+                },
                 // ★ [P2-4′] **字节**口径的活跃度 ⇒ 看门狗重新计时。
                 //   ⚠️ 服务端每 ≤5s 一条 `: keepalive` **注释帧** ⇒ 解析器跳过它
                 //   ⇒ 只看「帧」会把「一直有流量」误判成停滞 ⇒ 必须按字节计时。
@@ -1085,7 +1129,17 @@ export function useChatStream(): ChatStreamHandle {
             if (!payload || typeof payload !== "object") return;
             // ★ [P2-2] 双发 ack —— 接入流也是该 session 的 socket ⇒ 服务端**也**推它
             //   ⇒ 同样**必须在归一之前**读（否则被「未知 type 跳过」丢掉）。
-            const ack = readUserMessageProcessed(payload);
+            // ★ [PC-阶段4] user 行落库事件 —— 同样必须在归一之前读。
+          const created = readUserRowCreated(payload);
+          if (created) {
+            try {
+              opts.onUserRowCreated?.(created);
+            } catch (e) {
+              console.warn("[gacode-sse] onUserRowCreated 回调抛异常 (忽略)", e);
+            }
+            return;
+          }
+          const ack = readUserMessageProcessed(payload);
             if (ack) {
               try {
                 opts.onUserMessageProcessed?.(ack);

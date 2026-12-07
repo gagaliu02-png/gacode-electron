@@ -90,6 +90,7 @@ import {
   autoTitleSession,
   createLibraryItem,
   getStreamState,
+  getMessageByClientMsgId,
   submitApprovalDecisionOutcome,
   type ApprovalAction,
   type ChatMessage,
@@ -144,7 +145,10 @@ import { readP2Flags, resolveStopIntent } from "../lib/p2-features";
 // ★ [T-044] 渲染层诊断日志（落盘）.
 import { diagLog } from "../lib/diag";
 // ★ [P2-2 · 2026-11-17] 会话级 ack（「那条排队消息已被处理」）的形状。
-import type { UserMessageProcessedEvent } from "../lib/session-events";
+import type {
+  UserMessageProcessedEvent,
+  UserRowCreatedEvent,
+} from "../lib/session-events";
 import {
   uploadAttachment,
   deriveUploadMode,
@@ -210,6 +214,13 @@ import {
 //   ⛔ 不写第三份 SSE 帧解析器 —— 复用共享零件 `lib/chat-sse.ts` 的
 //     `parseDeletedDeliverables` (只认顶层字段, 不碰游标)。
 import { parseDeletedDeliverables } from "../lib/chat-sse";
+// ★ [PC-阶段4 · 2026-12-07] **乐观屏身份合并（mergeKey upsert）** ——
+//   「一条消息只有一个身份」的判据只在 `lib/optimistic-merge.ts`（零依赖、可断言）。
+//   ⛔ 别处不许再写第二套「正文相等」的猜法。
+//   注：`mergeContentNoRegress` / `planSettle` / `SETTLE_TIMEOUT_MS` 是纯函数与单测契约，
+//   本阶段**未接进 ChatDetail**（终态撤行仍走既有 T-114/T-138 认亲+递增重试），
+//   仅为未来收敛保留；此处只 import 实际接线用的 mergeKeyOf，避免死引用。
+import { mergeKeyOf } from "../lib/optimistic-merge";
 // ★ [2026-11-14 · 订正 28 · L-28r] **补充边界** —— 「这里插进来一条补充」。
 //   ⛔ 判据与切法都在零依赖的 `lib/supplement-boundary.ts`（可被断言脚本直接跑）。
 import {
@@ -1644,7 +1655,7 @@ export function ChatDetail() {
   //     ⇒ 提上来后：**判据只有一份**（messages 与 effect 共用）⇒ 不会两处漂移。
 
   // 拼装最终 messages: 历史 + 流式那条占位
-  const { baseWithoutSplitTurn, historyHasSameUser } = useMemo(() => {
+  const { baseWithoutSplitTurn, historyHasSameUser, historyHasSameAssistant } = useMemo(() => {
     // ★ 任务书 P-8 · 旧协议双写去重 (契约 L-14 ~ L-18)。
     //   服务端同一次工具产出可能既推新协议 `file`/`image`, 又推旧协议
     //   `tool_done[file]`/`tool_done[image]` ⇒ 同一张卡片渲两遍。
@@ -1701,22 +1712,31 @@ export function ChatDetail() {
     });
     // ★ [批 G8] 乐观上屏的用户行 —— 服务端那一行到了就自动撤掉临时行.
     //
-    // ★ [T-040 · 2026-11-18] **判据换成 client_msg_id（精确）** ——
-    //   老的「**同内容**」判据是**猜**: 用户问**两遍同一句**时, 服务端先回来的那一行会把
-    //   乐观行**提前撤掉** ⇒ 用户自己那条话在屏幕上「闪一下就没了」, 直到服务端第二行回来.
-    //   ⇒ 有 client_msg_id ⇒ **逐字相等**才是同一条（物理同一条, 不是「看着像」）.
-    //   ⇒ 没有 client_msg_id（老服务端 / 老数据）⇒ **原样落回**老的内容判据（行为不变）.
+    // ★ [T-040 · 2026-11-18] 判据用 `client_msg_id`（精确，物理同一条）。
+    // ★ [PC-阶段4 · 2026-12-07] **判据收进 `mergeKeyOf`**（`lib/optimistic-merge.ts`）：
+    //   补充行 / 用户行 / 助手行三类的身份只有**一处**定义，这里只接线。
+    //   ⇒ 有身份 ⇒ 身份逐字相等才是同一条；⛔ 新数据**不再**用「同内容」猜。
+    //   ⇒ 没有身份（老服务端 / 老数据）⇒ 原样落回老的内容判据（行为不变）。
     const historyHasSameUser =
       !!pendingUserMsg &&
-      baseWithoutSplitTurn.some((m) => {
-        if (m.role !== "user") return false;
-        if (pendingUserMsg.clientMsgId) {
-          return !!m.clientMsgId && m.clientMsgId === pendingUserMsg.clientMsgId;
-        }
-        return m.content === pendingUserMsg.content;
-      });
-    return { baseWithoutSplitTurn, historyHasSameUser };
-  }, [baseMessages, cutRows, deletedDeliverableIds, pendingUserMsg]);
+      (mergeKeyOf(pendingUserMsg) !== null
+        ? baseWithoutSplitTurn.some(
+            (m) => mergeKeyOf(m) === mergeKeyOf(pendingUserMsg),
+          )
+        : baseWithoutSplitTurn.some(
+            (m) => m.role === "user" && m.content === pendingUserMsg.content,
+          ));
+    // ★ [PC-阶段4] 助手侧同款判据：服务端已有同 turnKey 的行 ⇒ 本地流式/冻结行该退休。
+    //   （终态后 `frozenAssistantRow` 的撤除走同一条身份，不再靠「正文非空」的猜测。）
+    const historyHasSameAssistant =
+      !!frozenAssistantRow &&
+      (mergeKeyOf(frozenAssistantRow) !== null
+        ? baseWithoutSplitTurn.some(
+            (m) => mergeKeyOf(m) === mergeKeyOf(frozenAssistantRow),
+          )
+        : false);
+    return { baseWithoutSplitTurn, historyHasSameUser, historyHasSameAssistant };
+  }, [baseMessages, cutRows, deletedDeliverableIds, pendingUserMsg, frozenAssistantRow]);
 
   const messages: ChatMessageModel[] = useMemo(() => {
     // ★ [T-114] 历史基底（去重 + 滤切开段）与认亲判定已提到**组件级**
@@ -3143,6 +3163,8 @@ export function ChatDetail() {
               // ★ [P2-2] 双发 ack（会话级）—— 发起流也是该 session 的 socket
               //   ⇒ 服务端**也**把 ack 帧推给它 ⇒ 这里要消费。
               onUserMessageProcessed: handleUserMessageProcessed,
+              // ★ [PC-阶段4] user 行落库 ⇒ 按 clientMsgId 原地 upsert（老服务端不发 ⇒ 不触发）。
+              onUserRowCreated: handleUserRowCreated,
               // ★ [P2-1] 服务端把这条**排进队列**了（202）⇒ 这一轮压根没起
               //   ⇒ 收掉「等首帧」的流式行（**用户那条乐观气泡留着**）。
               onQueued: (info) => {
@@ -3371,6 +3393,8 @@ export function ChatDetail() {
       // ★ [P2-2] 双发 ack（会话级）—— 常驻订阅**也**会收到（服务端写给该 session
       //   的全部 socket）⇒ 这里消费（发起流那条在 `stream.start` 里）。
       onUserMessageProcessed: handleUserMessageProcessed,
+      // ★ [PC-阶段4] user 行落库 ⇒ 按 clientMsgId 原地 upsert（常驻订阅这条路也会收到）。
+      onUserRowCreated: handleUserRowCreated,
       onChunk: (chunk, _cur) => {
         // ★ [2026-11-16] **认领这一帧的轮次身份**（常驻订阅路径）。
         //
@@ -3617,6 +3641,8 @@ export function ChatDetail() {
               },
               // ★ [P2-2] 双发 ack（会话级）—— 接入流也是该 session 的 socket ⇒ 同样消费。
               onUserMessageProcessed: handleUserMessageProcessed,
+              // ★ [PC-阶段4] user 行落库 ⇒ 按 clientMsgId 原地 upsert（老服务端不发 ⇒ 不触发）。
+              onUserRowCreated: handleUserRowCreated,
             });
           },
         },
@@ -4172,6 +4198,83 @@ export function ChatDetail() {
     },
     [],
   );
+
+  /**
+   * ★ [PC-阶段4 · 2026-12-07] **user 行已落库**（服务端 `user_row_created`）⇒ 原地 upsert。
+   *
+   *   ## 为什么要消费它（这是「先双写后愈合」的根治点）
+   *
+   *     身份服务端早就给了（`client_msg_id` 幂等 + 这个事件精确回传 `serverId`），
+   *     Android 收到就按身份插服务端那一行（无双写）；PC 之前**没有消费点**
+   *     ⇒ 只能终态后整表重拉 history 再猜认亲 ⇒ 猜的窗口里屏幕上是两条。
+   *
+   *   ## 这里做什么（**不新增行**，只做「本地行确认 + 精准刷那一行」）
+   *
+   *     ① 用 `clientMsgId` 找到当前乐观行 ⇒ 标成已认亲（`pendingUserAdopted`）
+   *        ⇒ 它立刻退休，后面的 history 抖动不会再把它加回来；
+   *     ② **按身份精准拉那一行**（`getMessageByClientMsgId`）⇒ 服务端行到手，
+   *        直接作为 base 里的真值出现 ⇒ 不需要「整表重拉 + 等落库」的窗口；
+   *     ③ 拉不到（网络抖 / 老服务端没这接口）⇒ 静默：下面的 history 认亲兜底照常生效。
+   *
+   *   ⚠️ **老服务端不发这个事件** ⇒ 这个回调根本不会触发 ⇒ 老路径逐字不变。
+   */
+  const handleUserRowCreated = useCallback(
+    (ev: UserRowCreatedEvent) => {
+      const cid = (ev?.clientMsgId ?? "").trim();
+      const serverId = (ev?.serverId ?? "").trim();
+      if (!serverId || !chatId) return;
+      // 只有「就是我这条乐观行」才认（别的端发的 / 系统注记行 ⇒ 交给 history）。
+      const mine =
+        !!cid && !!pendingUserMsg?.clientMsgId && pendingUserMsg.clientMsgId === cid;
+      if (!mine) return;
+      // ① 本地行确认 ⇒ 退休（服务端行才是真值）。
+      setPendingUserAdopted(true);
+      // ② 按身份精准拉那一行 ⇒ 真值立刻上屏（不等整表重拉）。
+      void (async () => {
+        try {
+          const row = await getMessageByClientMsgId(chatId, cid);
+          if (!row) return;
+          // 把服务端行**并进** history 缓存（按 id 去重；已有同 id 则替换）。
+          queryClient.setQueryData<{
+            messages: ChatMessage[];
+            nextCursor: string | null;
+            oldestMessageId: string | null;
+          }>(["history", chatId], (prev) => {
+            if (!prev) return prev;
+            const existing = prev.messages ?? [];
+            const idx = existing.findIndex((m) => m.id === row.id);
+            if (idx >= 0) {
+              if (existing[idx] === row) return prev;
+              const next = existing.slice();
+              next[idx] = row;
+              return { ...prev, messages: next };
+            }
+            // 服务端行比乐观行更权威 ⇒ 追加到末尾（乐观行随后退休）。
+            return { ...prev, messages: [...existing, row] };
+          });
+        } catch {
+          /* 静默：history 认亲兜底照常生效（老服务端没这接口也不影响） */
+        }
+      })();
+    },
+    [chatId, pendingUserMsg?.clientMsgId, queryClient],
+  );
+
+  /**
+   * ★ [PC-阶段4] 冻结行的**身份化撤除**（与乐观 user 行同一套判据）。
+   *
+   *   原来靠「服务端同 turnKey 的行正文非空」+ 三次递增重试来猜撤除时机；
+   *   现在只要 `historyHasSameAssistant`（身份逐字相等）成立就撤 —— 早了不撤、
+   *   到了就撤，且保留 T-138 的超时兜底（见终态路径）。
+   */
+  useEffect(() => {
+    if (!historyHasSameAssistant) return;
+    setFrozenAssistantRow((cur) => {
+      if (!cur) return cur;
+      // 只在「同一身份」时撤（不同 turnKey 的冻结行不该被别的轮撤掉）。
+      return mergeKeyOf(cur) === mergeKeyOf(frozenAssistantRow) ? null : cur;
+    });
+  }, [historyHasSameAssistant, frozenAssistantRow]);
 
   /**
    * ★ 「发送」进队列 —— 轮次在跑时，消息**不打断**、**不立即发**（§3.6）。
