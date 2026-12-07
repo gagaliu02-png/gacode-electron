@@ -184,11 +184,12 @@ test("GC-G8-2 富事件气泡在 assistant 气泡容器内部 (对标 web / 安�
   const lines = src.split(/\r?\n/);
   const indentOf = (l) => (l.match(/^\s*/) || [""])[0].length;
 
-  // 气泡容器 = 带 rounded-bl-[4px] 的那个 div (PC 的 assistant 气泡)
+  // 气泡容器 = assistant 正文卡片 div（风格 A 2026-12-07：bg-sunken + rounded-[20px]，
+  //   旧判据 rounded-bl-[4px] 已被风格 A 移除；语义判据仍是「正文卡片的 className」）。
   const bubbleLine = lines.findIndex(
-    (l) => l.includes("rounded-bl-[4px]") && l.includes("<div")
+    (l) => l.includes("bg-sunken") && l.includes("rounded-[20px]") && l.includes("<div")
   );
-  assert.ok(bubbleLine >= 0, "抠不到 assistant 气泡容器 (rounded-bl-[4px])");
+  assert.ok(bubbleLine >= 0, "抠不到 assistant 气泡容器 (bg-sunken + rounded-[20px])");
   const bubbleIndent = indentOf(lines[bubbleLine]);
 
   // ★ [T-175] 富事件的渲染位置有两种（都在气泡**内部**）：

@@ -558,14 +558,15 @@ export function MessageList({
             </button>
           </div>
         ) : null}
-        {/* 消息内容容器 — 对齐 web MessageList.tsx:79 `max-w-3xl mx-auto space-y-4` */}
-        {/* ⚠️ 合并注意（T-292 × origin/main）：两边各自演进过同一段。
+        {/* 消息内容容器 — 风格 A（2026-12-07）：从 `max-w-3xl` 调宽到 960px，
+            对齐 MiniMax 的宽栏阅读布局；正文卡片自身用 bg-sunken 浅底铺满。
+            ⚠️ 合并注意（T-292 × origin/main）：两边各自演进过同一段。
             · origin/main 侧 = **窗口化渲染**（`visible` + `windowRange` + `renderBubble`），
               解决长会话卡顿；
             · T-292 侧 = 把 card_ref / notice_kind 三个新字段透传给 MessageBubble。
             ⇒ 取 **main 的窗口化结构**（性能优化不能丢），三个新字段已合进
               `renderBubble`（见上方 :467）⇒ 功能与性能都在。 */}
-        <div className="max-w-3xl mx-auto">
+        <div className="max-w-[min(100%,960px)] mx-auto">
           {enabled && windowRange.start > 0 ? (
             <div
               aria-hidden="true"

@@ -624,8 +624,8 @@ function AssistantBubble({
   if (!hasContent && !hasRichEvents && !hasCallTree && !hasPhases && !hasPhaseCounts) return null;
 
   return (
-    <div className="flex justify-start items-start gap-1.5">
-      <div className="max-w-[80%] space-y-1">
+    <div className="flex justify-start items-start gap-1.5 w-full">
+      <div className="w-full min-w-0 space-y-1">
         {/* chat-id-40: 引用块 (assistant 也可能引用 user 消息) */}
         {quotedContent ? (
           <QuoteReplyBlock
@@ -638,15 +638,17 @@ function AssistantBubble({
         {/* chat-id-12: 链路树卡片 (从 chunk.events 解析, 整棵树挂到气泡顶部) */}
         {hasCallTree ? <CallTreeCard nodes={callTree!} /> : null}
 
-        {/* Markdown 正文 — 对齐 web MessageBubble.tsx:372:
-            bg-background + border border-border, 左下角 4px 小圆角 (rounded-bl-[4px]).
+        {/* Markdown 正文 — 风格 A（2026-12-07 用户拍板，对齐 MiniMax Code）：
+            bunny-assistant-bubble 同款「浅底 + 圆角 + padding」宽栏阅读卡片，
+            去 border/shadow；MiniMax 用 bg-bg_grouped_tertiary，我们用项目既有
+            bg-sunken（#0a0a0a，Surface1 卡片层）当对应极浅底。
             时间戳在气泡**内**的 footer 行 (web MessageBubble.tsx:494-510).
             ⚠️ 气泡在「有正文 **或** 有 phases **或** 有富事件」时都渲染 —— 跟 web / 安卓一致:
                思考还没产出正文时, 时间线就已经可见 (web 的气泡容器无条件渲染).
             ★ [批 G8 · 2026-11-02] 加 hasRichEvents: 富事件挪进气泡**内**后,
                「只有工具事件、没有正文」的消息也得有气泡装它 (web 同款). */}
         {hasContent || hasPhases || hasRichEvents || hasPhaseCounts ? (
-          <div className="rounded-[16px] rounded-bl-[4px] bg-background border border-border text-foreground px-4 py-3 text-sm leading-relaxed shadow-sm">
+          <div className="w-full rounded-[20px] bg-bg-sunken text-foreground px-4 py-3 text-sm leading-relaxed">
             {/* A2-D4-02: 思考 / 工具时间线 (正文**上方**, 对齐 web MessageBubble.tsx:396-398).
                 phases 为空 ⇒ 组件自身 return null ⇒ 不渲染空框.
                 ★ R2-web (T-16 / T-17): 计数用服务端的**权威值**, 没有才端侧兜底数。 */}
