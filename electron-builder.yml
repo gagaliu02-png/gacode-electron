@@ -162,7 +162,7 @@ directories:
   # 0.7.68: T-180-pc 点开思考只有工具记录（懒加载缓存回填没进 useMemo 依赖）
   # 0.7.69: T-181 计数 camelCase 兼容 + 服务端 /phases 500 修复
   # 0.7.71: T-183 收敛首屏请求（历史 100→30 + 服务器轮询 4s→8s）
-  output: release-1.0.2
+  output: release-1.0.3
 
 files:
   - dist/**/*
