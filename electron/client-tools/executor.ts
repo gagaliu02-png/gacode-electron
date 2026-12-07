@@ -1752,7 +1752,7 @@ export async function executeClientTool(
     case 'pc_qmt_risk_limits': return executeQmtTool(tool, args);
     case 'pc_qmt_submit': return executeQmtTool(tool, args);
     // [client-mcp-poc] 端侧 MCP provider runner（服务端 transport:'client' 绑定的执行端）
-    case 'pc_mcp_call': return pcMcpCall(args);
+    case 'pc_mcp_call': return pcMcpCall(args || {});
     default:
       return fail(`未知的端侧工具: ${tool}`);
   }
