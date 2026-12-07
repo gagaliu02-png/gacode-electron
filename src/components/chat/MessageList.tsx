@@ -472,20 +472,32 @@ export function MessageList({
   /** 单条消息卡片 —— 抽出来是为了给每个 DOM 节点挂 `data-msg-id` 供测量用。
    *  ★ [PC-P0] 稳定 id 回调：同一条消息每次拿到同一个函数引用
    *  ⇒ MessageBubble 的 React.memo 才能挡住「流式期间历史气泡跟着重渲染」。
-   *  用 Map 按 id 缓存，避免 `makeActionHandler(m)` 每条消息每帧返回一个新函数。 */
-  const actionHandlersRef = useRef(new Map<string, (a: MessageAction, ok: boolean) => void>());
-  const makeActionHandler = useCallback(
-    (m: ChatMessageModel) => {
-      const map = actionHandlersRef.current;
-      let fn = map.get(m.id);
-      if (!fn || onMessageAction) {
-        fn = (action: MessageAction, ok: boolean) => onMessageAction?.(m, action, ok);
-        map.set(m.id, fn);
-      }
-      return fn;
-    },
-    [onMessageAction],
+   *  按 id 缓存（Map 里存 {fn, msg}），fn 恒定、msg 每次渲染更新成最新对象，
+   *  回调本体走 `onMessageActionRef` 读最新值 ⇒ onMessageAction 换了也不会留下陈旧闭包。 */
+  const onMessageActionRef = useRef(onMessageAction);
+  onMessageActionRef.current = onMessageAction;
+  const actionHandlersRef = useRef(
+    new Map<
+      string,
+      { fn: (a: MessageAction, ok: boolean) => void; msg: ChatMessageModel }
+    >(),
   );
+  const makeActionHandler = useCallback((m: ChatMessageModel) => {
+    const map = actionHandlersRef.current;
+    let entry = map.get(m.id);
+    if (!entry) {
+      const created = {
+        msg: m,
+        fn: (action: MessageAction, ok: boolean) =>
+          onMessageActionRef.current?.(created.msg, action, ok),
+      };
+      map.set(m.id, created);
+      entry = created;
+    } else {
+      entry.msg = m;
+    }
+    return entry.fn;
+  }, []);
   const renderBubble = (m: ChatMessageModel): ReactNode => (
     <div data-msg-id={m.id} key={m.id}>
       <MessageBubble
