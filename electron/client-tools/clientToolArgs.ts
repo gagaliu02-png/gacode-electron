@@ -50,8 +50,14 @@ const COMMON_INTERNAL_FIELDS = new Set([
 ]);
 
 const RULES: Record<string, Rule> = {
-  pc_cc_sessions: { bool: ['only_vscode'] },
-  pc_cc_read: { required: ['session_id'], string: ['session_id'], intRange: { max_turns: [1, 50] }, minLength: { session_id: 1 }, maxLength: { session_id: 200 } },
+  // [client-mcp-poc] 端侧 MCP runner：服务端只传 providerId/toolName/input。
+  pc_mcp_call: {
+    required: ['providerId', 'toolName'],
+    string: ['providerId', 'toolName'],
+    minLength: { providerId: 1, toolName: 1 },
+    maxLength: { providerId: 200, toolName: 200 },
+  },
+  pc_cc_sessions: { bool: ['only_vscode'] },  pc_cc_read: { required: ['session_id'], string: ['session_id'], intRange: { max_turns: [1, 50] }, minLength: { session_id: 1 }, maxLength: { session_id: 200 } },
   pc_cc_send: {
     required: ['session_id', 'text'], string: ['session_id', 'text', 'task_id'],
     enum: { priority: ['now', 'next', 'later'] }, minLength: { session_id: 1, text: 1 },

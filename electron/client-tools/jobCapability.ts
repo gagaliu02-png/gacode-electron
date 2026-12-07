@@ -95,7 +95,7 @@ export function probeJobExecutor(): JobCapabilityProbe {
  *              `mcodeCode` = 本机 MCode bridge 在跑且 CLI 可用（T-306-mcode，独立键）。
  */
 export function buildCapabilityString(
-  flags: { pty: boolean; job: boolean; browser?: boolean; claudeCode?: boolean; qmt?: boolean; bash?: boolean; powershell?: boolean; mcodeCode?: boolean },
+  flags: { pty: boolean; job: boolean; browser?: boolean; claudeCode?: boolean; qmt?: boolean; bash?: boolean; powershell?: boolean; mcodeCode?: boolean; mcp?: boolean },
 ): string {
   const parts = ['client-tools=1'];
   if (flags.pty) parts.push('pty=1');
@@ -122,5 +122,9 @@ export function buildCapabilityString(
   //   服务端 pc_mcode_* spec 的 capabilities = [client-tools, mcode-code] ⇒ 不声明就不下发。
   //   判据 = 本机 bridge 健康 + CLI 可用（见 deviceClient.deviceCapabilities）。
   if (flags.mcodeCode) parts.push('mcode-code=1');
+  // [client-mcp-poc] 本机至少配置了一个可用的 MCP provider 才声明 `mcp=1`
+  //   ⇒ 服务端才会下发 `pc_mcp_call`（transport:'client' 绑定的执行端）。
+  //   ⚠️ 不声明 ⇒ 派单必然失败 ⇒ 整轮空转，与 pty/bash 同口径。
+  if (flags.mcp) parts.push('mcp=1');
   return parts.join(',');
 }

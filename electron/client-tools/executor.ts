@@ -62,6 +62,8 @@ import { stopClaudeBgSession } from './claudeBgSession.ts';
 import { buildCcReceipt, deliveryIdFromArgs } from './ccReceipt.ts';
 import { acquirePersistentSession, closePersistentSession, listPersistentSessions, setPersistentSessionBgId, touchPersistentSession } from './ccPersistentSession.ts';
 import { validateClientToolArgs } from './clientToolArgs.ts';
+// [client-mcp-poc] 端侧 MCP provider runner（本机 provider 配置 + 常驻子进程）
+import { callMcpTool } from './mcpProviders.ts';
 import type { PeerReplyTo } from './claudeResultFormat.ts';
 import { buildNotifyPeerMessageContent } from './claudeResultFormat.ts';
 // ★ [T-154-cc] 「端侧兜底」采集器 —— notify_when_idle / pc_cc_new 的结果回投。
@@ -1749,7 +1751,34 @@ export async function executeClientTool(
     case 'pc_qmt_intent_list':
     case 'pc_qmt_risk_limits': return executeQmtTool(tool, args);
     case 'pc_qmt_submit': return executeQmtTool(tool, args);
+    // [client-mcp-poc] 端侧 MCP provider runner（服务端 transport:'client' 绑定的执行端）
+    case 'pc_mcp_call': return pcMcpCall(args || {});
     default:
       return fail(`未知的端侧工具: ${tool}`);
+  }
+}
+
+/**
+ * [client-mcp-poc] 执行一次端侧 MCP 工具调用。
+ *
+ * ⛔ 服务端只下发 providerId / toolName / input —— command/args/env 全在本机
+ *    `mcp-providers.json` 里，服务端拿不到「在你机器上执行任意命令」的能力。
+ * ⛔ 未配置的 provider、未在 tools/list 里的 tool 一律拒绝（fail-closed）。
+ */
+async function pcMcpCall(args: Record<string, unknown>): Promise<ClientToolResult> {
+  const providerId = typeof args.providerId === 'string' ? args.providerId.trim() : '';
+  const toolName = typeof args.toolName === 'string' ? args.toolName.trim() : '';
+  const input = args.input && typeof args.input === 'object' ? (args.input as Record<string, unknown>) : {};
+  if (!providerId) return fail('pc_mcp_call 缺少 providerId');
+  if (!toolName) return fail('pc_mcp_call 缺少 toolName');
+  try {
+    const result = await callMcpTool(providerId, toolName, input);
+    return {
+      status: 'ok',
+      // 服务端会按 MCP content 折叠；这里原样传回，保持与服务器端 MCP 一致的形状。
+      stdout: JSON.stringify({ content: result.content, isError: result.isError }),
+    };
+  } catch (e) {
+    return fail(`端侧 MCP 调用失败：${(e as Error).message}`);
   }
 }
