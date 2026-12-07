@@ -254,7 +254,14 @@ export function ExecutionTimeline({
           正在加载思考与工具明细…
         </div>
       ) : expanded ? (
-        <div className="border-t border-border/60 divide-y divide-border/40">
+        // ★ [PC-20261207-05 · 阶段 5] 展开区限高 208px + 超出滚动（对齐 MiniMax Code 的
+        //   `detailMaxHeight: 208`）：长 thinking / 几十个工具步骤不再把整条消息撑到几千像素，
+        //   滚动时也不必为超长内容反复布局。⚠️ 只限**容器高度**，phases 语义与
+        //   服务端权威 thinkingCount 的用法都不变。
+        <div
+          className="border-t border-border/60 divide-y divide-border/40 overflow-y-auto"
+          style={{ maxHeight: 208 }}
+        >
           {rendered.map((p, idx) => {
             if (p.type === "thinking") {
               const isOpen = openThinkingIdx === idx;

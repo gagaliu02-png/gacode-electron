@@ -539,6 +539,12 @@
   border: 1px solid var(--border-default);
   border-radius: 12px;
   background: var(--bg-sunken);
+  /* ★ [PC-20261207-05 · 阶段 5] 懒渲染（对齐 MiniMax Code 的 code-block content-visibility）：
+     屏幕外的代码块跳过布局与绘制，长会话滚动时成本显著下降。
+     ⚠️ `contain-intrinsic-size` 给一个估算高度，避免滚动条在真渲染时跳动。
+     只用 CSS 实现 ⇒ 不必改 renderer.tsx（阶段 3 正在改 markdown 目录，避免冲突）。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 200px;
 }
 .md-code-card-head {
   display: flex;
