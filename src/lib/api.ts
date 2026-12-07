@@ -1619,7 +1619,11 @@ export interface NotificationPrefs {
 export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
   enabled: true,
   desktopEnabled: true,
-  inAppEnabled: true,
+  // ★ [2026-12-07 用户拍板] 应用内居中 toast 默认**关**。
+  //   它是屏幕正中的大卡片，用户正在操作时打扰很重；系统通知（Windows 原生
+  //   横幅，桌面右下角）**保留**，提醒能力不丢。
+  //   ⚠️ 用户仍可在 设置 → 通知偏好 里手动打开（能力保留，只改默认值）。
+  inAppEnabled: false,
   categories: {
     system: true,
     chat: true,
@@ -1630,13 +1634,27 @@ export const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
 
 const NOTIFICATION_PREFS_KEY = "gacode.notification-prefs.v1";
 
+/**
+ * 「应用内 toast 默认关」这次变更的**一次性迁移标记**。
+ *
+ * 为什么需要：`inAppEnabled` 的默认值从 true 改成 false 只影响**新用户**；
+ * 老用户 localStorage 里已经存了 `inAppEnabled: true` ⇒ 展开时被 `...parsed`
+ * 覆盖回 true ⇒ 改动对现网无效（本次就是为了让现网用户不再被居中卡片打扰）。
+ *
+ * 迁移策略（只跑一次）：
+ *   · 没有这个标记（= 升级上来的老用户）⇒ 把 `inAppEnabled` 强制置 false，写标记；
+ *   · 之后用户在设置里手动打开 ⇒ 标记已存在 ⇒ **不再覆盖**，尊重用户选择。
+ *   ⛔ 不要用「每次 load 都强制 false」——那会让设置开关失效。
+ */
+const IN_APP_TOAST_OFF_MIGRATED_KEY = "gacode.inapp-toast-off-migrated.v1";
+
 export function loadNotificationPrefs(): NotificationPrefs {
   if (typeof localStorage === "undefined") return DEFAULT_NOTIFICATION_PREFS;
   try {
     const raw = localStorage.getItem(NOTIFICATION_PREFS_KEY);
     if (!raw) return DEFAULT_NOTIFICATION_PREFS;
     const parsed = JSON.parse(raw) as Partial<NotificationPrefs>;
-    return {
+    const merged: NotificationPrefs = {
       ...DEFAULT_NOTIFICATION_PREFS,
       ...parsed,
       categories: {
@@ -1644,6 +1662,17 @@ export function loadNotificationPrefs(): NotificationPrefs {
         ...(parsed.categories ?? {}),
       },
     };
+    // ★ [2026-12-07] 一次性迁移：老存档的 inAppEnabled=true 覆盖掉新默认值。
+    if (localStorage.getItem(IN_APP_TOAST_OFF_MIGRATED_KEY) !== "1") {
+      merged.inAppEnabled = false;
+      try {
+        localStorage.setItem(NOTIFICATION_PREFS_KEY, JSON.stringify(merged));
+        localStorage.setItem(IN_APP_TOAST_OFF_MIGRATED_KEY, "1");
+      } catch {
+        /* 写不进去也不影响本次返回值 */
+      }
+    }
+    return merged;
   } catch {
     return DEFAULT_NOTIFICATION_PREFS;
   }
