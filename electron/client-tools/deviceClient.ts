@@ -62,6 +62,8 @@ import { qmtAvailable } from './qmtBridge.ts';
 import { bashExists } from './bashPath.ts';
 // ★ [2026-11-26 · T-160] PowerShell 探测（`pc_powershell` 的能力键判据）
 import { powershellExists } from './powershellPath.ts';
+// [client-mcp-poc] 本机 MCP provider 可用性（能力键 mcp=1 的判据）
+import { mcpAvailable } from './mcpProviders.ts';
 import { emitJobsChanged } from './jobView.ts';
 import type { JobReportPayload } from './jobReporter.ts';
 // ★ [2026-11-17] 解绑 / 登出 ⇒ 清掉上一账号在本机的作业 / 派单 / 审计记录。
@@ -411,8 +413,10 @@ export function deviceCapabilities(): string {
   const powershell = powershellExists();
   // ★ [T-306-mcode] 独立键 mcode-code：只认本机桥健康 + CLI 可用（探测未完成时安全降级不下发）。
   const mcodeCode = _mcodeReady === true;
+  // [client-mcp-poc] 本机配了至少一个可用 MCP provider 才声明 mcp=1。
+  const mcp = mcpAvailable();
   _capabilitiesCache = buildCapabilityString({
-    pty, job: true, browser, claudeCode, qmt, bash, powershell, mcodeCode,
+    pty, job: true, browser, claudeCode, qmt, bash, powershell, mcodeCode, mcp,
   });
   if (browser) {
     logDevice('浏览器池已接线 ⇒ 能力表声明 browser=1（pc_browser_* 可下发）');
