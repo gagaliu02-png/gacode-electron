@@ -727,8 +727,33 @@ function AssistantBubble({
     );
   }
 
-  // 空 + 没事件 → 完全不渲染 (流式刚开始那两个 frame)
-  if (!hasContent && !hasRichEvents && !hasCallTree && !hasPhases && !hasPhaseCounts) return null;
+  // 空 + 没事件 → 一般不渲染。
+  //
+  // ★ [PC-20261207-18] **但流式态例外**（对齐安卓「先渲染框架、流到了再填」）。
+  //
+  //   ## 原来为什么不对
+  //
+  //     这一行直接 `return null` ⇒ **整条气泡连 DOM 都不建** ⇒ 用户发完消息后
+  //     屏幕上只有自己那条，AI 那边**什么都没有**，直到第一个内容帧到达才「蹦」出来。
+  //
+  //     顺带一个隐藏问题：下面 `isStreaming && !hasContent` 那个 `TypingDots` 分支
+  //     **永远执行不到**（早 return 了）—— 它一直是死代码。
+  //
+  //   ## 安卓怎么做的
+  //
+  //     `sendInternal` 里就创建 `text=""` + `streaming=true` 的 assistant 行
+  //     （`ChatDetailViewModel.kt:3697-3705`）⇒ 气泡框架**立刻**出现 ⇒ 流到了往里填。
+  //     `LazyColumn` 的 key 从这一刻起就是 `neg-<stableOptimisticId>`，全程不变。
+  //
+  //   ## 现在的口径
+  //
+  //     · 流式中（`isStreaming`）⇒ **渲染空框架**（气泡容器 + TypingDots 占位），
+  //       让用户立刻看到「AI 那边已经在工作了」；
+  //     · 非流式 + 全空 ⇒ 仍然 `return null`（历史里不该有空气泡）。
+  //
+  //   ⚠️ 空框架里**不渲染** ExecutionTimeline / Markdown（没内容），只给 TypingDots。
+  const hasAnyRenderable = hasContent || hasRichEvents || hasCallTree || hasPhases || hasPhaseCounts;
+  if (!hasAnyRenderable && !isStreaming) return null;
 
   return (
     <div className="flex justify-start items-start gap-1.5 w-full">
@@ -754,8 +779,12 @@ function AssistantBubble({
                思考还没产出正文时, 时间线就已经可见 (web 的气泡容器无条件渲染).
             ★ [批 G8 · 2026-11-02] 加 hasRichEvents: 富事件挪进气泡**内**后,
                「只有工具事件、没有正文」的消息也得有气泡装它 (web 同款). */}
-        {hasContent || hasPhases || hasRichEvents || hasPhaseCounts ? (
+        {/* ★ [PC-20261207-18] 流式态即使**全空**也要渲染框架（对齐安卓「先出框架」）。
+            否则用户发完消息后 AI 那边一片空白，直到第一个内容帧才「蹦」出来。 */}
+        {hasAnyRenderable || isStreaming ? (
           <div className="w-full rounded-[20px] bg-bg-sunken text-foreground px-4 py-3 text-sm leading-relaxed">
+            {/* 空框架：只给 TypingDots 占位（没有内容，不渲染时间线与 Markdown）。 */}
+            {!hasAnyRenderable && isStreaming ? <TypingDots /> : null}
             {/* A2-D4-02: 思考 / 工具时间线 (正文**上方**, 对齐 web MessageBubble.tsx:396-398).
                 ★ [PC-20261207-07] 标题行现在是**执行时间**（MiniMax 同款），由 `turnRow` 传进来；
                   没有思考 / 工具时也照挂这一行（`showWhenEmpty`）⇒ 格式统一。 */}
@@ -839,9 +868,9 @@ function AssistantBubble({
         ) : null}
 
         {/* 流式态: 还没收到任何文字但有事件 → 显示占位 */}
-        {isStreaming && !hasContent && !hasRichEvents && !hasCallTree ? (
-          <TypingDots />
-        ) : null}
+        {/* ★ [PC-20261207-18] 原来的 `isStreaming && !hasContent …→ TypingDots` 挪进气泡**内部**了
+            （见上面那个空框架分支）—— 放外面会多出一块不跟气泡对齐的孤立占位。
+            现在气泡内部渲染，位置与 MiniMax / 安卓一致。 */}
 
         {/* ★ RC-5: 「未收到服务端回复」标注 —— 与安卓 `chat_turn_stalled_marker` 同款。
             ⛔ 只在 `stalled` 的行上出现 (续传接不回来 ⇒ 这一轮只到中断前);

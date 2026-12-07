@@ -126,6 +126,8 @@ import {
 //   服务端给注入行写 `metadata.turnKey = tk_xxx#N`（段号锚点）⇒ 按段号定序。
 // ★ [T-144] PC 专属排序口径（共享层 `src/lib/sse/**` 是 web/PC 逐字节共享 ⇒ 不改它）。
 import { orderByTurnSegmentForPC as orderByTurnSegment } from "../lib/turn-segment-order";
+// ★ [PC-20261207-16] 段号解析 —— 「同轮合成」只认**同段**（修复切段时 A1 被吞）。
+import { parseTurnSegment } from "../lib/sse/merge-history";
 import { notifyAiReplyArrived } from "../lib/chat-notifications";
 // ★ [订正 30 · 2026-11-15] 「服务端起轮了」的端内广播（观众侧）。
 import { subscribeTurnStarted } from "../lib/turn-started";
@@ -1304,6 +1306,21 @@ export function ChatDetail() {
   );
   /** 这一轮**被补充切开过**吗？（⇒ 终态帧要把最后一段也收尾成独立气泡） */
   const turnWasSplitRef = useRef(false);
+  /**
+   * ★ [PC-20261207-15] **上一轮被切开的气泡的暂存区**。
+   *
+   * ## 为什么需要它
+   *
+   *   原来新一轮开始就 `setCutRows([])`，但服务端切段行进 history 要等 3s/6s/12s
+   *   的递增刷新 ⇒ 那段时间屏幕上 A1/补充/A2 **凭空消失**，然后才回来。
+   *
+   *   ⇒ 新一轮开始时把上一轮的 cutRows 挪到这里，让它们继续参与渲染；
+   *     等 `adoptLocalIds` 能按身份认出服务端那几行之后，它们自然被
+   *     `finalize` 的同 id 合并收掉 ⇒ 那时再从暂存区移除。
+   *
+   * ⚠️ 换会话时必须清空（见 reset effect）。
+   */
+  const retiredCutRowsRef = useRef<(ClosedSegmentRow | SupplementRow)[]>([]);
   /** 已经处理过的补充（收件箱行 id）⇒ 同一帧重放（重连 / 接回）不重复插。 */
   const handledSupplementIdsRef = useRef<Set<string>>(new Set());
   /** `streamingEvents` 的 ref 镜像（切气泡时要把当前事件搬进「已收尾」那一条）。 */
@@ -1624,6 +1641,8 @@ export function ChatDetail() {
     setCutRows([]);
     turnWasSplitRef.current = false;
     handledSupplementIdsRef.current.clear();
+    // ★ [PC-20261207-15] 换会话 ⇒ 上一轮的暂存 cut 行也要清（它们属于旧会话）。
+    retiredCutRowsRef.current = [];
 
     // ── 乐观上屏 / 队列 / 重试上下文: 只属于当前会话 ──
     setPendingUserMsg(null);
@@ -1733,13 +1752,16 @@ export function ChatDetail() {
     //   ## 判据
     //   · assistant 行：轮次身份（`metadata.turnKey`）跟本机切开的段同值 ⇒ 滤掉；
     //   · 补充那条：合成 id（`supplement:<inbox_id>`）跟本机插的那条同 id ⇒ 滤掉。
+    // ★ [PC-20261207-15] 判据要含**暂存区**的行 —— 否则上一轮的服务端副本会跟暂存的
+    //   cut 行**同时**渲染（双气泡），而暂存区的存在本意正是"别让它们消失"。
+    const allCutRowsForFilter = [...retiredCutRowsRef.current, ...cutRows];
     const cutSupplementIds = new Set(
-      cutRows
+      allCutRowsForFilter
         .filter((r): r is SupplementRow => r.kind === "supplement")
         .map((r) => r.id),
     );
     const cutTurnKeys = new Set(
-      cutRows
+      allCutRowsForFilter
         .filter((r): r is ClosedSegmentRow => r.kind === "assistant")
         .map((r) => r.turnKey)
         .filter((k): k is string => !!k),
@@ -1832,9 +1854,12 @@ export function ChatDetail() {
         : baseWithoutSplitTurn;
     // ★ [订正 28 · L-28r] 本机「切开」出来的气泡 ⇒ 插在**流式行之前**
     //   ⇒ 顺序 = [A1][补充][A2]（A2 = 还在流式的那条）。
+    // ★ [PC-20261207-15] 把上一轮暂存的 cut 行也拼进来（防止新一轮开始时"先消失后回来"）。
+    //   同一个 id 若两边都有，以**当前轮**那份为准（`retired` 放前面 ⇒ 后者覆盖前者）。
+    const allCutRows = [...retiredCutRowsRef.current, ...cutRows];
     const withCutRows: ChatMessageModel[] = [
       ...withPendingUser,
-      ...cutRows.map((r) =>
+      ...allCutRows.map((r) =>
         r.kind === "supplement"
           ? {
               id: r.id,
@@ -2002,10 +2027,43 @@ export function ChatDetail() {
     //
     //   ⚠️ [订正 28 · L-28r] 判据查的是**滤过补充行之后**那份 (baseWithoutSplitTurn)
     //   —— 这一轮被补充切开时, 服务端那几行已经由「切开的气泡」接管了 ⇒ 不能再合成。
+    //
+    //   ★ [PC-20261207-16] **只认「同段」才算同一轮**（修复切段时 A1 被吞）。
+    //
+    //     ## 病根
+    //
+    //       生产 `.env` 开了 `SUPPLEMENT_ROW_SPLIT=on` ⇒ 服务端把切开的一轮写成多行：
+    //         A1 行   metadata.turnKey = tk_xxx     （无后缀 = 第 1 段）
+    //         A2 行   metadata.turnKey = tk_xxx#2
+    //       而流式行在**切段那一刻**其 `streamingTurnKey` 还是 `tk_xxx`（没来得及加后缀）。
+    //       ⇒ 下面这个 `m.turnKey === streamingTurnKey` 会命中 **A1 行**
+    //       ⇒ A1 被从列表里删掉、只留正文更长的那份 ⇒ **A1 气泡丢失**。
+    //       （服务端 `yinian.chat.routes.js:5773-5779` 的注释警告的正是这个。）
+    //
+    //     ## 修法
+    //
+    //       合成的前提改成**段号相等**（`parseTurnSegment` 的 `index`），
+    //       而不是「turnKey 字符串全等」。这样：
+    //         · 流式行 tk_xxx（段 1）只跟 A1 行（段 1）合并 ✅
+    //        · 不会跟 A2 行（段 2）合并 ✅
+    //        · 老服务端没有后缀 ⇒ 两边都是段 1 ⇒ 行为与改动前**逐字一致** ✅
     if (streamingTurnKey) {
-      const sameTurn = baseWithoutSplitTurn.find(
-        (m) => m.turnKey != null && m.turnKey === streamingTurnKey,
-      );
+      const streamSeg = parseTurnSegment(streamingTurnKey);
+      const sameTurn = baseWithoutSplitTurn.find((m) => {
+        if (m.turnKey == null) return false;
+        if (m.turnKey === streamingTurnKey) {
+          // 字符串全等 ⇒ 一定同段（快路径，老服务端走这里）
+          return true;
+        }
+        // 字符串不等时，只有「同基键 + 同段号」才算同一轮。
+        const rowSeg = parseTurnSegment(m.turnKey);
+        return (
+          streamSeg != null &&
+          rowSeg != null &&
+          streamSeg.base === rowSeg.base &&
+          streamSeg.index === rowSeg.index
+        );
+      });
       if (sameTurn) {
         streamingMsg.content =
           sameTurn.content.length > streamingMsg.content.length
@@ -3034,7 +3092,29 @@ export function ChatDetail() {
       streamingPhasesPending.current = false;
       streamingTurnMetaPending.current = false;
       waitingFirstFramePending.current = false;
-      // ★ [订正 28 · L-28r] 新的一轮 ⇒ 「切开的气泡」整组清掉（那是**上一轮**的）。
+      // ★ [订正 28 · L-28r] 新的一轮 ⇒ 「切开的气泡」要让位给新一轮。
+      //
+      // ★ [PC-20261207-15] **不再无条件 `setCutRows([])`**（对齐安卓的合并语义）。
+      //
+      //   ## 原来的问题（真机可复现）
+      //
+      //     终态 → `closeTailSegment`（屏上有 A1/补充/A2）→ 用户 3 秒内发下一条
+      //     → 这里 `setCutRows([])` ⇒ **A1/补充/A2 立刻消失**
+      //     → 而服务端切段行进 history 靠 3s/6s/12s 递增刷新 ⇒ 3 秒后才回来
+      //     ⇒ 用户看到「上一轮的回答闪一下、然后才回来」。
+      //     更糟：这一发 POST 若失败/202 排队，cutRows 已清空，**无法回滚**。
+      //
+      //   ## 现在的做法
+      //
+      //     把上一轮的 cutRows **暂存**起来（`retiredCutRowsRef`），
+      //     它们继续参与渲染，直到「服务端那几行真的到了」（`mergeKeyOf` 能认出来）
+      //     再由 `adoptLocalIds` + `finalize` 自然收敛 —— 那时才真正丢弃。
+      //
+      //     ⚠️ 暂存的是**上一轮**，新一轮自己的 `cutRows` 从空开始（下面 `setCutRows([])`）。
+      //     ⚠️ 暂存区只在**本会话内**有效，换会话时一并清掉（见 reset effect）。
+      if (cutRows.length > 0) {
+        retiredCutRowsRef.current = [...retiredCutRowsRef.current, ...cutRows];
+      }
       setCutRows([]);
       turnWasSplitRef.current = false;
       handledSupplementIdsRef.current = new Set();
@@ -4638,6 +4718,53 @@ export function ChatDetail() {
       try {
         if (action === "fold") {
           const r = await foldInboxMessage(chatId, id);
+          // ★ [PC-20261207-14] **乐观上屏**（对齐安卓 `OptimisticUserBubble` / T-315）。
+          //
+          //   ## 为什么要有这一步
+          //
+          //     安卓点「插入本轮」后**立刻**插一条 `supplement:<inboxId>` 的乐观 user 气泡，
+          //     并落 Room 带 `metadata.inbox_id`。PC 之前只 toast + 刷队列 ⇒
+          //     用户点了「插入本轮」，**看不到那句话**，要等服务端 SSE 推
+          //     `supplementBoundary` 帧或 history 刷新才出现。
+          //
+          //   ## 只在「真的并进本轮」时插
+          //
+          //     · `folded === false`（没有活跃轮）⇒ 消息还在排队，**不该**插进对话流；
+          //     · `escalated`（服务端降级为硬停+起新轮）⇒ 那条会作为新轮第一句进来，
+          //       走的是正常 user 行路径 ⇒ 这里也不用插（插了会重复）。
+          //     ⇒ 只有 `folded === true` 且没 escalated 才插。
+          //
+          //   ## id 用 `supplement:<inboxId>`（与服务端历史行同源）
+          //
+          //     服务端补写的 user 行带 `metadata.inbox_id` ⇒ `baseMessages` 里会算成
+          //     **同一个 id** ⇒ 刷新前后只显示一遍（跟直播插入那条同款机制）。
+          if (r?.folded === true && !r?.escalated) {
+            const item = inboxItemsRef.current.find((it) => it.id === id);
+            const content = item?.content ?? "";
+            if (content) {
+              const rowId = supplementRowId(id);
+              const now = Date.now();
+              setCutRows((prev) =>
+                prev.some((c) => c.id === rowId)
+                  ? prev
+                  : [
+                      ...prev,
+                      {
+                        kind: "supplement",
+                        id: rowId,
+                        role: "user",
+                        content,
+                        createdAt: new Date(now).toISOString(),
+                        // 段序锚点由服务端在真落库时补；这里先不写 ⇒ 走墙钟排序
+                        turnKey: null,
+                      },
+                    ],
+              );
+              // 标记已处理，避免服务端 SSE 推 supplementBoundary 时**再插一条**
+              // （那边用同一个 `handledSupplementIdsRef` 做幂等）。
+              handledSupplementIdsRef.current.add(rowId);
+            }
+          }
           toast({
             message:
               // ★ [T-139] 服务端在「没有活跃轮」时**自动降级为第三段**（硬停 + 起新轮）

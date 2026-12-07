@@ -110,7 +110,15 @@ test("T3 审批按 chatId hydrate 的既有逻辑必须保留（不清落盘审�
 
 test("T4 渲染链路确实消费这些状态（防止“只清不用”的假修复）", () => {
   assert.match(code, /pendingUserMsg && !historyHasSameUser/);
-  assert.match(code, /\.\.\.cutRows\.map\(/);
+  // ★ [PC-20261207-15] cutRows 的消费点改成了 `...allCutRows.map(`
+  //   （`allCutRows = [...retiredCutRowsRef.current, ...cutRows]`，
+  //    目的是让上一轮切开的气泡在服务端行到达前继续渲染，不"先消失后回来"）。
+  //   判据跟着改成认那个变量，并额外确认它**确实含 cutRows**。
+  assert.match(code, /\.\.\.allCutRows\.map\(/);
+  assert.match(
+    code,
+    /const allCutRows = \[\.\.\.retiredCutRowsRef\.current, \.\.\.cutRows\]/,
+  );
   assert.match(code, /const local: QueueEntry\[\] = localQueue\.map\(/);
 });
 

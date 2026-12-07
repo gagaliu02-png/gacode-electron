@@ -389,7 +389,10 @@ test("GC-P28-S6b 切开的补充气泡插在**流式气泡之前**（顺序 = [A
   // ★ [PC-20261207-12] 窗口从 4000 放宽到 9000 —— 这中间新增了 `adoptLocalIds`
   //   （服务端行继承本地 id 那段），4000 已经盖不到最终 return。
   const memo = code.slice(memoIdx, memoIdx + 9000);
-  const cutIdx = memo.indexOf("...cutRows.map(");
+  // ★ [PC-20261207-15] 消费点从 `...cutRows.map(` 改成 `...allCutRows.map(`
+  //   （`allCutRows = [...retiredCutRowsRef.current, ...cutRows]`：让上一轮切开的
+  //    气泡在服务端行到达前继续渲染，不"先消失后回来"）。
+  const cutIdx = memo.indexOf("...allCutRows.map(");
   assert.ok(cutIdx > 0, "★ 切开的气泡必须拼进 messages 列表");
   // ⚠️ [T-114 · 2026-11-23] 这条断言从「**源码字面量**」改成「**语义形状**」：
   //   段序归位（`orderByTurnSegment`）包在了最终返回外面 ⇒ 字面量变成

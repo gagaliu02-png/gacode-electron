@@ -252,8 +252,10 @@ test("GC-G8-3 发送即插本地 user 行 (乐观上屏, 对标安卓 sendIntern
   );
 
   // ② startStream 里立刻写入 (不等服务端 history)
+  // ★ [PC-20261207-12] 窗口从 4000 放宽到 8000 —— 中间新增了「本轮锚点」
+  //   （`turnUserAnchor` / `turnAssistantAnchor`）的注释与赋值。
   assert.ok(
-    /const startStream = useCallback\([\s\S]{0,4000}?setPendingUserMsg\(\{/.test(src),
+    /const startStream = useCallback\([\s\S]{0,8000}?setPendingUserMsg\(\{/.test(src),
     "★ startStream 必须**立刻** setPendingUserMsg —— 否则发出去的消息要等服务端" +
       "history 回来才上屏 (bug2)"
   );

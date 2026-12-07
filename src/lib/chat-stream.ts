@@ -74,6 +74,9 @@ import { buildChatStreamHeaders, CLIENT_ID_PC } from "./sse/client-id";
 // ★ [P3 · 2026-11-12] 端侧能力声明 (契约附录 订正 24 §3)。
 import { clientCapabilityHeader, initClientCapabilities } from "./client-capabilities";
 import { createSseBackoff, createSseWatchdog } from "./sse-reconnect";
+// ★ [PC-20261207-17] **启动看门狗**（建连后一个字节都没收到 ⇒ 30s 判死）。
+//   与静默看门狗是两件事，判据见该文件头。
+import { shouldJudgeStartTimeout } from "./sse/start-timeout";
 // ★ [P2-1/P2-2 · 2026-11-17] 服务端「消息去向」+「会话级 ack」的**唯一判据**
 //   （零依赖模块 ⇒ `node --test` 能直接跑；判据只写一遍）。
 import {
@@ -777,6 +780,10 @@ export function useChatStream(): ChatStreamHandle {
       const backoff = createSseBackoff();
       const lastEventAt = { current: Date.now() };
       let attemptAc: AbortController | null = null;
+      // ★ [PC-20261207-17] **per-attempt** 的启动时刻与活动时刻（启动看门狗用）。
+      //   ⚠️ 必须每次 attempt 重置（见下面 `for (;;)` 开头）。
+      let attemptStartMs = Date.now();
+      let attemptActivityMs = 0;
       // ★ [P2-4′ · 2026-11-17] 看门狗的**分级 + 休眠抑制**开关
       //   （PM 拍板：新路就是默认路 ⇒ 三个开关默认全开；判据在 `lib/p2-features.ts`）。
       const p2 = readP2Flags();
@@ -814,11 +821,44 @@ export function useChatStream(): ChatStreamHandle {
       });
       watchdog.arm();
 
+      // ★ [PC-20261207-17] **启动看门狗**（对齐安卓 `armStartTimeoutJob`）。
+      //
+      //   与静默看门狗是**两件事**：
+      //     · 静默 = 流跑一半不出声 ⇒ 15/30/60/120s 分级，最后一档才判死（宽容）；
+      //     · 启动 = 建连后**一个字节都没收到** ⇒ 30s 就判（连上了却没动静，
+      //       几乎一定是网络/反代/建连问题，白等 120s 没意义）。
+      //
+      //   每 5s 检查一次（安卓是每 1s，但 JS 里没必要那么密）。
+      const startTimer = setInterval(() => {
+        const dead = shouldJudgeStartTimeout({
+          attemptInFlight: attemptAc != null && !attemptAc.signal.aborted,
+          attemptSeqIsCurrent: true, // 单 for 循环串行 ⇒ 定时器天然属于当前 attempt
+          attemptStartMs,
+          attemptActivityMs,
+          nowMs: Date.now(),
+        });
+        if (!dead) return;
+        console.warn("[gacode-sse] 建连 30s 无任何数据 ⇒ 判启动超时，收网重连");
+        try {
+          attemptAc?.abort();
+        } catch {
+          /* ignore */
+        }
+      }, 5000);
+      if (typeof startTimer === "object" && startTimer && "unref" in startTimer) {
+        (startTimer as { unref?: () => void }).unref?.();
+      }
+
       try {
         for (;;) {
           // 本次请求的 controller —— 挂在总 controller 上, 用户停止能立刻掐掉它
           const localAc = new AbortController();
           attemptAc = localAc;
+          // ★ [PC-20261207-17] **本次 attempt 的活动时间戳**（per-attempt）。
+          //   启动看门狗判「这一次一个字节都没收到」必须用它，不能用全局 `lastEventAt`
+          //   （那会把上一次 attempt 收到的数据算进这一次 ⇒ 启动超时永远判不出来）。
+          attemptStartMs = Date.now();
+          attemptActivityMs = 0;
           const onOuterAbort = () => localAc.abort();
           if (ac.signal.aborted) localAc.abort();
           else ac.signal.addEventListener("abort", onOuterAbort, { once: true });
@@ -835,6 +875,8 @@ export function useChatStream(): ChatStreamHandle {
                 signal: opts.signal,
                 onChunk: (chunk, cur) => {
                   lastEventAt.current = Date.now();
+                  // ★ [PC-20261207-17] per-attempt 活动时间戳（启动看门狗用）。
+                  attemptActivityMs = lastEventAt.current;
                   if (isTerminalDone(chunk)) {
                     sawDone = true;
                     // ★ [批 G8] 见到轮次终态帧 ⇒ **立刻** ACK (不等流结束) ⇒ 服务端立刻关流
@@ -958,6 +1000,8 @@ export function useChatStream(): ChatStreamHandle {
         }
       } finally {
         watchdog.disarm();
+        // ★ [PC-20261207-17] 启动看门狗也要停（它自己不会随 attempt 结束而停）。
+        clearInterval(startTimer);
         // ★ 收尾 cancel 投递 —— **必须在 finally 里** (照抄 web 定稿版 api.ts:1002-1021)。
         //   之前这段放在 try 体末尾 ⇒ 用户按「停止」时读流抛错直接跳过了它 ⇒
         //   USER_STOP **从来没发出去过** ⇒ 服务端照样把这一轮跑完并落库,
