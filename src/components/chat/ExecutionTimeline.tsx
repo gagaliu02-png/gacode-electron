@@ -5,10 +5,15 @@
  * PC 之前只有 `ExecutionTiming.tsx` (气泡底部一行「已执行 X 秒」小字),
  * 缺 web 的可折叠时间线 (A2-D4-02).
  *
- * 设计 (跟 web 一致):
- *   - 折叠态: header "思考 N 次 · 工具 M 次 ⌄", 点击展开
- *   - 展开态: 一条 phase 一行 (thinking / tool 两种形态)
+ * 设计 (2026-12-07 起对齐 MiniMax Code 的「本轮执行过程」行):
+ *   - 折叠态: 一行细线 —— 「共执行 1 分 14 秒 ›」(时间由 MessageBubble 算好传进来),
+ *     有可展开内容 (思考 / 工具) 才是按钮 + 箭头; 没有就是**同一行纯文字** (格式统一)。
+ *   - 行下一条 0.5px 细横线 (MiniMax `turn-process-separator`), 之后才是正文。
+ *   - 展开态: 一条 phase 一行 (thinking / tool 两种形态), 限高 208px + 超出滚动
  *   - thinking 行可再点开看原文 (纯文本 + 等宽字体, 不破坏 Markdown 渲染)
+ *
+ * ★ [PC-20261207-07] 之前这里的小标题是「已深度思考（N 次）· 调用了 M 个工具」,
+ *   用户 2026-12-07 指出 MiniMax 的那一行**就是执行时间** ⇒ 改成时间行, 计数不再上标题。
  *
  * ★ [批 G9 · 2026-11-04] **工具过程收纳进本折叠区** (安卓同款) ───────────────
  *   旧实现: tool phase 只给一行摘要 (icon + type + 标题), 而**完整卡片**
@@ -34,16 +39,15 @@
  *   数据通路 (ChatMessageModel.phases + ChatDetail 流式累积) 同属 M3 批次,
  *   本文件只交付组件本体.
  */
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
   BrainIcon,
-  ChevronDownIcon,
   ChevronRightIcon,
 } from "../ui/Glyphs";
 // ★ 重构轮 R2-web (T-16 / T-17): 计数与合并的**口径**归到 sse/ 那一套。
 //   · `renderPhases` —— 相邻 thinking 的合并**只有这一处** (主路径原样 / 兼容分支合并);
 //   · `countPhases`  —— 端侧兜底计数 (服务端给了权威值时**不用**它)。
-import { renderPhases, countPhases, type SsePhase } from "../../lib/sse/turn-record";
+import { renderPhases, type SsePhase } from "../../lib/sse/turn-record";
 // ★ [批 G9 · 2026-11-04] 归一层 (死类型 / 未知类型跳过) —— 与正文渲染同一口径。
 import { normalizeRichEvent } from "../../lib/rich-events";
 // ★ [批 G9 · 2026-11-04] tool phase 渲染成完整卡片 (安卓 ToolPhaseRow 同款)。
@@ -97,40 +101,33 @@ export interface ExecutionTimelineProps {
   onExpand?: (() => void) | null;
   /** ★ [T-175] 明细正在加载（首屏没拿到明细时展开 ⇒ 显示 loading）。 */
   loading?: boolean;
+  /**
+   * ★ [PC-20261207-07] 时间行的内容 —— MiniMax 同款「共执行 1 分 14 秒」。
+   *
+   *   由 `MessageBubble` 算好传进来（秒表 + 时钟订阅都在那边，本组件只负责排版）。
+   *   不传 ⇒ 退回「已执行」纯文字（老调用方 / 单测）。
+   */
+  summaryLabel?: ReactNode | null;
+  /**
+   * ★ [PC-20261207-07] 没有可展开内容时**也**渲染这一行（默认 false）。
+   *
+   *   用户 2026-12-07 要求「就算没有思考，格式也是保持统一的」⇒
+   *   没有思考 / 工具的回复同样在正文上方挂一行「共执行 X 秒」+ 细横线。
+   */
+  showWhenEmpty?: boolean;
+  /**
+   * ★ [PC-20261207-07] 整行不渲染（MiniMax 同款判据：不足 1 秒且没有可展开内容）。
+   */
+  hideSummary?: boolean;
 }
 
 /**
- * 简化的 phase 类型标签计数 — header 用 (**兜底**)。
+ * ★ [PC-20261207-07] 端侧兜底计数（`fallbackCount` / `lightweightCount`）已删。
  *
- * ⚠️ 服务端给了 `toolCallCount` / `thinkingCount` 时**不用**它 (T-15 / T-17):
- *   端侧数的是**帧**, 服务端数的是**逻辑调用** —— 一次工具调用会产生
- *   tool_start + tool_done + 富事件好几帧 ⇒ 端侧数出来虚高。
+ *   折叠态的小标题以前是「思考 N 次 · 工具 M 次」，现在改成 MiniMax 同款的**执行时间**
+ *   ⇒ 计数不再上标题 ⇒ 这两个只为标题服务的函数没有调用方了。
+ *   ⚠️ 服务端权威计数 `thinkingCount` / `toolCallCount` 仍照常用（判「有没有可展开内容」）。
  */
-function fallbackCount(phases: SsePhase[]) {
-  const r = countPhases(phases);
-  return { thinking: r.thinking, tool: r.tool };
-}
-
-/**
- * ★ [T-175] **轻量计数** —— 只数 phase 的类型，不做任何文本处理。
- *
- *   折叠态用它算 fallback 计数（服务端没给权威值时）——
- *   `renderPhases` 会把相邻 thinking 的 text 拼起来（几十 KB 字符串活），
- *   折叠态没必要付这个成本。
- *
- *   ⚠️ 与 `fallbackCount` 的口径差异：thinking 段数在 v1 兼容分支里会被**合并**，
- *      这里数的是**原始**条数 ⇒ 老服务端（无权威计数）时折叠态可能比展开态多几。
- *      展开态仍用 `fallbackCount`（与历史视图同款）⇒ 展开时数字会变少 —— 可接受。
- */
-function lightweightCount(phases: ExecutionPhase[]) {
-  let thinking = 0;
-  let tool = 0;
-  for (const p of phases) {
-    if (p.type === "thinking") thinking += 1;
-    else if (p.type === "tool") tool += 1;
-  }
-  return { thinking, tool };
-}
 
 // ════════════════════════════════════════════════════════════
 // ExecutionTimeline
@@ -143,6 +140,9 @@ export function ExecutionTimeline({
   thinkingCount = null,
   onExpand,
   loading = false,
+  summaryLabel = null,
+  showWhenEmpty = false,
+  hideSummary = false,
 }: ExecutionTimelineProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [openThinkingIdx, setOpenThinkingIdx] = useState<number | null>(null);
@@ -187,33 +187,19 @@ export function ExecutionTimeline({
     [expanded ? phases : null, authoritative],
   );
 
-  // ★ [T-175] 折叠态的计数走**轻量路径** ——
-  //   `rendered` 在折叠态是空数组（明细等展开再算）⇒ 不能拿它算 fallback 计数，
-  //   否则折叠态会显示「0 次」。改用只数 type 的轻量函数（不碰 thinking 文本）。
-  const safePhases = phases ?? [];
-  const fallback = useMemo(
-    () => (expanded ? fallbackCount(rendered) : lightweightCount(safePhases)),
-    [expanded, rendered, safePhases],
-  );
-  const thinking = thinkingCount ?? fallback.thinking;
-  const tool = toolCallCount ?? fallback.tool;
-  // ★ [PC-20261207-06] 文案对齐 MiniMax 观感（无背景细线行）：
-  //   只有思考 → 「已深度思考（N 次）」；只有工具 → 「调用了 M 个工具」；
-  //   两者都有 → 「已深度思考（N 次）· 调用了 M 个工具」；都没有 → 原来的「X 个步骤」兜底。
-  //   ⚠️ 计数口径**不变**：服务端权威 `thinkingCount` / `toolCallCount` 优先，
-  //      端侧只兜底（见上面 `thinking` / `tool` 的取值）。
-  const summary =
-    thinking > 0 && tool > 0
-      ? `已深度思考（${thinking} 次）· 调用了 ${tool} 个工具`
-      : thinking > 0
-        ? `已深度思考（${thinking} 次）`
-        : tool > 0
-          ? `调用了 ${tool} 个工具`
-          : `${expanded ? rendered.length : safePhases.length} 个步骤`;
+  // ★ [T-175] 折叠态的计数路径已随「标题改成执行时间」一起删掉（见上面说明）。
+  //   折叠态现在**什么都不算**：既不 `renderPhases`，也不数帧。
+  // ★ [PC-20261207-07] 有没有「可展开内容」= 有 phases **或** 服务端给了计数。
+  //   决定这一行是「按钮 + 箭头」还是「纯文字」（MiniMax 同款：有内容才可点）。
+  const hasExpandable = hasPhases || hasCounts;
 
   // ★ [T-299] **所有 hook 都跑完了** ⇒ 这里才允许提前 return。
   //   ⛔ 绝不能把任何 hook 挪到这个判断之后（那就是 #310 的成因）。
-  if (!hasPhases && !hasCounts) return null;
+  // ★ [PC-20261207-07] 判据从「有没有 phases / 计数」扩成「有没有可展开内容 **或** 要不要显示时间行」：
+  //     · 有可展开内容 ⇒ 一定渲染（哪怕没有计时，标题也退回「已执行」）；
+  //     · 没有可展开内容 ⇒ 只有 `showWhenEmpty`（这一轮有计时 / 还在跑）才渲染时间行；
+  //     · `hideSummary` ⇒ 不足 1 秒且没内容，整行不渲染（MiniMax 同款）。
+  if (!hasExpandable && (!showWhenEmpty || hideSummary)) return null;
 
   /**
    * ★ [T-175] 点 header ⇒ 展开/收起；**展开时**先触发 `onExpand`（按需拉明细）。
@@ -230,39 +216,52 @@ export function ExecutionTimeline({
   return (
     // ★ [PC-20261207-06] 去掉浅底 + 边框 + 圆角卡片 —— 改成 MiniMax 同款
     //   「一行细线」：外层只留间距，不再有 rounded/border/bg 卡片外观。
-    // ★ [PC-20261207-06b] 与正文拉开空隙：思考行是独立的一条过程信息，
-    //   紧贴正文会看起来像正文的第一行。`mb-2` 保证它与下方 Markdown 正文
-    //   有明确分隔（正文自己不带上边距，间距只能由这里给）。
+    // ★ [PC-20261207-07] 这一行现在是**执行时间**（「共执行 1 分 14 秒 ›」）+ 一条 0.5px 细横线；
+    //   `mb-3` 保证细横线与下方 Markdown 正文之间有明确空隙（正文自己不带上边距）。
     <div
-      className="mt-1 mb-2 text-xs text-fg-muted"
+      className="mb-3 text-xs text-fg-muted"
       // 给端到端冒烟测试一个稳定 hook
       data-testid="execution-timeline"
     >
-      {/* Header — 始终可点, 控制 expanded。无背景：hover 只做极淡的文字提亮，
-          不出现明显色块（MiniMax 的思考行就是一行纯文字 + 图标）。 */}
-      <button
-        type="button"
-        onClick={toggle}
-        aria-expanded={expanded}
-        className="max-w-full px-0 py-0.5 flex items-center gap-1.5 text-left text-fg-subtle hover:text-fg-muted transition-colors"
-      >
-        {expanded ? (
-          <ChevronDownIcon className="w-3.5 h-3.5 shrink-0" />
+      {/* 时间行 —— MiniMax `turn-process-summary` 同款：
+          有可展开内容 ⇒ 按钮 + 箭头；没有 ⇒ **同一行纯文字**（格式统一，只少一个箭头）。 */}
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2">
+        {hasExpandable ? (
+          <button
+            type="button"
+            onClick={toggle}
+            aria-expanded={expanded}
+            className="group/turn-process max-w-full px-0 py-1 flex items-center gap-1 text-left text-fg-muted hover:text-fg transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <span className="truncate">{summaryLabel ?? "已执行"}</span>
+            {/* ★ [T-175] 明细在拉 ⇒ 行上给个提示（别让用户以为点了没反应）。 */}
+            {loading ? <span className="opacity-70">（加载中…）</span> : null}
+            {/* 箭头：MiniMax 同款 —— 同一个 › 展开时转 90°（不换 ↓ 图标）。 */}
+            <span
+              data-testid="turn-process-chevron"
+              className={`-ml-1 inline-flex h-4 w-4 shrink-0 items-center justify-center transition-transform duration-200 ease-out motion-reduce:transition-none ${expanded ? "rotate-90" : ""}`}
+            >
+              <ChevronRightIcon className="w-4 h-4" />
+            </span>
+          </button>
         ) : (
-          <ChevronRightIcon className="w-3.5 h-3.5 shrink-0" />
+          <span className="max-w-full px-0 py-1 flex items-center gap-2 text-fg-muted">
+            <span className="truncate">{summaryLabel ?? "已执行"}</span>
+          </span>
         )}
-        <BrainIcon className="w-3.5 h-3.5 shrink-0" />
-        <span className="truncate">{summary}</span>
-        {/* ★ [T-175] 明细在拉 ⇒ header 上给个提示（别让用户以为点了没反应）。 */}
-        {loading ? <span className="opacity-70">（加载中…）</span> : null}
-      </button>
-
+      </div>
+      {/* 细横线 —— MiniMax `turn-process-separator` 同款（`mt-2` + 0.5px），始终跟着时间行。 */}
+      <div
+        className="mt-2 border-b-[0.5px] border-border/60"
+        data-testid="turn-process-separator"
+        aria-hidden="true"
+      />
       {/* 展开后列出每条 phase (★ 用合并后的 rendered —— 不是原始 phases)
           ★ [T-156] 整段只在 expanded=true 时挂载 —— 折叠态不创建几百个 DOM 节点，
             也不让隐藏的思考正文参与布局/重排（长会话里每条消息都带几 KB thinking）。
           ★ [T-175] 明细还没拉到（loading）⇒ 先给个占位，别渲染空的折叠区。 */}
       {expanded && loading ? (
-        <div className="ml-4 pl-2 py-1 text-xs opacity-70">
+        <div className="mt-3 ml-4 pl-2 py-1 text-xs opacity-70">
           正在加载思考与工具明细…
         </div>
       ) : expanded ? (
@@ -271,8 +270,9 @@ export function ExecutionTimeline({
         //   滚动时也不必为超长内容反复布局。⚠️ 只限**容器高度**，phases 语义与
         //   服务端权威 thinkingCount 的用法都不变。
         // ★ [PC-20261207-06] 不再加整卡 `border-t`；用左侧细竖线 + 缩进体现层级。
+        // ★ [PC-20261207-07] `mt-3` 与上面的细横线拉开距离（MiniMax 展开区同款）。
         <div
-          className="ml-1.5 pl-2.5 border-l border-border/40 divide-y divide-border/30 overflow-y-auto"
+          className="mt-3 ml-1.5 pl-2.5 border-l border-border/40 divide-y divide-border/30 overflow-y-auto"
           style={{ maxHeight: 208 }}
         >
           {rendered.map((p, idx) => {

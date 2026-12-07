@@ -40,6 +40,9 @@ import { formatDistanceToNow } from "date-fns";
 import { zhCN } from "date-fns/locale";
 // ★ [PC-20261207-05 · 阶段 5] 秒表时间改由父层统一心跳下发（全局 1 个定时器）。
 import { useChatNow } from "./ChatClock";
+// ★ [PC-20261207-07] 时间行的文案口径（MiniMax 同款「共执行 1 分 14 秒」）—— 纯函数收在 lib/，
+//   组件只负责渲染；隐藏判据（不足 1 秒且没内容）也在那边。
+import { turnProcessLabel, shouldHideTurnProcess } from "../../lib/turn-duration";
 import { Markdown } from "../../lib/markdown";
 import { type RichEvent } from "./RichEventBubble";
 import { MessageMenu, type MessageAction } from "./MessageMenu";
@@ -503,7 +506,8 @@ function UserBubble({
 }
 
 // ────────────────────────────────────────────────────────────
-// 秒表（执行耗时）
+// 秒表（执行耗时）—— ★ [PC-20261207-07] 不再挂在气泡底部，而是作为**时间行**
+// 交给 `ExecutionTimeline` 渲染在正文上方（MiniMax 同款「共执行 1 分 14 秒 ›」）。
 //
 // ★ [PC-20261207-05 · 阶段 5 修正] **时钟订阅下沉到这里**：
 //   以前每个气泡各开 `setInterval(1s)` ⇒ 长会话 N 个定时器。
@@ -532,58 +536,54 @@ function formatElapsed(
   return Math.max(0, Math.floor((end - startedAt) / 1000));
 }
 
-function TimerLabel({ isRunning, elapsedSec }: { isRunning: boolean; elapsedSec: number }) {
+function TimerLabel({
+  isRunning,
+  elapsedSec,
+  hasTiming,
+}: {
+  isRunning: boolean;
+  elapsedSec: number;
+  hasTiming: boolean;
+}) {
+  // ★ [PC-20261207-07] 文案口径统一走 `lib/turn-duration.ts`：
+  //   「共执行 1 分 14 秒」/「已执行 1 分 14 秒」/「执行中」/「已执行」。
+  //   （以前是 `共执行 74s` 这种裸秒数，跟 MiniMax 不一致。）
+  const label = turnProcessLabel({ hasTiming, isRunning, elapsedSec });
   return (
-    <span
-      data-testid="execution-timer"
-      aria-label={isRunning ? `已执行 ${elapsedSec} 秒` : `共执行 ${elapsedSec} 秒`}
-      className="text-[10px] text-muted-foreground tabular-nums"
-    >
-      {isRunning ? "已执行" : "共执行"} {elapsedSec}s
+    <span data-testid="execution-timer" aria-label={label} className="tabular-nums">
+      {label}
     </span>
   );
 }
 
-/** 已结束的气泡：不订阅时钟（`nowMs` 恒为 null，终点走 finishedAt / elapsedMs）。 */
-function ExecutionTimerStatic(props: {
-  startedAt: number | null;
-  finishedAt: number | null;
-  elapsedMs: number | null;
-}) {
-  const elapsedSec = formatElapsed(false, props.startedAt, props.finishedAt, props.elapsedMs, null);
-  return <TimerLabel isRunning={false} elapsedSec={elapsedSec} />;
-}
-
-/** 正在跑的气泡：每秒随父层心跳重渲染（全局只有这一处在订阅）。 */
-function ExecutionTimerLive(props: {
-  startedAt: number | null;
-  finishedAt: number | null;
-  elapsedMs: number | null;
-}) {
-  const nowMs = useChatNow();
-  const elapsedSec = formatElapsed(true, props.startedAt, props.finishedAt, props.elapsedMs, nowMs);
-  return <TimerLabel isRunning elapsedSec={elapsedSec} />;
-}
-
-/** 秒表入口 —— 只按 `isRunning` 决定是否订阅时钟，非运行态永不重渲染。 */
-function ExecutionTimer(props: {
+interface ExecutionTimerProps {
   isRunning: boolean;
   startedAt: number | null;
   finishedAt: number | null;
   elapsedMs: number | null;
-}) {
+  /** 有没有可显示的耗时（服务端 elapsedMs 或本地 startedAt）。 */
+  hasTiming: boolean;
+}
+
+/** 已结束的气泡：不订阅时钟（`nowMs` 恒为 null，终点走 finishedAt / elapsedMs）。 */
+function ExecutionTimerStatic(props: ExecutionTimerProps) {
+  const elapsedSec = formatElapsed(false, props.startedAt, props.finishedAt, props.elapsedMs, null);
+  return <TimerLabel isRunning={false} elapsedSec={elapsedSec} hasTiming={props.hasTiming} />;
+}
+
+/** 正在跑的气泡：每秒随父层心跳重渲染（全局只有这一处在订阅）。 */
+function ExecutionTimerLive(props: ExecutionTimerProps) {
+  const nowMs = useChatNow();
+  const elapsedSec = formatElapsed(true, props.startedAt, props.finishedAt, props.elapsedMs, nowMs);
+  return <TimerLabel isRunning elapsedSec={elapsedSec} hasTiming={props.hasTiming} />;
+}
+
+/** 秒表入口 —— 只按 `isRunning` 决定是否订阅时钟，非运行态永不重渲染。 */
+function ExecutionTimer(props: ExecutionTimerProps) {
   return props.isRunning ? (
-    <ExecutionTimerLive
-      startedAt={props.startedAt}
-      finishedAt={props.finishedAt}
-      elapsedMs={props.elapsedMs}
-    />
+    <ExecutionTimerLive {...props} />
   ) : (
-    <ExecutionTimerStatic
-      startedAt={props.startedAt}
-      finishedAt={props.finishedAt}
-      elapsedMs={props.elapsedMs}
-    />
+    <ExecutionTimerStatic {...props} />
   );
 }
 
@@ -662,15 +662,43 @@ function AssistantBubble({
   //   `setInterval(…, 1000)` ⇒ 长会话里 N 条气泡 = N 个定时器 + N 次重渲染。
   //   现在时间由**父层** `ChatClockProvider` 统一 tick 并下发（`useChatNow`），
   //   气泡只消费、不再自建定时器。
-  //   无 provider（单测 / 独立渲染）时 `nowMs === null` ⇒ 秒表停在 `Date.now()`
-  //   这一帧，不再自动推进（旧行为是自建定时器；现在统一由父层负责）。
   // ★ [PC-20260705 · 阶段 5 修正] 本组件**不**订阅时钟：
   //   以前每个气泡各自 setInterval ⇒ N 个定时器；但若在这里直接 useChatNow()，
   //   context 每秒变一次 ⇒ 长会话 N 个气泡每秒全部重渲染，比原来更糟。
   //   现在把「订阅」下沉到 `ExecutionTimerLive`（只在正在跑时挂载）⇒ 每秒只有 1 个
   //   小组件重渲染，历史气泡完全不参与。
-  const isRunning = !!isStreaming && startedAt != null && finishedAt == null;
-  const showTimer = startedAt != null || elapsedMs != null;
+  //
+  // ★ [PC-20261207-07] 时间行（MiniMax 同款「共执行 1 分 14 秒 ›」）的三个判据：
+  //   · `turnActive`  这一轮还在跑（流式中、没收到 finishedAt）⇒ 文案用「已执行」；
+  //   · `hasTiming`   有没有可显示的耗时（服务端 elapsedMs 或本地 startedAt）；
+  //   · `showTurnRow` 没有可展开内容时要不要也挂这一行 —— 用户要求「没思考也保持同一格式」。
+  const turnActive = !!isStreaming && finishedAt == null;
+  const hasTiming = startedAt != null || elapsedMs != null;
+  const showTurnRow = hasTiming || turnActive;
+  const expandable = hasPhases || hasPhaseCounts;
+  // 已结束那一轮的最终秒数（**不订阅时钟**，纯计算）⇒ 只用来判「不足 1 秒整行不渲染」。
+  const elapsedSecFinal = formatElapsed(
+    false,
+    startedAt ?? null,
+    finishedAt ?? null,
+    elapsedMs ?? null,
+    null,
+  );
+  const hideTurnRow = shouldHideTurnProcess({
+    hasTiming,
+    isRunning: turnActive,
+    elapsedSec: elapsedSecFinal,
+    expandable,
+  });
+  const turnRow = (
+    <ExecutionTimer
+      isRunning={turnActive}
+      hasTiming={hasTiming}
+      startedAt={startedAt ?? null}
+      finishedAt={finishedAt ?? null}
+      elapsedMs={elapsedMs ?? null}
+    />
+  );
 
   // ====== ★ R2-PC (T-12): 终态分类 ⇒ 端侧表现 ======
   //   五类终态各有各的形态 (completed / cancelled / filtered / failed /
@@ -729,8 +757,8 @@ function AssistantBubble({
         {hasContent || hasPhases || hasRichEvents || hasPhaseCounts ? (
           <div className="w-full rounded-[20px] bg-bg-sunken text-foreground px-4 py-3 text-sm leading-relaxed">
             {/* A2-D4-02: 思考 / 工具时间线 (正文**上方**, 对齐 web MessageBubble.tsx:396-398).
-                phases 为空 ⇒ 组件自身 return null ⇒ 不渲染空框.
-                ★ R2-web (T-16 / T-17): 计数用服务端的**权威值**, 没有才端侧兜底数。 */}
+                ★ [PC-20261207-07] 标题行现在是**执行时间**（MiniMax 同款），由 `turnRow` 传进来；
+                  没有思考 / 工具时也照挂这一行（`showWhenEmpty`）⇒ 格式统一。 */}
             <ExecutionTimeline
               phases={phases ?? []}
               toolCallCount={toolCallCount}
@@ -738,6 +766,9 @@ function AssistantBubble({
               // ★ [T-175] 展开时按需拉明细（首屏不下载思考正文）。
               onExpand={onExpandPhases ?? null}
               loading={phasesLoading ?? false}
+              summaryLabel={turnRow}
+              showWhenEmpty={showTurnRow}
+              hideSummary={hideTurnRow}
             />
             {hasContent ? (
               <>
@@ -772,6 +803,7 @@ function AssistantBubble({
                 phases={richEventsToFallbackPhases(richEvents!)}
                 toolCallCount={null}
                 thinkingCount={null}
+                summaryLabel={turnRow}
               />
             ) : null}
             {/* ★ R2-PC (T-12): 终态标记 —— 只有「非正常完成」才显形。
@@ -792,20 +824,12 @@ function AssistantBubble({
                 {terminalView.label}
               </div>
             ) : null}
-            {timeAgo || showTimer ? (
+            {/* ★ [PC-20261207-07] 秒表已上移成正文上方的时间行（`turnRow`）——
+                这里只留「多久之前」。(原来这里还有 `共执行 Ns`，用户 2026-12-07 要求按
+                MiniMax 的格式放到思考上面。) */}
+            {timeAgo ? (
               <div className="mt-1 flex items-center gap-1 justify-start">
-                {timeAgo ? (
-                  <span className="text-[10px] text-muted-foreground">{timeAgo}</span>
-                ) : null}
-                {/* ★ R2-web (T-15): 秒表 —— 服务端 elapsedMs 优先, 本地时钟兜底。 */}
-                {showTimer ? (
-                  <ExecutionTimer
-                    isRunning={isRunning}
-                    startedAt={startedAt ?? null}
-                    finishedAt={finishedAt ?? null}
-                    elapsedMs={elapsedMs ?? null}
-                  />
-                ) : null}
+                <span className="text-[10px] text-muted-foreground">{timeAgo}</span>
               </div>
             ) : null}
           </div>
