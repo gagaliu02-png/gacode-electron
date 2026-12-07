@@ -128,6 +128,9 @@ import {
 import { orderByTurnSegmentForPC as orderByTurnSegment } from "../lib/turn-segment-order";
 // ★ [PC-20261207-16] 段号解析 —— 「同轮合成」只认**同段**（修复切段时 A1 被吞）。
 import { parseTurnSegment } from "../lib/sse/merge-history";
+// ★ [PC-20261207-19] **迟到帧闸**（对齐安卓 `decideLateFrame` / T-036）：
+//   已收尾的行不许再被迟到内容帧写正文，但终态帧的收尾照常执行。
+import { decideLateFrame } from "../lib/sse/late-frame";
 import { notifyAiReplyArrived } from "../lib/chat-notifications";
 // ★ [订正 30 · 2026-11-15] 「服务端起轮了」的端内广播（观众侧）。
 import { subscribeTurnStarted } from "../lib/turn-started";
@@ -2683,6 +2686,21 @@ export function ChatDetail() {
       };
 
       if (chunk.content) {
+        // ★ [PC-20261207-19] **迟到帧闸**（对齐安卓 `decideLateFrame` / T-036）。
+        //
+        //   这一行如果**已经收尾**（`!streaming && finishedAt != null`），
+        //   晚到的内容帧**不许写** —— 否则用户点了停止之后气泡还在冒字，
+        //   看起来像「停止没生效」。
+        //
+        //   ⚠️ 只挡**正文**，不挡收尾 —— 终态帧该执行的收尾照样执行（见下面的终态分支）。
+        //     安卓踩过这个坑：连收尾一起挡 ⇒ 服务端立刻取消的那一轮**永远等不到终态**
+        //     ⇒ `finishedAt` 永远 NULL ⇒ 空气泡 + 停止键常亮（真机 session 1035）。
+        const late = decideLateFrame(
+          { streaming: isStreaming, finishedAt: streamingTiming?.finishedAt ?? null },
+          // 终态帧的判据与下面收尾分支同口径（done+messageId / cancelled / error / terminalReason）。
+          isTerminalDone(chunk) || isCancelFrame(chunk) || !!chunk.error || !!chunk.terminalReason,
+        );
+        if (!late.writeContent) return;
         ensureRow();
         // ★ [T-175] **只写 ref，不每帧 setState 字符串拼接**。
         //   `streamingContentRef.current += chunk.content` 是 O(1) amortized（JS 字符串 rope），

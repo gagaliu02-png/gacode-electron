@@ -42,7 +42,10 @@ test("R2 终态 / 取消 / 错误 / 补充边界 / 天眼 五个出口都同步 
   const cases = [
     ["补充边界", "applySupplementBoundary(supplement)"],
     ["终态", "const serverId = chunk.messageId!"],
-    ["取消", "isCancelFrame(chunk)"],
+    // ★ [PC-20261207-19] 锚点从 `isCancelFrame(chunk)` 改成带 `if (` 的形式 ——
+    //   迟到帧判据里也调了 `isCancelFrame(chunk)`（在内容累积分支，位置更靠前），
+    //   裸函数名会先命中最前面那次 ⇒ 窗口落错地方。这里要求是**分支开头**。
+    ["取消", "if (isCancelFrame(chunk)) {"],
     ["错误", "if (chunk.error) {"],
     ["天眼", "if (chunk.code === OUTPUT_FILTER_HIT_CODE) {"],
   ];

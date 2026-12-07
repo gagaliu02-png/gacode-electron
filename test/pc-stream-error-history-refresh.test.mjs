@@ -52,7 +52,10 @@ test("T157-PC-2 正常 done 分支的延迟刷 history 仍在（T-121/T-138 不�
   assert.match(code, /isTerminalDone\(chunk\)/, "done 分支还在");
   const delays = code.match(/const delays = \[[^\]]+\]/);
   assert.ok(delays, "T-138 的递增延迟刷新还在");
-  const doneTail = code.slice(code.indexOf("isTerminalDone(chunk)"));
+  // ★ [PC-20261207-19] 锚点加 `if (` —— 迟到帧判据里也调了 `isTerminalDone(chunk)`
+  //   （在内容累积分支，位置更靠前），裸函数名会先命中最前面那次 ⇒ 窗口落错地方。
+  //   这里要的是 **done 分支的开头**。
+  const doneTail = code.slice(code.indexOf("if (isTerminalDone(chunk)) {"));
   // ★ [T-175] 窗口从 3000 放宽到 6000 ——
   //   终态那一刻**立刻**刷 history 那次被去掉了（服务端还没落库 ⇒ 必然拉到旧数据
   //   ⇒ 长会话 = 白白全量重渲染一遍）。

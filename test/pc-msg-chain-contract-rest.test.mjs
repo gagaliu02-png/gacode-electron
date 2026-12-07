@@ -17,6 +17,7 @@ import {
   shouldJudgeStartTimeout,
   DEFAULT_START_TIMEOUT_MS,
 } from "../src/lib/sse/start-timeout.ts";
+import { shouldDropLateFrame, decideLateFrame } from "../src/lib/sse/late-frame.ts";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const raw = (p) => readFileSync(join(HERE, "..", p), "utf8");
@@ -184,4 +185,53 @@ test("W5 流式态先渲染空框架（对齐安卓「先出框架再填」）",
     /!hasAnyRenderable && isStreaming \? <TypingDots \/>/.test(c),
     "★ 空框架里要给 TypingDots 占位",
   );
+});
+
+// ══════════════════════════════════════════════════════════════
+// L. 迟到帧闸（对齐安卓 decideLateFrame / T-036）
+// ══════════════════════════════════════════════════════════════
+
+test("L1 已收尾的行 ⇒ 迟到帧不写正文", () => {
+  const closed = { streaming: false, finishedAt: 1000 };
+  assert.equal(shouldDropLateFrame(closed), true);
+  const d = decideLateFrame(closed, false);
+  assert.equal(d.writeContent, false, "★ 停止之后不许再往气泡里冒字");
+});
+
+test("L2 但终态帧的收尾必须照常执行（否则僵尸流）", () => {
+  const closed = { streaming: false, finishedAt: null };
+  const d = decideLateFrame(closed, true);
+  assert.equal(d.finalize, true, "★ 终态帧一律收尾 —— 挡掉会留下永久 streaming 的空气泡");
+});
+
+test("L3 还在流的行 ⇒ 内容照写", () => {
+  const live = { streaming: true, finishedAt: null };
+  const d = decideLateFrame(live, false);
+  assert.equal(d.writeContent, true);
+  assert.equal(d.finalize, true, "未收尾的行，普通帧也要放行（不是终态但也不该挡）");
+});
+
+test("L4 非终态帧不许触发收尾（防止提前收掉在跑的轮次）", () => {
+  const closed = { streaming: false, finishedAt: 1000 };
+  const d = decideLateFrame(closed, false);
+  assert.equal(d.finalize, false, "★ 非终态帧不该收尾 —— 那会把在跑的轮次提前收掉");
+});
+
+test("L5 判据是「两个条件同时成立」", () => {
+  // 只看 finishedAt ⇒ 误挡；只看 !streaming ⇒ 放行不该放的
+  assert.equal(shouldDropLateFrame({ streaming: true, finishedAt: 1000 }), false, "还在流就别挡");
+  assert.equal(shouldDropLateFrame({ streaming: false, finishedAt: null }), false, "没收尾就别挡");
+  assert.equal(shouldDropLateFrame(null), false);
+});
+
+test("L6 chat-stream / ChatDetail 真的接了这道闸", () => {
+  const c = code(DETAIL);
+  assert.ok(c.includes("decideLateFrame("), "★ ChatDetail 必须用迟到帧判据");
+  assert.ok(c.includes('import { decideLateFrame }'), "★ 必须 import");
+  // 内容写之前必须过闸
+  const idx = c.indexOf("if (chunk.content) {");
+  assert.ok(idx > 0, "找不到内容累积分支");
+  const body = c.slice(idx, idx + 900);
+  assert.ok(body.includes("decideLateFrame("), "★ 内容累积前必须过迟到帧闸");
+  assert.ok(body.includes("if (!late.writeContent) return;"), "★ 不写正文时直接 return");
 });
