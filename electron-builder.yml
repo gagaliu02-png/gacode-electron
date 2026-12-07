@@ -130,7 +130,7 @@
 
 appId: com.gaga.gacode
 productName: Gacode
-buildVersion: 1.0.5
+buildVersion: 1.0.6
 copyright: Copyright © 2026 gaga
 
 # ★ [T-122] 出包前现生成图标中间产物（build/icon-{16,32,48,64,128}.png）。
@@ -165,7 +165,9 @@ directories:
   # 1.0.4: thinking 细线行（无背景）
   # 1.0.5: 思考行改成 MiniMax 同款「共执行 1 分 14 秒」时间行 + 学安卓补两条 P0
   #        （思考限量节流 / 同 id 去重）+ 机器信补 pc_question 第七档与 cron 裸信封
-  output: release-1.0.5
+  # 1.0.6: 修「中间态流结束后才自愈」—— 冻结行补 role（身份判据原本恒 null）
+  #        + 终态撤除判据从「正文非空」改成「正文到齐」
+  output: release-1.0.6
 
 files:
   - dist/**/*
