@@ -57,10 +57,49 @@ test('T138-UI-4 · 递增重试 3s/6s/12s，取代固定 2000ms 单次刷新', (
 });
 
 test('T138-UI-5 · 正文到齐才撤冻结行 + 最终兜底', () => {
-  assert.ok(/serverRow\.content\.trim\(\)\.length > 0/.test(src),
-    '★ 只有服务端同 turnKey 行正文非空才算落库补完');
+  // ★ [PC-20261207-10] **判据改了**：原断言钉的是 `content.trim().length > 0`（"非空即算到齐"），
+  //   而那正是真机 2026-12-07（session 1243）看到的「中间态」根因 ——
+  //   服务端落库是节流的（每 2s **或** 每 20 帧），带思考的轮次帧多 ⇒ 走 20 帧那档
+  //   ⇒ 终态后仍在反复 UPDATE ⇒ 3/6/12s 拉到的可能是**半截正文**
+  //   ⇒ 按「非空」撤冻结行 ⇒ 从「完整冻结行」切到「半截服务端行」⇒ 用户看到中间态。
+  //
+  //   本文件 1216-1228 行的设计意图本来就写着「正文长度 ≥ 冻结行才撤」，是实现走偏了。
+  //   ⇒ 断言改成钉**新口径**：
+  //     · 正文长度 ≥ 冻结行长度 ⇒ 撤（服务端追上了）；
+  //     · 服务端给了 terminalReason ⇒ 撤（服务端明确说结束了）；
+  //     · ⛔ 不许再出现「非空就撤」那种写法。
+  assert.ok(
+    /serverLen >= frozenLen/.test(src),
+    '★ 撤除判据必须是「服务端正文长度 ≥ 冻结行长度」（对齐 T-138 的设计意图）',
+  );
+  assert.ok(
+    /frozenLen/.test(src),
+    '★ 必须记下冻结行的正文长度作为判据基准',
+  );
+  assert.ok(
+    !/serverRow\.content\.trim\(\)\.length > 0\s*\)/.test(src),
+    '★ 不许回退成「正文非空就算到齐」—— 那正是「复杂轮次出中间态」的根因',
+  );
   assert.ok(src.includes('setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur))'),
     '★ 正文到齐（或最终兜底）时必须撤掉冻结行');
+  // 最后一拍兜底：只有服务端确实有正文才撤（服务端一行都没有时撤 = 回复直接消失）。
+  assert.ok(
+    /if \(serverRow && serverLen > 0\)/.test(src),
+    '★ 12s 兜底那一拍也要求服务端有正文，否则撤掉冻结行 = 回复凭空消失',
+  );
+});
+
+// ★ [PC-20261207-10] 冻结行必须带 role —— 否则 mergeKeyOf 恒 null，身份判据全废。
+test('T138-UI-5b · 冻结行必须带 role:assistant（身份判据的前提）', () => {
+  assert.ok(
+    /role:\s*"assistant";/.test(src),
+    '★ frozenAssistantRow 的 state 类型必须含 role:"assistant" —— ' +
+      'mergeKeyOf 要求 role === "assistant" 才返回身份，缺了它 historyHasSameAssistant 恒 false',
+  );
+  assert.ok(
+    /role:\s*"assistant",\s*\n\s*content: streamingContentRef\.current/.test(src),
+    '★ 设置冻结行时必须把 role 一起写进去',
+  );
 });
 
 test('T138-UI-6 · 换会话 / 卸载时清理冻结行与定时器', () => {

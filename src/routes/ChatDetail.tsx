@@ -1229,6 +1229,29 @@ export function ChatDetail() {
    */
   const [frozenAssistantRow, setFrozenAssistantRow] = useState<{
     id: string;
+    /**
+     * ★ [PC-20261207-10] **必须有 role** —— 这是身份判据的一部分，不是装饰字段。
+     *
+     * ## 病根（真机 2026-12-07 · session 1243「电脑在线状态查询」）
+     *
+     * `mergeKeyOf` 判助手身份的条件是 `row.role === "assistant" && row.turnKey`
+     * （`lib/optimistic-merge.ts:79`）。而这个 state 原来**没有 role 字段**
+     * ⇒ `mergeKeyOf(frozenAssistantRow)` **恒为 null**
+     * ⇒ `historyHasSameAssistant` 走进 `: false` 分支 ⇒ **恒 false**
+     * ⇒ 「按身份精确撤除冻结行」那条 effect **从来没有生效过**。
+     *
+     * 实测（补 role 前后对照）：
+     *   冻结行（无 role）mergeKeyOf = null
+     *   历史行             mergeKeyOf = tk:tk_4a3a47251e15d66f70e3e452
+     *   ⇒ 能对上吗 = false
+     *
+     * ## 为什么"复杂轮次"更容易出事
+     *
+     * 没了身份判据，撤除只剩 T-138 那套按服务端历史的兜底。而服务端落库是
+     * **节流**的（`snapshot.js`：每 2s **或** 每 20 帧，先到者）⇒ 带思考的轮次帧多
+     * ⇒ 走 20 帧那档 ⇒ 反复 UPDATE，终态后 3/6/12s 拉历史时很容易拉到**半截正文**。
+     */
+    role: "assistant";
     content: string;
     richEvents: RichEventBase[];
     phases: ExecutionPhase[];
@@ -2676,6 +2699,8 @@ export function ChatDetail() {
         if (streamingContentRef.current) {
           setFrozenAssistantRow({
             id: localRowIdRef.current || `frozen-${Date.now()}`,
+            // ★ [PC-20261207-10] 身份判据的一部分（`mergeKeyOf` 要求 role === "assistant"）。
+            role: "assistant",
             content: streamingContentRef.current,
             richEvents: streamingEventsRef.current,
             phases: streamingPhasesRef.current,
@@ -2705,6 +2730,10 @@ export function ChatDetail() {
           //   ⇒ 3 次足够（3s 命中落库；6s/12s 兜底网络抖 / 老服务端）。
           //   ⚠️ **第一枪不能早于 2279ms** —— 早了就白拉（T138-UI-4 钉的就是这个）。
           const delays = [3000, 6000, 12000];
+          // ★ [PC-20261207-10] **冻结行的正文长度**（撤除判据要用）。
+          //   ⚠️ 必须在 `setFrozenAssistantRow(...)` 的同一次读取里取到 —— 上面那个
+          //     `streamingContentRef.current` 会被 `clearLocalRow()` 清空。
+          const frozenLen = streamingContentRef.current.length;
           terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
           terminalRefreshTimersRef.current = delays.map((ms, i) =>
             window.setTimeout(() => {
@@ -2715,14 +2744,44 @@ export function ChatDetail() {
                 const serverRow = data?.messages?.find(
                   (m) => m.role === "assistant" && frozenTk && m.turnKey === frozenTk,
                 );
-                if (serverRow && serverRow.content.trim().length > 0) {
+                // ★ [PC-20261207-10] **判据从「非空」改成「正文到齐」** ——
+                //   这条原来是 `content.trim().length > 0`，跟本文件 1216-1228 行写的
+                //   设计意图（「正文长度 ≥ 冻结行才撤」）**不一致**，是实现走偏了。
+                //
+                //   ## 为什么「非空」不够（真机 2026-12-07 · session 1243）
+                //
+                //     服务端落库是**节流**的（`snapshot.js`：每 2s **或** 每 20 帧，先到者）。
+                //     带思考的轮次帧多 ⇒ 走「每 20 帧」那一档 ⇒ 终态后仍在反复 UPDATE。
+                //     终态后 3/6/12s 拉历史时，很容易拉到**半截正文**（非空但没写完）
+                //     ⇒ 按「非空」撤掉冻结行 ⇒ 屏幕上从「完整冻结行」切到「半截服务端行」
+                //     ⇒ 用户看到的就是「中间态，过一会儿才愈合」。
+                //
+                //     而简短 / 无思考的轮次帧少 ⇒ 走「每 2s」那档 ⇒ 终态时基本已写完
+                //     ⇒ 拉到的就是完整正文 ⇒ 看不出问题。**这解释了「复杂轮次才出问题」**。
+                //
+                //   ## 新口径（保守：宁可不撤，也不许倒退）
+                //
+                //     · 正文长度 **≥ 冻结行长度** ⇒ 服务端追上来了 ⇒ 撤；
+                //     · 服务端给了 `terminalReason` ⇒ 服务端明确说这一轮结束了 ⇒ 撤
+                //       （哪怕正文略短 —— 可能是天眼截断 / 服务端标准化过）；
+                //     · 否则继续等下一拍（12s 那拍是兜底，见下）。
+                const serverLen = serverRow ? serverRow.content.trim().length : 0;
+                const serverDone = serverLen >= frozenLen;
+                const serverTerminal = !!(serverRow as { terminalReason?: unknown } | undefined)
+                  && typeof (serverRow as { terminalReason?: unknown }).terminalReason === "string";
+                if (serverRow && (serverDone || serverTerminal)) {
                   setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur));
                   terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
                   terminalRefreshTimersRef.current = [];
                 } else if (i === delays.length - 1) {
-                  // 兜底：最后一次仍没确认到正文（老服务端没 turnKey / 网络抖）
-                  // ⇒ 也撤掉冻结行，避免它永久粘着（此时 history 已经是权威）。
-                  setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur));
+                  // 兜底：最后一拍仍没等到完整正文（老服务端没 turnKey / 网络抖 / 天眼）
+                  // ⇒ 撤掉冻结行，避免它永久粘着（此时 history 已经是权威）。
+                  //   ⚠️ 但**只在服务端确实有正文时**才撤 —— 服务端一行都没有的情况下
+                  //     撤掉冻结行 = 屏幕上这条回复直接消失（比「半截」更糟）。
+                  if (serverRow && serverLen > 0) {
+                    setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur));
+                  }
+                  terminalRefreshTimersRef.current = [];
                 }
               })();
             }, ms),
