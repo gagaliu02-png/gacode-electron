@@ -641,7 +641,7 @@ function AssistantBubble({
         {/* Markdown 正文 — 风格 A（2026-12-07 用户拍板，对齐 MiniMax Code）：
             bunny-assistant-bubble 同款「浅底 + 圆角 + padding」宽栏阅读卡片，
             去 border/shadow；MiniMax 用 bg-bg_grouped_tertiary，我们用项目既有
-            bg-sunken（#0a0a0a，Surface1 卡片层）当对应极浅底。
+            bg-bg-sunken（Tailwind `bg-` + token `bg-sunken`，#0a0a0a，Surface1 卡片层）当对应极浅底。
             时间戳在气泡**内**的 footer 行 (web MessageBubble.tsx:494-510).
             ⚠️ 气泡在「有正文 **或** 有 phases **或** 有富事件」时都渲染 —— 跟 web / 安卓一致:
                思考还没产出正文时, 时间线就已经可见 (web 的气泡容器无条件渲染).
