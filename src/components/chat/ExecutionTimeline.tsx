@@ -197,10 +197,19 @@ export function ExecutionTimeline({
   );
   const thinking = thinkingCount ?? fallback.thinking;
   const tool = toolCallCount ?? fallback.tool;
+  // ★ [PC-20261207-06] 文案对齐 MiniMax 观感（无背景细线行）：
+  //   只有思考 → 「已深度思考（N 次）」；只有工具 → 「调用了 M 个工具」；
+  //   两者都有 → 「已深度思考（N 次）· 调用了 M 个工具」；都没有 → 原来的「X 个步骤」兜底。
+  //   ⚠️ 计数口径**不变**：服务端权威 `thinkingCount` / `toolCallCount` 优先，
+  //      端侧只兜底（见上面 `thinking` / `tool` 的取值）。
   const summary =
-    thinking > 0 || tool > 0
-      ? `思考 ${thinking} 次 · 工具 ${tool} 次`
-      : `${expanded ? rendered.length : safePhases.length} 个步骤`;
+    thinking > 0 && tool > 0
+      ? `已深度思考（${thinking} 次）· 调用了 ${tool} 个工具`
+      : thinking > 0
+        ? `已深度思考（${thinking} 次）`
+        : tool > 0
+          ? `调用了 ${tool} 个工具`
+          : `${expanded ? rendered.length : safePhases.length} 个步骤`;
 
   // ★ [T-299] **所有 hook 都跑完了** ⇒ 这里才允许提前 return。
   //   ⛔ 绝不能把任何 hook 挪到这个判断之后（那就是 #310 的成因）。
@@ -219,20 +228,20 @@ export function ExecutionTimeline({
   };
 
   return (
+    // ★ [PC-20261207-06] 去掉浅底 + 边框 + 圆角卡片 —— 改成 MiniMax 同款
+    //   「一行细线」：外层只留极小上间距，不再有 rounded/border/bg 卡片外观。
     <div
-      className={[
-        "mt-2 rounded-md border border-border/60 bg-bg-sunken/40",
-        "text-xs text-fg-muted overflow-hidden",
-      ].join(" ")}
+      className="mt-1 text-xs text-fg-muted"
       // 给端到端冒烟测试一个稳定 hook
       data-testid="execution-timeline"
     >
-      {/* Header — 始终可点, 控制 expanded */}
+      {/* Header — 始终可点, 控制 expanded。无背景：hover 只做极淡的文字提亮，
+          不出现明显色块（MiniMax 的思考行就是一行纯文字 + 图标）。 */}
       <button
         type="button"
         onClick={toggle}
         aria-expanded={expanded}
-        className="w-full px-2.5 py-1.5 flex items-center gap-1.5 hover:bg-bg-sunken transition-colors text-left"
+        className="max-w-full px-0 py-0.5 flex items-center gap-1.5 text-left text-fg-subtle hover:text-fg-muted transition-colors"
       >
         {expanded ? (
           <ChevronDownIcon className="w-3.5 h-3.5 shrink-0" />
@@ -240,7 +249,7 @@ export function ExecutionTimeline({
           <ChevronRightIcon className="w-3.5 h-3.5 shrink-0" />
         )}
         <BrainIcon className="w-3.5 h-3.5 shrink-0" />
-        <span className="font-medium">{summary}</span>
+        <span className="truncate">{summary}</span>
         {/* ★ [T-175] 明细在拉 ⇒ header 上给个提示（别让用户以为点了没反应）。 */}
         {loading ? <span className="opacity-70">（加载中…）</span> : null}
       </button>
@@ -250,7 +259,7 @@ export function ExecutionTimeline({
             也不让隐藏的思考正文参与布局/重排（长会话里每条消息都带几 KB thinking）。
           ★ [T-175] 明细还没拉到（loading）⇒ 先给个占位，别渲染空的折叠区。 */}
       {expanded && loading ? (
-        <div className="border-t border-border/60 px-2.5 py-1.5 text-xs opacity-70">
+        <div className="ml-4 pl-2 py-1 text-xs opacity-70">
           正在加载思考与工具明细…
         </div>
       ) : expanded ? (
@@ -258,8 +267,9 @@ export function ExecutionTimeline({
         //   `detailMaxHeight: 208`）：长 thinking / 几十个工具步骤不再把整条消息撑到几千像素，
         //   滚动时也不必为超长内容反复布局。⚠️ 只限**容器高度**，phases 语义与
         //   服务端权威 thinkingCount 的用法都不变。
+        // ★ [PC-20261207-06] 不再加整卡 `border-t`；用左侧细竖线 + 缩进体现层级。
         <div
-          className="border-t border-border/60 divide-y divide-border/40 overflow-y-auto"
+          className="ml-1.5 pl-2.5 border-l border-border/40 divide-y divide-border/30 overflow-y-auto"
           style={{ maxHeight: 208 }}
         >
           {rendered.map((p, idx) => {
