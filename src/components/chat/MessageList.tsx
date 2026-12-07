@@ -43,6 +43,13 @@ import {
   type ReactNode,
 } from "react";
 import { MessageBubble } from "./MessageBubble";
+// ★ [PC-20261207-05 · 阶段 5] 全页面唯一的时间心跳（替代每个气泡各开一个 setInterval）。
+import { ChatClockProvider } from "./ChatClock";
+// ★ [PC-20261207-05 · 阶段 5] 长帧自观测（rAF 采样，仅本地内存统计）。
+import {
+  createLongFrameObserver,
+  DEFAULT_BUCKET,
+} from "../../lib/perf/long-frame";
 import type { RichEvent } from "./RichEventBubble";
 import type { MessageAction } from "./MessageMenu";
 import type { CallTreeNode } from "./CallTreeCard";
@@ -278,6 +285,20 @@ export function MessageList({
   const [pinning, setPinning] = useState(false);
   /** 上一次的 chatId —— 判「换会话」。 */
   const prevChatIdRef = useRef<string | null>(null);
+
+  // ★ [PC-20261207-05 · 阶段 5] 长帧自观测：按会话分桶，挂载期自建实例（互不影响）。
+  //   - 观察器自身用 rAF 采样（不额外开定时器）；
+  //   - 统计只进内存，调试时用 `getLongFrameStats()` 读；不做网络上报。
+  const longFrameRef = useRef<ReturnType<typeof createLongFrameObserver> | null>(null);
+  useEffect(() => {
+    const obs = createLongFrameObserver({ thresholdMs: 50, sampleRate: 10 });
+    longFrameRef.current = obs;
+    obs.start(chatId ?? DEFAULT_BUCKET);
+    return () => {
+      obs.stop();
+      longFrameRef.current = null;
+    };
+  }, [chatId]);
 
   // 换会话 ⇒ 高度缓存作废（不同会话的行高毫无关系）+ 开始钉底。
   useLayoutEffect(() => {
@@ -563,6 +584,9 @@ export function MessageList({
   );
 
   return (
+    // ★ [PC-20261207-05 · 阶段 5] 全局**一个**时间心跳：只有真有流式行时才 tick，
+    //   气泡通过 `useChatNow()` 消费，不再各自开 `setInterval`。
+    <ChatClockProvider running={!!streamingAssistantId}>
     <div className="relative h-full">
       <div
         ref={scrollerRef}
@@ -620,5 +644,6 @@ export function MessageList({
         </div>
       </div>
     </div>
+    </ChatClockProvider>
   );
 }

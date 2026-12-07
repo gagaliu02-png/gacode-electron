@@ -38,6 +38,8 @@
 import { memo, useEffect, useState, type ReactNode } from "react";
 import { formatDistanceToNow } from "date-fns";
 import { zhCN } from "date-fns/locale";
+// ★ [PC-20261207-05 · 阶段 5] 秒表时间改由父层统一心跳下发（全局 1 个定时器）。
+import { useChatNow } from "./ChatClock";
 import { Markdown } from "../../lib/markdown";
 import { type RichEvent } from "./RichEventBubble";
 import { MessageMenu, type MessageAction } from "./MessageMenu";
@@ -570,14 +572,20 @@ function AssistantBubble({
   // ★ R2-web (T-15): 耗时**优先**用服务端帧里的 `elapsedMs` (四要素之一, 权威值);
   //   本地时钟 (startedAt + now) 只作**兜底** —— 老服务端没有这个字段。
   // ⚠️ hook 必须挂在任何 early return 之前 (下面 recalled / 空内容会 return)。
+  //
+  // ★ [PC-20261207-05 · 阶段 5] **单定时器**：原先每个气泡各开一个
+  //   `setInterval(…, 1000)` ⇒ 长会话里 N 条气泡 = N 个定时器 + N 次重渲染。
+  //   现在时间由**父层** `ChatClockProvider` 统一 tick 并下发（`useChatNow`），
+  //   气泡只消费、不再自建定时器。
+  //   无 provider（单测 / 独立渲染）时 `nowMs === null` ⇒ 秒表停在 `Date.now()`
+  //   这一帧，不再自动推进（旧行为是自建定时器；现在统一由父层负责）。
   const isRunning = !!isStreaming && startedAt != null && finishedAt == null;
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  useEffect(() => {
-    if (!isRunning) return;
-    setNowMs(Date.now());
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [isRunning, startedAt]);
+  // 父层心跳（`ChatClockProvider`）优先；无 provider（单测 / 独立渲染）时用挂载时刻兜底。
+  // ⚠️ 兜底必须在**这里**完成，下面的终点判断保持 `finishedAt ?? (isRunning ? nowMs : null)`
+  //    的原始形状（web 逐字同款，且被 pc-execution-timer 测试当作契约锁着）。
+  const clockFromParent = useChatNow();
+  const [fallbackNowMs] = useState<number>(() => Date.now());
+  const nowMs = clockFromParent ?? fallbackNowMs;
 
   const elapsedSec = (() => {
     // 1) 服务端权威值 —— **优先**
