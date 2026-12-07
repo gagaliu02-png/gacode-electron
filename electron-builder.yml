@@ -130,7 +130,7 @@
 
 appId: com.gaga.gacode
 productName: Gacode
-buildVersion: 1.0.6
+buildVersion: 1.0.7
 copyright: Copyright © 2026 gaga
 
 # ★ [T-122] 出包前现生成图标中间产物（build/icon-{16,32,48,64,128}.png）。
@@ -167,7 +167,10 @@ directories:
   #        （思考限量节流 / 同 id 去重）+ 机器信补 pc_question 第七档与 cron 裸信封
   # 1.0.6: 修「中间态流结束后才自愈」—— 冻结行补 role（身份判据原本恒 null）
   #        + 终态撤除判据从「正文非空」改成「正文到齐」
-  output: release-1.0.6
+  # 1.0.7: 按消息链路契约 v1 改造 —— 流式空框架先行 + 块切分长度桶节流
+  #        + 行 id 稳定化 + 服务端行继承本地 id + 分页预取 + 插入本轮乐观气泡
+  #        + cutRows 暂存不闪空 + 切段不吞 A1 + 启动看门狗 + 迟到帧闸
+  output: release-1.0.7
 
 files:
   - dist/**/*
