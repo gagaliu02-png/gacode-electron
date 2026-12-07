@@ -47,7 +47,9 @@ import { clientCapabilityHeader } from "./client-capabilities";
 // ★ [P2-1/P2-2 · 2026-11-17] 服务端「消息去向」+「会话级 ack」的**唯一判据**。
 import {
   readUserMessageProcessed,
+  readUserRowCreated,
   type UserMessageProcessedEvent,
+  type UserRowCreatedEvent,
 } from "./session-events";
 // ★ [P2-4′ · 2026-11-17] 看门狗的**分级 + 休眠抑制**（判据在 `lib/sse-reconnect.ts`）。
 import { createSseWatchdog } from "./sse-reconnect";
@@ -88,6 +90,14 @@ export interface PersistentSubscribeOptions {
    *   ⇒ **必须在归一之前读**（见下面 `onData`）。
    */
   onUserMessageProcessed?: (ev: UserMessageProcessedEvent) => void;
+  /**
+   * ★ [PC-阶段4 · 2026-12-07] **新轮 user 行刚落库**（服务端 `user_row_created`）。
+   *
+   *   端侧按 `clientMsgId` 与乐观行做 upsert（原地顶替，不删不插）。
+   *   ⚠️ 老服务端不发 ⇒ 回调不触发 ⇒ 走现有 history 认亲兜底，行为不变。
+   *   ⚠️ 与 ack 一样**必须在归一之前读**（它不是富事件）。
+   */
+  onUserRowCreated?: (ev: UserRowCreatedEvent) => void;
 }
 
 export interface UsePersistentSubscribeResult {
@@ -282,6 +292,16 @@ export function usePersistentSubscribe(): UsePersistentSubscribeResult {
                 //   `user_message_processed` 不是富事件 ⇒ 归一层的「未知 type 跳过」
                 //   会把它**丢掉** ⇒ 读晚了就永远收不到。
                 //   这一帧**只有** ack（没有 content / done）⇒ 消费掉，不喂渲染层。
+                // ★ [PC-阶段4 · 2026-12-07] user 行落库 —— 同样**必须在归一之前读**。
+                const created = readUserRowCreated(payload);
+                if (created) {
+                  try {
+                    opts.onUserRowCreated?.(created);
+                  } catch (err) {
+                    console.warn("[订正32] onUserRowCreated 抛异常 (忽略)", err);
+                  }
+                  return;
+                }
                 const ack = readUserMessageProcessed(payload);
                 if (ack) {
                   try {

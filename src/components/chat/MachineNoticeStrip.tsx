@@ -9,7 +9,7 @@
  *     Claude Code 的协作信息 XXX，这个渲染气泡需要根据不同来源进行渲染。」
  *
  *   ⇒ 服务端 T-287 起在 user 行 metadata 里写两个新键：
- *       · `notice_kind`  —— 机器可读的来源分类（六档枚举）
+ *       · `notice_kind`  —— 机器可读的来源分类（七档枚举，含 T-300 的 `pc_question`）
  *       · `notice_label` —— 服务端写好的中文抬头
  *   ⇒ 端侧**只按 kind 选图标 / 配色**，**按 label 原样显示抬头**。
  *
@@ -44,7 +44,13 @@
 
 import { useState } from "react";
 import { BoltIcon, ClockIcon, RobotIcon } from "../ui/Glyphs";
-import { ICON_CLOCK, ICON_ROBOT, NOTICE_KIND_MY_CODY, planNotice } from "../../lib/machine-notice";
+import {
+  ICON_CLOCK,
+  ICON_ROBOT,
+  NOTICE_KIND_MY_CODY,
+  NOTICE_KIND_OTHER_CODY_SESSION,
+  planNotice,
+} from "../../lib/machine-notice";
 
 /**
  * MachineNoticeStrip —— 一条系统注记（机器回报信）的渲染条。
@@ -87,22 +93,26 @@ export function MachineNoticeStrip({
   // ★ **配色**按来源分类（契约 §3 配色表）：
   //   · `my_cody`            ⇒ **品牌橙**（自己的 Cody，认得出是自己人）
   //   · `other_cody_session` ⇒ **紫灰**（别的 Cody 会话 —— 跟「我的」区分开）
-  //   · 其余                 ⇒ 蓝灰/弱化（次文字色）
+  //   · 其余（含 `pc_question`）⇒ 蓝灰/弱化（次文字色）
   //
   // ⚠️ 紫灰用既有的 `cron` token（`#a78bfa`，web `globals.css:81` 同款）——
   //   ⛔ 不新增 tailwind token（PC AGENTS.md 红线：不动 package.json / 配置）。
+  //
+  // ★ [PC-20261207-09 · T-300] **判据必须按 kind 精确匹配，不能按 iconKind 分桶**：
+  //   `pc_question` 的图标也是 🤖（跟 Cody 系一致），但它**不是 Cody 说的话** ——
+  //   按 iconKind 分桶会让它继承紫灰 ⇒ 用户以为「另一个 Cody 会话来信了」。
   const accentClass =
-    plan.iconKind === ICON_ROBOT
-      ? noticeKind === NOTICE_KIND_MY_CODY
-        ? "text-brand" // 我的 Cody ⇒ 品牌橙
-        : "text-cron" // 另一个 Cody 会话 ⇒ 紫灰
-      : "text-fg-muted"; // 其余 ⇒ 弱化（蓝灰）
+    noticeKind === NOTICE_KIND_MY_CODY
+      ? "text-brand" // 我的 Cody ⇒ 品牌橙
+      : noticeKind === NOTICE_KIND_OTHER_CODY_SESSION
+        ? "text-cron" // 另一个 Cody 会话 ⇒ 紫灰
+        : "text-fg-muted"; // 其余（claude_code / background_task / cron / machine_event / pc_question）⇒ 弱化（蓝灰）
   const bodyClass =
-    plan.iconKind === ICON_ROBOT
-      ? noticeKind === NOTICE_KIND_MY_CODY
-        ? "text-brand/80"
-        : "text-cron/80"
-      : "text-fg-muted/85";
+    noticeKind === NOTICE_KIND_MY_CODY
+      ? "text-brand/80"
+      : noticeKind === NOTICE_KIND_OTHER_CODY_SESSION
+        ? "text-cron/80"
+        : "text-fg-muted/85";
 
   return (
     <div className="flex flex-col items-center">

@@ -48,7 +48,9 @@ test('T299-1 · ★ ExecutionTimeline 里不许有「hook 在 early return 之�
   const file = path.join(REPO, 'src/components/chat/ExecutionTimeline.tsx');
   const src = fs.readFileSync(file, 'utf8');
   const { hooks, returns } = analyze(src);
-  assert.ok(hooks.length >= 4, `★ 应该能认出 4 个 hook（实际 ${hooks.length}）`);
+  // ★ [PC-20261207-07] 折叠态的计数 memo 随「标题改成执行时间」删掉后是 3 个 hook
+  //   （2×useState + 1×useMemo）；这个下限只是「分析器认得出 hook」的 sanity check。
+  assert.ok(hooks.length >= 3, `★ 应该能认出至少 3 个 hook（实际 ${hooks.length}）`);
   assert.ok(returns.length >= 1, '★ 应该能认出 early return（没有的话这条测试失效）');
 
   const firstReturn = Math.min(...returns);

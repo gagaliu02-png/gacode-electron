@@ -201,8 +201,9 @@ test("T-175-D1 兜底分支（有 richEvents 无 phases）也走折叠区", () =
 test("T-175-D2 折叠态不重算 renderPhases（省掉每帧几十 KB 字符串拼接）", () => {
   const code = clean(TIMELINE);
   assert.ok(
-    code.includes("lightweightCount"),
-    "折叠态必须有轻量计数路径",
+    !/lightweightCount|fallbackCount/.test(code),
+    "★ [PC-20261207-07] 折叠态的标题改成了执行时间（对齐 MiniMax）⇒ 端侧兜底计数没有调用方、已删；" +
+      "计数回潮说明标题又被改回「思考 N 次」了",
   );
   assert.ok(
     /expanded \? phases : null/.test(code),

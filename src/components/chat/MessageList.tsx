@@ -35,6 +35,7 @@
  */
 import {
   useEffect,
+  useCallback,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -42,6 +43,13 @@ import {
   type ReactNode,
 } from "react";
 import { MessageBubble } from "./MessageBubble";
+// ★ [PC-20261207-05 · 阶段 5] 全页面唯一的时间心跳（替代每个气泡各开一个 setInterval）。
+import { ChatClockProvider } from "./ChatClock";
+// ★ [PC-20261207-05 · 阶段 5] 长帧自观测（rAF 采样，仅本地内存统计）。
+import {
+  createLongFrameObserver,
+  DEFAULT_BUCKET,
+} from "../../lib/perf/long-frame";
 import type { RichEvent } from "./RichEventBubble";
 import type { MessageAction } from "./MessageMenu";
 import type { CallTreeNode } from "./CallTreeCard";
@@ -110,8 +118,8 @@ export interface ChatMessageModel {
    * ★ [T-288 · 2026-12-01] **机器信来源分类**（服务端 T-287 起写进 metadata）。
    *
    *   null = 老消息（服务端没写这个键）⇒ 渲染走原有兜底，**逐字不变**。
-   *   六档：`claude_code` / `background_task` / `my_cody` /
-   *   `other_cody_session` / `cron` / `machine_event`（降级档）。
+   *   七档：`claude_code` / `background_task` / `my_cody` /
+   *   `other_cody_session` / `cron` / `machine_event`（降级档）/ `pc_question`（T-300）。
    *   判据见 `src/lib/machine-notice.ts`。
    */
   noticeKind?: string | null;
@@ -278,11 +286,26 @@ export function MessageList({
   /** 上一次的 chatId —— 判「换会话」。 */
   const prevChatIdRef = useRef<string | null>(null);
 
+  // ★ [PC-20261207-05 · 阶段 5] 长帧自观测：按会话分桶，挂载期自建实例（互不影响）。
+  //   - 观察器自身用 rAF 采样（不额外开定时器）；
+  //   - 统计只进内存，调试时用 `getLongFrameStats()` 读；不做网络上报。
+  const longFrameRef = useRef<ReturnType<typeof createLongFrameObserver> | null>(null);
+  useEffect(() => {
+    const obs = createLongFrameObserver({ thresholdMs: 50, sampleRate: 10 });
+    longFrameRef.current = obs;
+    obs.start(chatId ?? DEFAULT_BUCKET);
+    return () => {
+      obs.stop();
+      longFrameRef.current = null;
+    };
+  }, [chatId]);
+
   // 换会话 ⇒ 高度缓存作废（不同会话的行高毫无关系）+ 开始钉底。
   useLayoutEffect(() => {
     if (prevChatIdRef.current === chatId) return;
     prevChatIdRef.current = chatId;
     heightsRef.current.clear();
+    actionHandlersRef.current.clear();
     // 有消息才值得钉；空会话不必。
     if (messages.length > 0) setPinning(true);
   }, [chatId, messages.length]);
@@ -340,13 +363,17 @@ export function MessageList({
   }, []);
 
   // 自动滚到底 — 在 messages 改变时
-  // 对齐 web MessageList.tsx:55-57 — `scrollIntoView({ behavior: "smooth" })`.
-  // PC 的 autoFollow (用户上滚 80px 阈值停自动滚) 是 PC 增强 → 保留不动.
-  // ★ [T-175] 钉底期间**不**走这条（上面那个 pin effect 已经瞬时钉好了）——
-  //   否则 smooth 动画会把刚钉好的位置又拽走。
+  // ★ [PC-P0 · 2026-12-07] 去掉每帧 `scrollIntoView({behavior:"smooth"})`：
+  //   流式期间 messages 每帧都变，smooth 动画每次都触发布局/合成 ⇒ 长会话卡顿。
+  //   钉底 effect 已用 rAF 瞬时钉到底，这里改成 auto + 100ms 节流兜底即可。
+  // PC 的 autoFollow (用户上滚 80px 阈值停自动滚) 保留不动.
+  const autoScrollThrottleRef = useRef(0);
   useLayoutEffect(() => {
     if (!autoFollow || pinning) return;
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    const now = Date.now();
+    if (now - autoScrollThrottleRef.current < 100) return;
+    autoScrollThrottleRef.current = now;
+    bottomRef.current?.scrollIntoView({ behavior: "auto", block: "end" });
   }, [messages, autoFollow, pinning]);
 
   // 用户滚动 → 判断是否处于"主动向上"  (阈值 80px)
@@ -463,7 +490,35 @@ export function MessageList({
     previousScrollHeight,
   ]);
 
-  /** 单条消息卡片 —— 抽出来是为了给每个 DOM 节点挂 `data-msg-id` 供测量用。 */
+  /** 单条消息卡片 —— 抽出来是为了给每个 DOM 节点挂 `data-msg-id` 供测量用。
+   *  ★ [PC-P0] 稳定 id 回调：同一条消息每次拿到同一个函数引用
+   *  ⇒ MessageBubble 的 React.memo 才能挡住「流式期间历史气泡跟着重渲染」。
+   *  按 id 缓存（Map 里存 {fn, msg}），fn 恒定、msg 每次渲染更新成最新对象，
+   *  回调本体走 `onMessageActionRef` 读最新值 ⇒ onMessageAction 换了也不会留下陈旧闭包。 */
+  const onMessageActionRef = useRef(onMessageAction);
+  onMessageActionRef.current = onMessageAction;
+  const actionHandlersRef = useRef(
+    new Map<
+      string,
+      { fn: (a: MessageAction, ok: boolean) => void; msg: ChatMessageModel }
+    >(),
+  );
+  const makeActionHandler = useCallback((m: ChatMessageModel) => {
+    const map = actionHandlersRef.current;
+    let entry = map.get(m.id);
+    if (!entry) {
+      const created = {
+        msg: m,
+        fn: (action: MessageAction, ok: boolean) =>
+          onMessageActionRef.current?.(created.msg, action, ok),
+      };
+      map.set(m.id, created);
+      entry = created;
+    } else {
+      entry.msg = m;
+    }
+    return entry.fn;
+  }, []);
   const renderBubble = (m: ChatMessageModel): ReactNode => (
     <div data-msg-id={m.id} key={m.id}>
       <MessageBubble
@@ -518,11 +573,7 @@ export function MessageList({
         finishedAt={m.finishedAt}
         // ★ RC-5: 「未收到服务端回复」标注 (安卓同款 `stalled`)。
         stalled={m.stalled}
-        onAction={
-          onMessageAction
-            ? (action, ok) => onMessageAction(m, action, ok)
-            : undefined
-        }
+        onAction={onMessageAction ? makeActionHandler(m) : undefined}
       />
     </div>
   );
@@ -533,6 +584,9 @@ export function MessageList({
   );
 
   return (
+    // ★ [PC-20261207-05 · 阶段 5] 全局**一个**时间心跳：只有真有流式行时才 tick，
+    //   气泡通过 `useChatNow()` 消费，不再各自开 `setInterval`。
+    <ChatClockProvider running={!!streamingAssistantId}>
     <div className="relative h-full">
       <div
         ref={scrollerRef}
@@ -590,5 +644,6 @@ export function MessageList({
         </div>
       </div>
     </div>
+    </ChatClockProvider>
   );
 }

@@ -16,7 +16,7 @@
 //   ⇒ 端侧只看到一个值 ⇒ 只能全渲染成「Claude Code」。
 //
 //   ⇒ 服务端 T-287 起在 user 行 metadata 里写**两个新键**：
-//       · `notice_kind`  —— 机器可读的来源分类（六档枚举）
+//       · `notice_kind`  —— 机器可读的来源分类（七档枚举）
 //       · `notice_label` —— 服务端写好的中文抬头
 //   ⇒ 端侧**只按 kind 选图标 / 配色**，**按 label 原样显示抬头**。
 //
@@ -43,7 +43,11 @@ export const METADATA_NOTICE_LABEL_KEY = "notice_label";
 export const METADATA_CARD_REF_KEY = "card_ref";
 
 // -------------------------------------------------------------------------
-// 六档来源分类（**跨端协议** —— 与服务端 `NOTICE_KIND` 逐字一致，改名即破坏兼容）
+// 七档来源分类（**跨端协议** —— 与服务端 `NOTICE_KIND` 逐字一致，改名即破坏兼容）
+//
+// ⚠️ [PC-20261207-09] 本来是**六档**，服务端 T-300 加了第七档 `pc_question`，
+//   安卓同步加了，PC **漏了** ⇒ 这一档被 `readNoticeKind` 的「不认识就降级」判成
+//   `machine_event` ⇒ 电脑端代点的选择题在 PC 上显示成「系统事件」+ ⚡ 图标。
 // -------------------------------------------------------------------------
 
 /** PC 上的 Claude Code 自报。 */
@@ -58,6 +62,16 @@ export const NOTICE_KIND_OTHER_CODY_SESSION = "other_cody_session";
 export const NOTICE_KIND_CRON = "cron";
 /** 认不出来源的机器事件（**降级档**，不猜）。 */
 export const NOTICE_KIND_MACHINE_EVENT = "machine_event";
+/**
+ * ★ [T-300] **电脑端代点的选择题**（Claude Code 弹 AskUserQuestion 卡片 → 桥转给 Cody）。
+ *
+ * ⚠️ 枚举值是**跨端协议** —— 与服务端 `machine-notice.js::NOTICE_KIND`、
+ *   安卓 `SystemNoteRules.NOTICE_KIND_PC_QUESTION` 逐字一致。
+ *
+ * ⚠️ 它跟 `my_cody` 是**两回事**：`my_cody` 是 Cody 自己说的话，这里只是「电脑端在等用户点」。
+ *   ⇒ 图标用机器人（跟 Cody 系一致），但**不给品牌橙**（配色只在 `my_cody` 时才橙）。
+ */
+export const NOTICE_KIND_PC_QUESTION = "pc_question";
 
 /** 全部合法的来源分类（**枚举**，不是开放集合）。 */
 export const NOTICE_KINDS: ReadonlySet<string> = new Set([
@@ -67,6 +81,7 @@ export const NOTICE_KINDS: ReadonlySet<string> = new Set([
   NOTICE_KIND_OTHER_CODY_SESSION,
   NOTICE_KIND_CRON,
   NOTICE_KIND_MACHINE_EVENT,
+  NOTICE_KIND_PC_QUESTION,
 ]);
 
 // -------------------------------------------------------------------------
@@ -79,7 +94,6 @@ export const ICON_BOLT = "bolt";
 export const ICON_ROBOT = "robot";
 /** ⏰ 定时任务（cron）。 */
 export const ICON_CLOCK = "clock";
-
 // -------------------------------------------------------------------------
 // 裸机器信封（老消息的兜底判据）—— 与安卓 `SystemNoteRules` 同口径
 // -------------------------------------------------------------------------
@@ -90,12 +104,21 @@ export const MACHINE_SOURCE_WORK_UNIT_RESULT = "work_unit_result";
 export const MACHINE_SOURCE_AGENT_MESSAGE = "agent_message";
 /** metadata.source = Claude Code 自报。 */
 export const MACHINE_SOURCE_CLAUDE_CODE = "claude_code";
+/**
+ * ★ [PC-20261207-09] metadata.source = 定时任务（服务端 `cronRef` 分支写 `source: 'cron'`）。
+ *
+ * ⚠️ 安卓 `SystemNoteRules.MACHINE_SOURCES` **一直有这个值**，PC 漏了 ⇒
+ *   「只有 `[source=cron]` 一行」的裸信封认不出来 ⇒ 抬头退化成整段正文。
+ *   （`isSystemNoticeMetadata` 那条判据里本来就有 `cron` ⇒ 两条判据口径不一致。）
+ */
+export const MACHINE_SOURCE_CRON = "cron";
 
 /** 全部机器来源值（信封里 `source=` 命中其一即认为是机器信）。 */
 export const MACHINE_SOURCE_VALUES: ReadonlySet<string> = new Set([
   MACHINE_SOURCE_WORK_UNIT_RESULT,
   MACHINE_SOURCE_AGENT_MESSAGE,
   MACHINE_SOURCE_CLAUDE_CODE,
+  MACHINE_SOURCE_CRON,
 ]);
 
 /** 信封里的 `senderRole` = 外部 agent。 */
@@ -223,7 +246,7 @@ export function readMetadataObject(metadata: unknown): Record<string, unknown> |
  *
  * @returns
  *   · `null` = 老消息（服务端没写这个键）⇒ 端侧走原有兜底逻辑（**不突变**）；
- *   · 六档之一 = 服务端给的权威分类；
+ *   · 七档之一 = 服务端给的权威分类；
  *   · 其它任意值 ⇒ **`machine_event`**（降级，**不猜**成 claude_code）。
  */
 export function readNoticeKind(metadata: unknown): string | null {
@@ -368,6 +391,11 @@ export function iconKindFor(noticeKind: string | null | undefined): string {
       return ICON_ROBOT;
     case NOTICE_KIND_CRON:
       return ICON_CLOCK;
+    // ★ [PC-20261207-09 · T-300] 电脑端代点的选择题 —— 🤖 机器人（跟 Cody 系一致），
+    //   但**不是**品牌橙：它不是 Cody 自己说的话，是电脑端转来的题。
+    //   配色在渲染层按 kind 判（只有 my_cody 才橙），这里只管图标。
+    case NOTICE_KIND_PC_QUESTION:
+      return ICON_ROBOT;
     default:
       return ICON_BOLT;
   }

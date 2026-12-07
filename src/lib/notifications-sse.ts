@@ -465,6 +465,13 @@ export function NotificationSSEBridge({
 
       // ② 应用内 toast —— 立刻可见, 不依赖 Windows 通知栏
       //    受「启用通知」+「应用内提示」两个开关约束
+      //
+      // ★ [2026-12-07 用户拍板 A] 默认**不再**弹居中 toast：
+      //   用户在电脑前看着界面时，屏幕正中弹一张卡片是打扰；真有需要提醒的消息
+      //   由 ③ 的 Windows 原生横幅兜底（那条**保留**，用户明确要求保留）。
+      //   ⇒ `DEFAULT_NOTIFICATION_PREFS.inAppEnabled` 已改为 false。
+      //   ⚠️ 这里仍保留开关判断（不是删代码）：用户在设置里手动打开「应用内提示」
+      //     仍应生效；关的是**默认值**，不是能力本身。
       if (prefs.enabled && prefs.inAppEnabled) {
         toast({
           message: `${n.title || pres.label}${body ? ` — ${body}` : ""}`,

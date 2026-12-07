@@ -69,12 +69,13 @@
 
 import * as React from "react";
 import {
-  parseMarkdown,
+  parseMarkdownIncremental,
   type MdAlign,
   type MdBlock,
   type MdCodeBlock,
   type MdHeadingLine,
   type MdImageBlock,
+  type MdIncrementalCache,
   type MdInline,
   type MdLine,
   type MdListItem,
@@ -687,7 +688,26 @@ function renderBlock(block: MdBlock, onImageClick?: (url: string) => void): Reac
  *
  * 根容器 `.md-root` 的视觉参数（字号 / 块间距）由 CSS 决定，
  * 详见 `src/styles/globals.css` 末尾的「M2 · Markdown 自研渲染层」段。
+ *
+ * ★ [PC-P0 · 2026-12-07] 每个块外面套一层 **memo 化的 `MdBlockView`**：
+ *   块对象由解析层保证「没变就是同一个引用」（见 parser 的块级记忆化与增量解析），
+ *   所以流式时只有正在增长的那个文本块会重渲染，前面的块整段跳过。
+ *   块在数组里的位置变化由外层的 `key={i}` 兜住（位置变了就按新 key 重新挂载，
+ *   不会把旧位置的 memo 结果错配到新内容上）。
  */
+const MdBlockView = React.memo(
+  function MdBlockView({
+    block,
+    onImageClick,
+  }: {
+    block: MdBlock;
+    onImageClick?: (url: string) => void;
+  }) {
+    return <>{renderBlock(block, onImageClick)}</>;
+  },
+  (a, b) => a.block === b.block && a.onImageClick === b.onImageClick,
+);
+
 export function MdRenderer({
   blocks,
   size = "chat",
@@ -698,7 +718,9 @@ export function MdRenderer({
   return (
     <div className={joinClass("md-root", `md-root-${size}`, className)}>
       {list.map((block, i) => (
-        <React.Fragment key={i}>{renderBlock(block, onImageClick)}</React.Fragment>
+        <React.Fragment key={i}>
+          <MdBlockView block={block} onImageClick={onImageClick} />
+        </React.Fragment>
       ))}
     </div>
   );
@@ -709,6 +731,11 @@ export function MdRenderer({
  *
  * ⚠️ **流式**：对累积文本重跑本组件即可 —— 半截表格先返回 `text` 块（表格行当普通文本），
  * 分隔行到齐后同一次渲染返回 `table` 块（安卓的流式约束，见规格 §4.1）。
+ *
+ * ★ [PC-P0 · 2026-12-07] 流式改走增量解析（`parseMarkdownIncremental`）：
+ *   新增尾部才重新切块、前缀块按引用复用，配合 `MdBlockView` 的 memo，
+ *   每帧成本只与「新增的尾部」成正比。缓存挂在组件实例的 ref 上（不动用共享全局状态）。
+ *   非流式（历史消息）第一次渲染走全量，之后文本不变 ⇒ 直接命中缓存。
  */
 export function MdMarkdown({
   text,
@@ -717,9 +744,15 @@ export function MdMarkdown({
   className,
   onImageClick,
 }: MdMarkdownProps): React.ReactElement {
+  const src = text ?? "";
+  const cacheRef = React.useRef<MdIncrementalCache | null>(null);
   const blocks = React.useMemo(
-    () => parseMarkdown(text ?? "", { cutCodeBlocks }),
-    [text, cutCodeBlocks],
+    () => {
+      const result = parseMarkdownIncremental(src, { cutCodeBlocks }, cacheRef.current);
+      cacheRef.current = result.cache;
+      return result.blocks;
+    },
+    [src, cutCodeBlocks],
   );
   return (
     <MdRenderer

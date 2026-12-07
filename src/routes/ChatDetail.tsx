@@ -90,6 +90,7 @@ import {
   autoTitleSession,
   createLibraryItem,
   getStreamState,
+  getMessageByClientMsgId,
   submitApprovalDecisionOutcome,
   type ApprovalAction,
   type ChatMessage,
@@ -144,7 +145,10 @@ import { readP2Flags, resolveStopIntent } from "../lib/p2-features";
 // ★ [T-044] 渲染层诊断日志（落盘）.
 import { diagLog } from "../lib/diag";
 // ★ [P2-2 · 2026-11-17] 会话级 ack（「那条排队消息已被处理」）的形状。
-import type { UserMessageProcessedEvent } from "../lib/session-events";
+import type {
+  UserMessageProcessedEvent,
+  UserRowCreatedEvent,
+} from "../lib/session-events";
 import {
   uploadAttachment,
   deriveUploadMode,
@@ -210,6 +214,16 @@ import {
 //   ⛔ 不写第三份 SSE 帧解析器 —— 复用共享零件 `lib/chat-sse.ts` 的
 //     `parseDeletedDeliverables` (只认顶层字段, 不碰游标)。
 import { parseDeletedDeliverables } from "../lib/chat-sse";
+// ★ [PC-阶段4 · 2026-12-07] **乐观屏身份合并（mergeKey upsert）** ——
+//   「一条消息只有一个身份」的判据只在 `lib/optimistic-merge.ts`（零依赖、可断言）。
+//   ⛔ 别处不许再写第二套「正文相等」的猜法。
+//   注：`mergeContentNoRegress` / `planSettle` / `SETTLE_TIMEOUT_MS` 是纯函数与单测契约，
+//   本阶段**未接进 ChatDetail**（终态撤行仍走既有 T-114/T-138 认亲+递增重试），
+//   仅为未来收敛保留；此处只 import 实际接线用的 mergeKeyOf，避免死引用。
+import { mergeKeyOf } from "../lib/optimistic-merge";
+// ★ [PC-20261207-08 · P0] **同 id 只留一条** —— 列表身份的最后一道闸（对齐安卓
+//   `MessageMerger.dedupeByIdKeepingRicher`：那边不兜会崩，React 不兜是两条气泡）。
+import { dedupeByIdKeepingRicher } from "../lib/dedupe-by-id";
 // ★ [2026-11-14 · 订正 28 · L-28r] **补充边界** —— 「这里插进来一条补充」。
 //   ⛔ 判据与切法都在零依赖的 `lib/supplement-boundary.ts`（可被断言脚本直接跑）。
 import {
@@ -1155,21 +1169,46 @@ export function ChatDetail() {
   //     `applySupplementBoundary`、`clearLocalRow` 之前都必须调一次，
   //     否则最后一帧正文会留在 rAF 队列里没写入 ref 之外的 state。
   // ══════════════════════════════════════════════════════════════════
+  // ★ [PC-P0 · 2026-12-07] 阶段 2 渲染止损：把 phases / events / turnMeta / waitingFirstFrame
+  //   也纳入同一个 rAF 提交闸门。原先只有 content 走 ref+rAF，reasoning 每帧一次
+  //   setStreamingPhases（长 thinking 109 帧 = 109 次列表重渲染），事件/meta 同理。
+  //   现在所有流式 state 都先写 ref，rAF 里一次提交；终态/错误/取消/补充边界强制 flush。
+  const streamingEventsPending = useRef(false);
+  const streamingPhasesPending = useRef(false);
+  const streamingTurnMetaPending = useRef(false);
+  const waitingFirstFramePending = useRef(false);
   const flushRafRef = useRef<number | null>(null);
-  const flushStreamingContent = useCallback(() => {
+  const flushStreaming = useCallback(() => {
     if (flushRafRef.current != null) {
       cancelAnimationFrame(flushRafRef.current);
       flushRafRef.current = null;
     }
     setStreamingContent(streamingContentRef.current);
+    if (streamingEventsPending.current) {
+      streamingEventsPending.current = false;
+      setStreamingEvents(streamingEventsRef.current.slice());
+    }
+    if (streamingPhasesPending.current) {
+      streamingPhasesPending.current = false;
+      setStreamingPhases(streamingPhasesRef.current.slice());
+    }
+    if (streamingTurnMetaPending.current) {
+      streamingTurnMetaPending.current = false;
+      setStreamingTurnMeta({ ...streamingTurnMetaRef.current });
+    }
+    if (waitingFirstFramePending.current) {
+      waitingFirstFramePending.current = false;
+      setWaitingFirstFrame(false);
+    }
   }, []);
+  const flushStreamingContent = flushStreaming;
   const scheduleStreamingFlush = useCallback(() => {
     if (flushRafRef.current != null) return; // 同一帧只排一次
     flushRafRef.current = requestAnimationFrame(() => {
       flushRafRef.current = null;
-      setStreamingContent(streamingContentRef.current);
+      flushStreaming();
     });
-  }, []);
+  }, [flushStreaming]);
   // 卸载 / 切会话时清掉未提交的 rAF（否则可能把上一会话的正文写进新会话）。
   useEffect(() => () => {
     if (flushRafRef.current != null) cancelAnimationFrame(flushRafRef.current);
@@ -1523,9 +1562,15 @@ export function ChatDetail() {
   useEffect(() => {
     setPendingApprovals(chatId ? loadPendingApprovals(chatId) : []);
     setStreamingAssistantId(null);
+    // ★ [PC-P0] 清流式行时也清 pending 标记（rAF 已在终态/取消/错误帧同步 flush）。
+    streamingContentRef.current = "";
     setStreamingContent("");
     setStreamingEvents([]);
     setStreamingPhases([]);
+    streamingEventsPending.current = false;
+    streamingPhasesPending.current = false;
+    streamingTurnMetaPending.current = false;
+    waitingFirstFramePending.current = false;
     setStreamError(null);
     setWaitingFirstFrame(false);
     setStreamingStalled(false);
@@ -1570,9 +1615,18 @@ export function ChatDetail() {
     setStreamingTiming(null);
     streamingTimingRef.current = null;
     localRowIdRef.current = null;
+    // ★ [PC-P0] 换会话：撤销待提交的 rAF，清掉所有 pending 标记。
+    if (flushRafRef.current != null) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
     streamingContentRef.current = "";
     streamingPhasesRef.current = [];
     streamingEventsRef.current = [];
+    streamingEventsPending.current = false;
+    streamingPhasesPending.current = false;
+    streamingTurnMetaPending.current = false;
+    waitingFirstFramePending.current = false;
     turnTimingRef.current.clear();
     lastTurnTimingRef.current = null;
 
@@ -1604,7 +1658,7 @@ export function ChatDetail() {
   //     ⇒ 提上来后：**判据只有一份**（messages 与 effect 共用）⇒ 不会两处漂移。
 
   // 拼装最终 messages: 历史 + 流式那条占位
-  const { baseWithoutSplitTurn, historyHasSameUser } = useMemo(() => {
+  const { baseWithoutSplitTurn, historyHasSameUser, historyHasSameAssistant } = useMemo(() => {
     // ★ 任务书 P-8 · 旧协议双写去重 (契约 L-14 ~ L-18)。
     //   服务端同一次工具产出可能既推新协议 `file`/`image`, 又推旧协议
     //   `tool_done[file]`/`tool_done[image]` ⇒ 同一张卡片渲两遍。
@@ -1661,22 +1715,31 @@ export function ChatDetail() {
     });
     // ★ [批 G8] 乐观上屏的用户行 —— 服务端那一行到了就自动撤掉临时行.
     //
-    // ★ [T-040 · 2026-11-18] **判据换成 client_msg_id（精确）** ——
-    //   老的「**同内容**」判据是**猜**: 用户问**两遍同一句**时, 服务端先回来的那一行会把
-    //   乐观行**提前撤掉** ⇒ 用户自己那条话在屏幕上「闪一下就没了」, 直到服务端第二行回来.
-    //   ⇒ 有 client_msg_id ⇒ **逐字相等**才是同一条（物理同一条, 不是「看着像」）.
-    //   ⇒ 没有 client_msg_id（老服务端 / 老数据）⇒ **原样落回**老的内容判据（行为不变）.
+    // ★ [T-040 · 2026-11-18] 判据用 `client_msg_id`（精确，物理同一条）。
+    // ★ [PC-阶段4 · 2026-12-07] **判据收进 `mergeKeyOf`**（`lib/optimistic-merge.ts`）：
+    //   补充行 / 用户行 / 助手行三类的身份只有**一处**定义，这里只接线。
+    //   ⇒ 有身份 ⇒ 身份逐字相等才是同一条；⛔ 新数据**不再**用「同内容」猜。
+    //   ⇒ 没有身份（老服务端 / 老数据）⇒ 原样落回老的内容判据（行为不变）。
     const historyHasSameUser =
       !!pendingUserMsg &&
-      baseWithoutSplitTurn.some((m) => {
-        if (m.role !== "user") return false;
-        if (pendingUserMsg.clientMsgId) {
-          return !!m.clientMsgId && m.clientMsgId === pendingUserMsg.clientMsgId;
-        }
-        return m.content === pendingUserMsg.content;
-      });
-    return { baseWithoutSplitTurn, historyHasSameUser };
-  }, [baseMessages, cutRows, deletedDeliverableIds, pendingUserMsg]);
+      (mergeKeyOf(pendingUserMsg) !== null
+        ? baseWithoutSplitTurn.some(
+            (m) => mergeKeyOf(m) === mergeKeyOf(pendingUserMsg),
+          )
+        : baseWithoutSplitTurn.some(
+            (m) => m.role === "user" && m.content === pendingUserMsg.content,
+          ));
+    // ★ [PC-阶段4] 助手侧同款判据：服务端已有同 turnKey 的行 ⇒ 本地流式/冻结行该退休。
+    //   （终态后 `frozenAssistantRow` 的撤除走同一条身份，不再靠「正文非空」的猜测。）
+    const historyHasSameAssistant =
+      !!frozenAssistantRow &&
+      (mergeKeyOf(frozenAssistantRow) !== null
+        ? baseWithoutSplitTurn.some(
+            (m) => mergeKeyOf(m) === mergeKeyOf(frozenAssistantRow),
+          )
+        : false);
+    return { baseWithoutSplitTurn, historyHasSameUser, historyHasSameAssistant };
+  }, [baseMessages, cutRows, deletedDeliverableIds, pendingUserMsg, frozenAssistantRow]);
 
   const messages: ChatMessageModel[] = useMemo(() => {
     // ★ [T-114] 历史基底（去重 + 滤切开段）与认亲判定已提到**组件级**
@@ -1776,7 +1839,19 @@ export function ChatDetail() {
           terminalReason: streamingTurnMeta.terminalReason,
         }
       : frozenAssistantRow;
-    if (!liveRow) return orderByTurnSegment(withCutRows);
+    // ★ [PC-20261207-08 · P0] **列表身份的最后一道闸：同 id 只留一条**。
+    //   对齐安卓 `MessageMerger.dedupeByIdKeepingRicher`（那边不兜会 **崩**：
+    //   Compose LazyColumn 的 key 唯一性是硬约束；React 只警告，但会**渲染两条气泡**）。
+    //
+    //   上面的归并各按各的口径判重（正文 / client_msg_id / turnKey / inbox_id）
+    //   ⇒ 只要两边的口径对不上（正文被归一化过、身份还没回填、Room 快照滞后……），
+    //   同一条就会漏过去。⇒ 这里做一道**与判据无关**的兜底。
+    //
+    //   ⚠️ 位置在**所有**归并 + 排序之后（最后一道）⇒ 只影响 id 重复的行，老行为逐字不变。
+    //   ⚠️ 没有重复时返回**同一引用** ⇒ 上层 memo 不会白失效。
+    const finalize = (rows: ChatMessageModel[]): ChatMessageModel[] =>
+      dedupeByIdKeepingRicher(rows) as ChatMessageModel[];
+    if (!liveRow) return finalize(orderByTurnSegment(withCutRows));
     const streamingMsg: ChatMessageModel = {
       id: liveRow.id,
       role: "assistant",
@@ -1842,13 +1917,15 @@ export function ChatDetail() {
           (sameTurn.phases?.length ?? 0) > (streamingMsg.phases?.length ?? 0)
             ? sameTurn.phases
             : streamingMsg.phases;
-        return orderByTurnSegment([
-          ...withCutRows.filter((m) => m !== sameTurn),
-          streamingMsg,
-        ]);
+        return finalize(
+          orderByTurnSegment([
+            ...withCutRows.filter((m) => m !== sameTurn),
+            streamingMsg,
+          ]),
+        );
       }
     }
-    return orderByTurnSegment([...withCutRows, streamingMsg]);
+    return finalize(orderByTurnSegment([...withCutRows, streamingMsg]));
   }, [
     baseMessages,
     streamingAssistantId,
@@ -2232,11 +2309,20 @@ export function ChatDetail() {
    *   ⇒ 归零之后 arriving 的正文就是**新**气泡的内容（续答）。
    */
   const resetStreamingAccumulation = useCallback(() => {
+    // ★ [PC-P0] 撤销未提交的 rAF：否则下一轮第一段会带着上一轮的 pending 标记提交。
+    if (flushRafRef.current != null) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
     streamingContentRef.current = "";
-    setStreamingContent("");
     streamingEventsRef.current = [];
-    setStreamingEvents([]);
     streamingPhasesRef.current = [];
+    streamingEventsPending.current = false;
+    streamingPhasesPending.current = false;
+    streamingTurnMetaPending.current = false;
+    waitingFirstFramePending.current = false;
+    setStreamingContent("");
+    setStreamingEvents([]);
     setStreamingPhases([]);
   }, []);
 
@@ -2353,8 +2439,9 @@ export function ChatDetail() {
       attachments: PendingAttachment[] | null,
     ) => {
       if (!chatId) return;
-      // waiting first frame → 收到任意 chunk 即结束 typing
-      setWaitingFirstFrame(false);
+      // ★ [PC-P0] waiting first frame → 收到任意 chunk 即结束 typing（rAF 合并提交）。
+      waitingFirstFramePending.current = true;
+      scheduleStreamingFlush();
       // ★ RC-5: 失败帧**不是内容帧** (正文空、无 messageId) ⇒ 单独一条路走,
       //   ⛔ 不许把它当普通帧累积 (它会把空正文当增量, 也会误触发终态分支)。
       if (isResumeFailedFrame(chunk)) {
@@ -2446,7 +2533,8 @@ export function ChatDetail() {
           Date.now(),
           chunk.thinkingCount
         ) as unknown as ExecutionPhase[];
-        setStreamingPhases(streamingPhasesRef.current);
+        streamingPhasesPending.current = true;
+        scheduleStreamingFlush();
       }
       // ★ 四要素 (服务端权威值) —— 端侧**只渲染不推算** (T-15 / T-16 / T-17)。
       //   服务端给了才覆盖; 没给 (老服务端) ⇒ 保持 null ⇒ 渲染层走本地兜底。
@@ -2477,7 +2565,8 @@ export function ChatDetail() {
             typeof chunk.startedAt === "number" ? chunk.startedAt : cur.startedAt,
         };
         streamingTurnMetaRef.current = next;
-        setStreamingTurnMeta(next);
+        streamingTurnMetaPending.current = true;
+        scheduleStreamingFlush();
       }
       // ★ [2026-11-13] 计时同步 —— 服务端给了 `startedAt` / `elapsedMs` 就用服务端的
       //   （四要素以服务端为权威，契约 订正 12 / T-15）；没给 ⇒ 保持本地时钟兜底。
@@ -2509,13 +2598,14 @@ export function ChatDetail() {
       //     文案在 `content` 里, 所以「撤 partial」= 把累计正文换成这一帧的 content。
       if (chunk.code === OUTPUT_FILTER_HIT_CODE) {
         streamingContentRef.current = chunk.content ?? "";
-        setStreamingContent(streamingContentRef.current);
         const next: StreamingTurnMeta = {
           ...streamingTurnMetaRef.current,
           terminalReason: "filtered",
         };
         streamingTurnMetaRef.current = next;
-        setStreamingTurnMeta(next);
+        streamingTurnMetaPending.current = true;
+        // 天眼帧是终态语义 ⇒ 同步 flush，不能让违规正文留在 rAF 队列里。
+        flushStreamingContent();
       }
       // 阶段 8 chat-id-13/17 — 抽 approval_request / approval_granted /
       //   approval_denied 事件走 ApprovalBanner / store, 不进 message.richEvents
@@ -2538,8 +2628,8 @@ export function ChatDetail() {
         }
         ensureRow();
         streamingEventsRef.current = [...streamingEventsRef.current, ev];
-        setStreamingEvents((prev) => [...prev, ev]);
-        // A2-D4-02 · tool 事件同时进 phases 时间线 (跟 web page.tsx:648-655 同款)
+        streamingEventsPending.current = true;
+        // tool 事件同时进 phases 时间线 (跟 web page.tsx:648-655 同款)
         streamingPhasesRef.current = [
           ...streamingPhasesRef.current,
           {
@@ -2548,7 +2638,8 @@ export function ChatDetail() {
             ts: Date.now(),
           },
         ];
-        setStreamingPhases(streamingPhasesRef.current);
+        streamingPhasesPending.current = true;
+        scheduleStreamingFlush();
       };
       if (chunk.event) dispatch(chunk.event);
       if (chunk.events && chunk.events.length > 0) {
@@ -2768,6 +2859,10 @@ export function ChatDetail() {
       streamingContentRef.current = "";
       streamingPhasesRef.current = [];
       streamingEventsRef.current = [];
+      streamingEventsPending.current = false;
+      streamingPhasesPending.current = false;
+      streamingTurnMetaPending.current = false;
+      waitingFirstFramePending.current = false;
       // ★ [订正 28 · L-28r] 新的一轮 ⇒ 「切开的气泡」整组清掉（那是**上一轮**的）。
       setCutRows([]);
       turnWasSplitRef.current = false;
@@ -3085,6 +3180,8 @@ export function ChatDetail() {
               // ★ [P2-2] 双发 ack（会话级）—— 发起流也是该 session 的 socket
               //   ⇒ 服务端**也**把 ack 帧推给它 ⇒ 这里要消费。
               onUserMessageProcessed: handleUserMessageProcessed,
+              // ★ [PC-阶段4] user 行落库 ⇒ 按 clientMsgId 原地 upsert（老服务端不发 ⇒ 不触发）。
+              onUserRowCreated: handleUserRowCreated,
               // ★ [P2-1] 服务端把这条**排进队列**了（202）⇒ 这一轮压根没起
               //   ⇒ 收掉「等首帧」的流式行（**用户那条乐观气泡留着**）。
               onQueued: (info) => {
@@ -3313,6 +3410,8 @@ export function ChatDetail() {
       // ★ [P2-2] 双发 ack（会话级）—— 常驻订阅**也**会收到（服务端写给该 session
       //   的全部 socket）⇒ 这里消费（发起流那条在 `stream.start` 里）。
       onUserMessageProcessed: handleUserMessageProcessed,
+      // ★ [PC-阶段4] user 行落库 ⇒ 按 clientMsgId 原地 upsert（常驻订阅这条路也会收到）。
+      onUserRowCreated: handleUserRowCreated,
       onChunk: (chunk, _cur) => {
         // ★ [2026-11-16] **认领这一帧的轮次身份**（常驻订阅路径）。
         //
@@ -3559,6 +3658,8 @@ export function ChatDetail() {
               },
               // ★ [P2-2] 双发 ack（会话级）—— 接入流也是该 session 的 socket ⇒ 同样消费。
               onUserMessageProcessed: handleUserMessageProcessed,
+              // ★ [PC-阶段4] user 行落库 ⇒ 按 clientMsgId 原地 upsert（老服务端不发 ⇒ 不触发）。
+              onUserRowCreated: handleUserRowCreated,
             });
           },
         },
@@ -4114,6 +4215,83 @@ export function ChatDetail() {
     },
     [],
   );
+
+  /**
+   * ★ [PC-阶段4 · 2026-12-07] **user 行已落库**（服务端 `user_row_created`）⇒ 原地 upsert。
+   *
+   *   ## 为什么要消费它（这是「先双写后愈合」的根治点）
+   *
+   *     身份服务端早就给了（`client_msg_id` 幂等 + 这个事件精确回传 `serverId`），
+   *     Android 收到就按身份插服务端那一行（无双写）；PC 之前**没有消费点**
+   *     ⇒ 只能终态后整表重拉 history 再猜认亲 ⇒ 猜的窗口里屏幕上是两条。
+   *
+   *   ## 这里做什么（**不新增行**，只做「本地行确认 + 精准刷那一行」）
+   *
+   *     ① 用 `clientMsgId` 找到当前乐观行 ⇒ 标成已认亲（`pendingUserAdopted`）
+   *        ⇒ 它立刻退休，后面的 history 抖动不会再把它加回来；
+   *     ② **按身份精准拉那一行**（`getMessageByClientMsgId`）⇒ 服务端行到手，
+   *        直接作为 base 里的真值出现 ⇒ 不需要「整表重拉 + 等落库」的窗口；
+   *     ③ 拉不到（网络抖 / 老服务端没这接口）⇒ 静默：下面的 history 认亲兜底照常生效。
+   *
+   *   ⚠️ **老服务端不发这个事件** ⇒ 这个回调根本不会触发 ⇒ 老路径逐字不变。
+   */
+  const handleUserRowCreated = useCallback(
+    (ev: UserRowCreatedEvent) => {
+      const cid = (ev?.clientMsgId ?? "").trim();
+      const serverId = (ev?.serverId ?? "").trim();
+      if (!serverId || !chatId) return;
+      // 只有「就是我这条乐观行」才认（别的端发的 / 系统注记行 ⇒ 交给 history）。
+      const mine =
+        !!cid && !!pendingUserMsg?.clientMsgId && pendingUserMsg.clientMsgId === cid;
+      if (!mine) return;
+      // ① 本地行确认 ⇒ 退休（服务端行才是真值）。
+      setPendingUserAdopted(true);
+      // ② 按身份精准拉那一行 ⇒ 真值立刻上屏（不等整表重拉）。
+      void (async () => {
+        try {
+          const row = await getMessageByClientMsgId(chatId, cid);
+          if (!row) return;
+          // 把服务端行**并进** history 缓存（按 id 去重；已有同 id 则替换）。
+          queryClient.setQueryData<{
+            messages: ChatMessage[];
+            nextCursor: string | null;
+            oldestMessageId: string | null;
+          }>(["history", chatId], (prev) => {
+            if (!prev) return prev;
+            const existing = prev.messages ?? [];
+            const idx = existing.findIndex((m) => m.id === row.id);
+            if (idx >= 0) {
+              if (existing[idx] === row) return prev;
+              const next = existing.slice();
+              next[idx] = row;
+              return { ...prev, messages: next };
+            }
+            // 服务端行比乐观行更权威 ⇒ 追加到末尾（乐观行随后退休）。
+            return { ...prev, messages: [...existing, row] };
+          });
+        } catch {
+          /* 静默：history 认亲兜底照常生效（老服务端没这接口也不影响） */
+        }
+      })();
+    },
+    [chatId, pendingUserMsg?.clientMsgId, queryClient],
+  );
+
+  /**
+   * ★ [PC-阶段4] 冻结行的**身份化撤除**（与乐观 user 行同一套判据）。
+   *
+   *   原来靠「服务端同 turnKey 的行正文非空」+ 三次递增重试来猜撤除时机；
+   *   现在只要 `historyHasSameAssistant`（身份逐字相等）成立就撤 —— 早了不撤、
+   *   到了就撤，且保留 T-138 的超时兜底（见终态路径）。
+   */
+  useEffect(() => {
+    if (!historyHasSameAssistant) return;
+    setFrozenAssistantRow((cur) => {
+      if (!cur) return cur;
+      // 只在「同一身份」时撤（不同 turnKey 的冻结行不该被别的轮撤掉）。
+      return mergeKeyOf(cur) === mergeKeyOf(frozenAssistantRow) ? null : cur;
+    });
+  }, [historyHasSameAssistant, frozenAssistantRow]);
 
   /**
    * ★ 「发送」进队列 —— 轮次在跑时，消息**不打断**、**不立即发**（§3.6）。

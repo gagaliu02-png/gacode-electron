@@ -391,6 +391,134 @@ function emptyTextBlock(): MdTextBlock {
 }
 
 // ============================================================================
+// 记忆化基础设施（PC-P0 · 2026-12-07 阶段 3）
+//
+// 流式场景下每一帧都要重跑整段解析；真正的成本在**逐行**的 `classifyLine`
+// （内部 `parseInline` 每个字符位置都跑一次 URL 正则）与整块 AST 的重建。
+// 下面把**纯函数**的结果按输入全文缓存：
+//   · 键 = 输入全文 ⇒ 命中即等价，未命中重算 ⇒ **任何淘汰策略都不改变解析结果**；
+//   · 命中返回**同一个对象引用** ⇒ 渲染层的 memo 比较才能挡住「历史段落跟着流式行重渲染」。
+// 缓存只被当作「加速层」：清空 / 淘汰 / 换机器都只是变慢，不会变错。
+// ============================================================================
+
+/**
+ * 有界记忆化缓存（两代轮换）。
+ *
+ * - 命中 hot 零写入；命中 cold 提升回 hot；hot 溢出时整体降级为 cold
+ *   ⇒ 内存上界 = `2 × max` 条，淘汰的只会是「两代都没人用」的条目。
+ * - `maxKeyLen` 以上的键直接不进缓存（防单条巨型行 / 巨型代码块撑爆内存）。
+ */
+class MdMemo<V> {
+  private hot = new Map<string, V>();
+  private cold = new Map<string, V>();
+  private readonly max: number;
+  private readonly maxKeyLen: number;
+
+  constructor(max: number, maxKeyLen = 4096) {
+    this.max = max;
+    this.maxKeyLen = maxKeyLen;
+  }
+
+  get(key: string): V | undefined {
+    const hit = this.hot.get(key);
+    if (hit !== undefined) return hit;
+    const stale = this.cold.get(key);
+    if (stale !== undefined) {
+      this.set(key, stale);
+      return stale;
+    }
+    return undefined;
+  }
+
+  set(key: string, value: V): void {
+    if (key.length > this.maxKeyLen) return;
+    this.hot.set(key, value);
+    if (this.hot.size > this.max) {
+      this.cold = this.hot;
+      this.hot = new Map<string, V>();
+    }
+  }
+
+  clear(): void {
+    this.hot = new Map<string, V>();
+    this.cold = new Map<string, V>();
+  }
+
+  get size(): number {
+    return this.hot.size + this.cold.size;
+  }
+}
+
+/** 行对象 → 稳定 id（不进对象本身 ⇒ 不影响任何深比较）。 */
+const LINE_IDS = new WeakMap<object, number>();
+let lineIdSeq = 1;
+
+function lineIdOf(line: MdLine): number {
+  let id = LINE_IDS.get(line);
+  if (id === undefined) {
+    id = lineIdSeq++;
+    LINE_IDS.set(line, id);
+  }
+  return id;
+}
+
+/** 行级记忆：`classifyLine(line)` 的结果按行文本缓存。 */
+const LINE_MEMO = new MdMemo<MdLine>(3000);
+/** 围栏代码正文行（chat 形态）：按正文缓存；键可能很长 ⇒ 条数与键长都收紧。 */
+const CODE_LINE_MEMO = new MdMemo<MdLine>(8, 32768);
+/** 段落记忆：键 = 段落内各行的 id 串 ⇒ 同样的行序列拿到同一个段落对象。 */
+const PARA_MEMO = new MdMemo<MdParagraph>(1500);
+/** 表格单元格记忆：键 = 单元格原文。 */
+const CELL_MEMO = new MdMemo<MdTableCell>(2000);
+/** 表格块记忆：键 = (表头, 表体, 分隔行) 的 JSON。 */
+const TABLE_MEMO = new MdMemo<MdTableBlock>(120);
+/** 图片块记忆：键 = 那一行原文（含「不是图片」的负结果）。 */
+const IMAGE_MEMO = new MdMemo<MdImageBlock | null>(200);
+
+/** 水平分隔线块 —— 无状态常量（所有 HR 共享同一个不可变对象）。 */
+const HR_BLOCK: MdHrBlock = { type: "hr" };
+/** 围栏开启行：安卓在开启处补一个空文本行（`MarkdownParser.kt:342`）。 */
+const FENCE_OPEN_LINE: MdTextLine = { kind: "text", inline: [], emEnabled: true };
+
+function memoClassifyLine(line: string): MdLine {
+  const hit = LINE_MEMO.get(line);
+  if (hit !== undefined) return hit;
+  const made = classifyLine(line);
+  LINE_MEMO.set(line, made);
+  return made;
+}
+
+function memoCodeRunLine(raw: string): MdLine {
+  const hit = CODE_LINE_MEMO.get(raw);
+  if (hit !== undefined) return hit;
+  const made: MdTextLine = {
+    kind: "text",
+    inline: [{ type: "codeRun", text: raw, urls: collectCodeUrls(raw) }],
+    emEnabled: true,
+  };
+  CODE_LINE_MEMO.set(raw, made);
+  return made;
+}
+
+function memoParagraph(key: string, lines: MdLine[]): MdParagraph {
+  const hit = PARA_MEMO.get(key);
+  if (hit !== undefined) return hit;
+  const made: MdParagraph = { lines };
+  PARA_MEMO.set(key, made);
+  return made;
+}
+
+/** 仅供测试：清空全部记忆缓存（验证「缓存只影响速度、不影响结果」）。 */
+export function __resetMdMemoForTest(): void {
+  LINE_MEMO.clear();
+  CODE_LINE_MEMO.clear();
+  PARA_MEMO.clear();
+  CELL_MEMO.clear();
+  TABLE_MEMO.clear();
+  IMAGE_MEMO.clear();
+}
+
+// ============================================================================
 // URL 相关 —— 逐条抄安卓
 // ============================================================================
 
@@ -654,8 +782,16 @@ function alignRow(cells: string[], columns: number): string[] {
   return out;
 }
 
+function memoCell(text: string): MdTableCell {
+  const hit = CELL_MEMO.get(text);
+  if (hit !== undefined) return hit;
+  const made: MdTableCell = { text, inline: parseInline(text, true) };
+  CELL_MEMO.set(text, made);
+  return made;
+}
+
 function toCell(text: string): MdTableCell {
-  return { text, inline: parseInline(text, true) };
+  return memoCell(text);
 }
 
 function buildTableBlock(
@@ -663,13 +799,19 @@ function buildTableBlock(
   bodyLines: string[],
   separatorCells: string[],
 ): MdTableBlock {
-  return {
+  // 表格块只取决于这三组输入 ⇒ 按它们的 JSON 记忆化（流式逐行到齐时未变的表格直接复用引用）。
+  const key = JSON.stringify([headerCells, bodyLines, separatorCells]);
+  const hit = TABLE_MEMO.get(key);
+  if (hit !== undefined) return hit;
+  const made: MdTableBlock = {
     type: "table",
     header: headerCells.map(toCell),
     rows: bodyLines.map((l) => alignRow(splitTableCells(l), headerCells.length).map(toCell)),
     alignments: parseAlignments(separatorCells),
     headerAlign: "center",
   };
+  TABLE_MEMO.set(key, made);
+  return made;
 }
 
 /** 表格扫描结果。 */
@@ -770,7 +912,7 @@ export function normalizeImageUrl(raw: string): string | null {
  * 段内的换行保留（列表项的续行不能被拆开）。
  *
  * ⚠️ 这是安卓 UI 层（阅读场景 `MarkdownTextSection`）的入口，**含 trim**。
- * PC 解析层**内部**的段落切分（`unitsToParagraphs`）**不做 trim** ——
+ * PC 解析层**内部**的段落切分（`parseTextLines` 里的空行切段）**不做 trim** ——
  * trim 会把 `  - sub` 变成 `- sub`，安卓「普通列表缩进不识别 / task-list 缩进识别」的
  * 不对称（规格 §3.2 / §3.3）就破了。
  */
@@ -896,43 +1038,9 @@ function classifyLine(line: string): MdLine {
   return { kind: "text", inline: parseInline(line, true), emEnabled: true };
 }
 
-/**
- * 一个文本单元 —— 段落切分的最小单位。
- *
- * - `blank`：**空行** = 段落边界（安卓 `splitParagraphs` 的切点），**本身不产生任何行**；
- * - `line`：一行内容（行级 kind 由 `classifyLine` 判定）。
- */
-type MdTextUnit = { kind: "blank" } | { kind: "line"; line: MdLine };
-
 /** 空行判定 —— **只有真空行**才算段落边界（安卓按 `\n{2,}` 切，`MarkdownParser.kt:897`）。 */
 function isBlankLine(line: string): boolean {
   return line === "" || line === "\r";
-}
-
-/**
- * 行单元 → 段落序列（**空行切段**）。
- *
- * - 空行 = 段落边界：**吃掉空行本身**，只留边界（安卓 `splitParagraphs` 的 trim + 过滤空段）；
- * - 连续空行 = 一个边界（`a\n\n\nb` ⇒ 2 段）；
- * - ⚠️ **不做 trim**：段内行**原样保留**（含前导空白）——
- *   trim 会把 `  - sub` 变成 `- sub` ⇒ 普通列表的「缩进不识别」这条（安卓的不对称，
- *   规格 §3.2 / §3.3）就破了 ⇒ 缩进子项必须保持普通文本行。
- */
-function unitsToParagraphs(units: MdTextUnit[]): MdParagraph[] {
-  const paragraphs: MdParagraph[] = [];
-  let current: MdLine[] = [];
-  for (const u of units) {
-    if (u.kind === "blank") {
-      if (current.length > 0) {
-        paragraphs.push({ lines: current });
-        current = [];
-      }
-      continue;
-    }
-    current.push(u.line);
-  }
-  if (current.length > 0) paragraphs.push({ lines: current });
-  return paragraphs;
 }
 
 /**
@@ -944,10 +1052,27 @@ function unitsToParagraphs(units: MdTextUnit[]): MdParagraph[] {
  *
  * 空行在**行单元层**就被标成 `blank`（段落边界）⇒ 不会被当成内容行，
  * 也不会把围栏内容里的空行误当段落边界（围栏内容进的是 `codeBuf`，不参与切段）。
+ *
+ * ★ [PC-P0 · 2026-12-07] 行与段落走记忆化：未变的行 / 段落拿到**同一个对象引用**
+ *   ⇒ 流式每帧只为新增的尾行付解析成本，渲染层 memo 也能挡住历史段落重渲染。
+ *   行为与原先的「行单元 → 段落」逐字等价（段落 = 空行切出的连续非空行序列）。
  */
 function parseTextLines(text: string): MdTextBlock {
   const lines = text.split("\n");
-  const units: MdTextUnit[] = [];
+  const paragraphs: MdParagraph[] = [];
+  let current: MdLine[] = [];
+  let currentKey = "";
+  const flushParagraph = (): void => {
+    if (current.length === 0) return;
+    paragraphs.push(memoParagraph(currentKey, current));
+    current = [];
+    currentKey = "";
+  };
+  const pushLine = (line: MdLine): void => {
+    current.push(line);
+    const id = String(lineIdOf(line));
+    currentKey = currentKey === "" ? id : currentKey + "," + id;
+  };
   let inCode = false;
   let codeBuf: string[] = [];
 
@@ -955,19 +1080,11 @@ function parseTextLines(text: string): MdTextBlock {
     if (line.trim().startsWith(FENCE_PREFIX)) {
       if (!inCode) {
         // 围栏开启行：安卓在 :342 补了一个 "\n" ⇒ 这里落一个空行（**不是**段落边界）
-        units.push({ kind: "line", line: { kind: "text", inline: [], emEnabled: true } });
+        pushLine(FENCE_OPEN_LINE);
         inCode = true;
         codeBuf = [];
       } else {
-        const raw = codeBuf.join("\n");
-        units.push({
-          kind: "line",
-          line: {
-            kind: "text",
-            inline: [{ type: "codeRun", text: raw, urls: collectCodeUrls(raw) }],
-            emEnabled: true,
-          },
-        });
+        pushLine(memoCodeRunLine(codeBuf.join("\n")));
         inCode = false;
         codeBuf = [];
       }
@@ -979,13 +1096,14 @@ function parseTextLines(text: string): MdTextBlock {
     }
     // 空行 = 段落边界（本身不产生任何行）
     if (isBlankLine(line)) {
-      units.push({ kind: "blank" });
+      flushParagraph();
       continue;
     }
-    units.push({ kind: "line", line: classifyLine(line) });
+    pushLine(memoClassifyLine(line));
   }
   // 未闭合围栏：缓冲区不 flush（安卓同款行为，规格 §9-D3）
-  return { type: "text", paragraphs: unitsToParagraphs(units) };
+  flushParagraph();
+  return { type: "text", paragraphs };
 }
 
 // ============================================================================
@@ -1004,25 +1122,88 @@ function parseImageLine(line: string): MdImageBlock | null {
   return { type: "image", url, alt: alt.length > 0 ? alt : null };
 }
 
+/** 图片行记忆化（含「不是图片」的负结果）—— `parseImageLine` 是纯函数。 */
+function memoImageLine(line: string): MdImageBlock | null {
+  const hit = IMAGE_MEMO.get(line);
+  if (hit !== undefined) return hit;
+  const made = parseImageLine(line);
+  IMAGE_MEMO.set(line, made);
+  return made;
+}
+
+// ---------------------------------------------------------------------------
+// 块区间记录（增量复用的唯一依据）
+// ---------------------------------------------------------------------------
+
+/** 一个块在原文里占的区间 —— 行区间 + 字符区间（`[start, end)`）。 */
+export interface MdBlockRange {
+  /** 该块消耗的起始行下标（含）。 */
+  start: number;
+  /** 该块消耗的结束行下标（不含）。 */
+  end: number;
+  /** 起始行在原文里的起始字符下标。 */
+  charStart: number;
+  /** 结束行在原文里的起始字符下标（= 尾段重解析的切点）。 */
+  charEnd: number;
+}
+
+/** 切分过程的区间记录器（可选）—— 只旁路记录，不参与任何判定。 */
+interface MdSplitTrace {
+  /** 本次切分的行下标基准（withImages 把剥离后的段交给 core 时用）。 */
+  offset: number;
+  /** 本次切分的字符下标基准。 */
+  charBase: number;
+  /** 与产出的 blocks 一一对应的区间。 */
+  ranges: MdBlockRange[];
+}
+
+/** 每一行的起始字符下标（`offs[n]` = 文本长度 + 1，只有最后一行用得到）。 */
+function lineCharOffsets(lines: string[]): number[] {
+  const offs = new Array<number>(lines.length + 1);
+  offs[0] = 0;
+  for (let i = 0; i < lines.length; i++) offs[i + 1] = offs[i] + lines[i].length + 1;
+  return offs;
+}
+
 /**
  * 表格切分 —— 安卓 `splitBlocksCore`（`MarkdownParser.kt:1010-1083`）。
  *
  * **流式约束**：分隔行还没到的半截表格只能是文本 ⇒ 表格「先以文本形式出现，
  * 分隔行到齐了再变成表格」（安卓 `:1004-1005`）。
  */
-function splitBlocksCore(src: string): MdBlock[] {
-  if (src.length === 0) return [emptyTextBlock()];
+function splitBlocksCore(src: string, trace?: MdSplitTrace): MdBlock[] {
+  const offset = trace ? trace.offset : 0;
+  const charBase = trace ? trace.charBase : 0;
+  const pushRange = (start: number, end: number, offs: number[]): void => {
+    if (!trace) return;
+    trace.ranges.push({
+      start: offset + start,
+      end: offset + end,
+      charStart: charBase + offs[start],
+      charEnd: charBase + offs[end],
+    });
+  };
+
+  if (src.length === 0) {
+    pushRange(0, 1, [0, 1]);
+    return [emptyTextBlock()];
+  }
 
   const lines = src.split("\n");
+  const offs = trace ? lineCharOffsets(lines) : [];
   // 快路径：全文没有竖线 + 没有 HR ⇒ 一整块文本（安卓 :1016-1018）
   if (!src.includes("|") && !lines.some(isHorizontalRule)) {
+    pushRange(0, lines.length, offs);
     return [parseTextLines(src)];
   }
 
   const blocks: MdBlock[] = [];
   const pending: string[] = [];
-  const flushText = (): void => {
+  // pending 永远是**连续**的一段行 ⇒ 记下它的首行下标，flush 时就能给出块区间。
+  let pendingStart = 0;
+  const flushText = (at: number): void => {
     if (pending.length === 0) return;
+    pushRange(pendingStart, at, offs);
     blocks.push(parseTextLines(pending.join("\n")));
     pending.length = 0;
   };
@@ -1033,61 +1214,97 @@ function splitBlocksCore(src: string): MdBlock[] {
     const line = lines[i];
     if (line.trim().startsWith(FENCE_PREFIX)) {
       inFence = !inFence;
+      if (pending.length === 0) pendingStart = i;
       pending.push(line);
       i++;
       continue;
     }
     // 水平分隔线 —— 必须在表格识别之前（安卓 :1040-1049）
     if (!inFence && isHorizontalRule(line)) {
-      flushText();
-      blocks.push({ type: "hr" });
+      flushText(i);
+      pushRange(i, i + 1, offs);
+      blocks.push(HR_BLOCK);
       i++;
       continue;
     }
     // 表头 + 分隔行都在，才认定这是一张表（安卓 :1051-1055）
     const scanned = inFence ? null : scanTableAt(lines, i);
     if (scanned) {
-      flushText();
+      flushText(i);
+      const end = scanned.start + 2 + scanned.body.length;
+      pushRange(scanned.start, end, offs);
       blocks.push(buildTableBlock(scanned.columns, scanned.body, scanned.separatorCells));
-      i = scanned.start + 2 + scanned.body.length;
+      i = end;
       continue;
     }
+    if (pending.length === 0) pendingStart = i;
     pending.push(line);
     i++;
   }
-  flushText();
+  flushText(lines.length);
   return blocks.length > 0 ? blocks : [emptyTextBlock()];
 }
 
 /** 按行切图片块 —— 安卓 `splitBlocksWithImages`（`MarkdownParser.kt:908-941`）。 */
-function splitBlocksWithImages(src: string): MdBlock[] {
+function splitBlocksWithImages(src: string, trace?: MdSplitTrace): MdBlock[] {
+  const offset = trace ? trace.offset : 0;
+  const charBase = trace ? trace.charBase : 0;
   const lines = src.split("\n");
+  const offs = trace ? lineCharOffsets(lines) : [];
   const blocks: MdBlock[] = [];
   const pending: string[] = [];
+  // pending 永远是**连续**的一段行；shift/pop 掉的空行要把下标一起挪走。
+  let pendingStart = 0;
   const flushText = (): void => {
     // 文本段去掉首尾空行（图片块本身已有间距）—— 安卓 :913-918
-    while (pending.length > 0 && pending[0].trim() === "") pending.shift();
+    let shifted = 0;
+    while (pending.length > 0 && pending[0].trim() === "") {
+      pending.shift();
+      shifted++;
+    }
     while (pending.length > 0 && pending[pending.length - 1].trim() === "") pending.pop();
+    pendingStart += shifted;
     if (pending.length === 0) return;
-    blocks.push(...splitBlocksCore(pending.join("\n")));
+    const seg = pending.join("\n");
+    if (trace) {
+      const segTrace: MdSplitTrace = {
+        offset: offset + pendingStart,
+        charBase: charBase + offs[pendingStart],
+        ranges: trace.ranges,
+      };
+      blocks.push(...splitBlocksCore(seg, segTrace));
+    } else {
+      blocks.push(...splitBlocksCore(seg));
+    }
     pending.length = 0;
   };
 
   let inFence = false;
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     if (line.trim().startsWith(FENCE_PREFIX)) {
       inFence = !inFence;
+      if (pending.length === 0) pendingStart = i;
       pending.push(line);
       continue;
     }
     if (!inFence) {
-      const image = parseImageLine(line);
+      const image = memoImageLine(line);
       if (image) {
         flushText();
+        if (trace) {
+          trace.ranges.push({
+            start: offset + i,
+            end: offset + i + 1,
+            charStart: charBase + offs[i],
+            charEnd: charBase + offs[i + 1],
+          });
+        }
         blocks.push(image);
         continue;
       }
     }
+    if (pending.length === 0) pendingStart = i;
     pending.push(line);
   }
   flushText();
@@ -1141,14 +1358,32 @@ function splitFencedSegments(src: string): MdFencedSegment[] {
 }
 
 /** 顶层切分 —— 安卓 `splitMarkdownBlocks`（`MarkdownParser.kt:789-809`）。 */
-function splitMarkdownBlocks(src: string, cutCodeBlocks: boolean): MdBlock[] {
+function splitMarkdownBlocks(src: string, cutCodeBlocks: boolean, trace?: MdSplitTrace): MdBlock[] {
   if (!cutCodeBlocks) {
-    if (src.length === 0) return [emptyTextBlock()];
+    if (src.length === 0) {
+      if (trace) {
+        trace.ranges.push({
+          start: trace.offset,
+          end: trace.offset + 1,
+          charStart: trace.charBase,
+          charEnd: trace.charBase,
+        });
+      }
+      return [emptyTextBlock()];
+    }
     // 快路径：没有 `![` 就不可能是图片（安卓 :792-793）
-    if (!src.includes("![")) return splitBlocksCore(src);
-    const blocks = splitBlocksWithImages(src);
+    if (!src.includes("![")) return splitBlocksCore(src, trace);
+    const ranges: MdBlockRange[] = [];
+    const blocks = splitBlocksWithImages(
+      src,
+      trace ? { offset: trace.offset, charBase: trace.charBase, ranges } : undefined,
+    );
     // 零回归保证：没切出任何 Image ⇒ 整体回退（安卓 :794-795）
-    return blocks.some((b) => b.type === "image") ? blocks : splitBlocksCore(src);
+    if (blocks.some((b) => b.type === "image")) {
+      if (trace) for (const r of ranges) trace.ranges.push(r);
+      return blocks;
+    }
+    return splitBlocksCore(src, trace);
   }
   const out: MdBlock[] = [];
   for (const seg of splitFencedSegments(src)) {
@@ -1177,3 +1412,135 @@ function splitMarkdownBlocks(src: string, cutCodeBlocks: boolean): MdBlock[] {
 export function parseMarkdown(src: string, options: MdParseOptions = {}): MdBlock[] {
   return splitMarkdownBlocks(src, options.cutCodeBlocks === true);
 }
+
+// ============================================================================
+// 增量入口（PC-P0 · 2026-12-07 阶段 3）
+//
+// 流式文本是**只追加**的：每一帧 = 上一帧的文本 + 新增尾部。
+// 块级切分是「从左到右扫行」的过程，唯一跨行携带的状态只有
+//   （围栏开关 inFence、当前累积的文本段 pending），
+// 而**每个块边界（flush 点）上这两个状态都归零**（触发块必须是围栏外的
+// HR / 表格 / 图片行）⇒ 从任意块边界起，尾段可以**独立**再切一次，结果与全量一致。
+// 于是：前缀的块直接复用引用，只把尾段重新切一遍。
+// ============================================================================
+
+/** 增量解析的缓存（由调用方持有，每条消息一份）。 */
+export interface MdIncrementalCache {
+  /** 上一次解析的原文。 */
+  text: string;
+  /**
+   * 上一次顶层切分实际走的路径：
+   * - `images`：结果里有图片块（走 `splitBlocksWithImages`）；
+   * - `core`：没有图片块（走 `splitBlocksCore`）。
+   * 两条路径对「全是空行的文本段」处理不同 ⇒ 尾段必须沿用同一条路径。
+   */
+  path: "core" | "images";
+  /** 上一次的块（引用稳定，前缀可直接复用）。 */
+  blocks: MdBlock[];
+  /** 与 `blocks` 一一对应的区间（长度不一致时缓存作废）。 */
+  ranges: MdBlockRange[];
+  /** `text.split("\\n").length`。 */
+  lineCount: number;
+}
+
+export interface MdIncrementalResult {
+  /** 与 `parseMarkdown(src, options)` 深相等的块。 */
+  blocks: MdBlock[];
+  /** 交给下一次调用的缓存；`cutCodeBlocks = true` 时恒为 `null`。 */
+  cache: MdIncrementalCache | null;
+  /** 本次是否走了增量路径（`false` = 全量解析）。 */
+  incremental: boolean;
+  /** 增量路径下**按引用直接复用**的前缀块数。 */
+  reused: number;
+}
+
+/**
+ * 增量解析入口 —— 流式场景用它替代 `parseMarkdown`。
+ *
+ * **命中判据（全部满足才复用前缀，否则整段全量解析）**
+ * 1. `options.cutCodeBlocks === false`（阅读场景的围栏切段不是流式热点，不做增量）；
+ * 2. 缓存可用：`ranges.length === blocks.length`；
+ * 3. 文本是**严格前缀追加**：`src.length > prev.text.length && src.startsWith(prev.text)`
+ *    （文本被改写 / 回退 / 换会话 ⇒ 判据不成立 ⇒ 全量）；
+ * 4. 复用前缀的最后一个块必须是**硬边界块** —— 上一帧的**末块**（文本末尾 flush 出来的）
+ *    永远不复用：追加的行会并进同一个文本段；
+ * 5. 切点之后还要有 **2 行**「已闭合且未变」的行：`cut ≤ prev.lineCount - 3`。
+ *    已闭合 = 在旧文本里就被 `\n` 收尾（追加只会延长最后一行），
+ *    触发行的分类（HR / 图片看本行，表格要看下一行）因此不会再变。
+ * 6. 路径一致：旧文本走 `core` 而尾段出现了图片块 ⇒ 全量结果会改走 `images` 路径，
+ *    前缀的切法与它不一致 ⇒ 放弃增量。
+ *
+ * **等价性**：尾段与前缀在同一套切分函数上跑（`splitBlocksCore` /
+ * `splitBlocksWithImages`），只是从块边界、带「围栏外 + 空 pending」的初始状态开始；
+ * 块边界上的扫描状态恒为该初始状态 ⇒ 尾段结果 = 全量结果的对应后缀。
+ * 记忆化只缓存纯函数（键 = 输入全文），不改变任何判定。
+ */
+export function parseMarkdownIncremental(
+  src: string,
+  options: MdParseOptions = {},
+  prev: MdIncrementalCache | null = null,
+): MdIncrementalResult {
+  if (options.cutCodeBlocks === true) {
+    return { blocks: parseMarkdown(src, options), cache: null, incremental: false, reused: 0 };
+  }
+
+  const full = (): MdIncrementalResult => {
+    const ranges: MdBlockRange[] = [];
+    const blocks = splitMarkdownBlocks(src, false, { offset: 0, charBase: 0, ranges });
+    const cache: MdIncrementalCache = {
+      text: src,
+      path: blocks.some((b) => b.type === "image") ? "images" : "core",
+      blocks,
+      ranges,
+      lineCount: src.split("\n").length,
+    };
+    return { blocks, cache, incremental: false, reused: 0 };
+  };
+
+  if (!prev || prev.ranges.length !== prev.blocks.length) return full();
+  if (src === prev.text) {
+    return { blocks: prev.blocks, cache: prev, incremental: true, reused: prev.blocks.length };
+  }
+  if (src.length <= prev.text.length || !src.startsWith(prev.text)) return full();
+
+  // 判据 4 + 5：找出可复用的最长前缀（ranges 单调递增 ⇒ 线性扫一遍）。
+  //
+  // ★ images 路径的额外限制：`splitBlocksWithImages` 只在**图片块**处 flush 它的
+  //   pending 文本段 —— 它内部产出的 hr / 表格块边界**不是** pending 的重置点
+  //   （段内的空行会一路带进 `splitBlocksCore`，被它变成空文本块）。
+  //   在那种边界上切尾段，尾段会重新剥掉那些空行 ⇒ 与全量不等价。
+  //   ⇒ images 路径只在**前一块是图片块**的边界上切（那是真正的 pending 重置点）。
+  const limit = prev.lineCount - 1 - 2;
+  let k = 0;
+  for (let i = 0; i < prev.blocks.length - 1; i++) {
+    if (prev.ranges[i].end > limit) break;
+    if (prev.path === "images" && prev.blocks[i].type !== "image") continue;
+    k = i + 1;
+  }
+  if (k === 0) return full();
+
+  const cut = prev.ranges[k - 1];
+  const tailText = src.slice(cut.charEnd);
+  if (tailText.length === 0) return full();
+  const tailRanges: MdBlockRange[] = [];
+  const tailTrace: MdSplitTrace = { offset: cut.end, charBase: cut.charEnd, ranges: tailRanges };
+  const tailBlocks =
+    prev.path === "images"
+      ? splitBlocksWithImages(tailText, tailTrace)
+      : splitMarkdownBlocks(tailText, false, tailTrace);
+  if (tailRanges.length !== tailBlocks.length) return full();
+  // 判据 6
+  if (prev.path === "core" && tailBlocks.some((b) => b.type === "image")) return full();
+
+  const blocks = prev.blocks.slice(0, k).concat(tailBlocks);
+  const ranges = prev.ranges.slice(0, k).concat(tailRanges);
+  const cache: MdIncrementalCache = {
+    text: src,
+    path: prev.path,
+    blocks,
+    ranges,
+    lineCount: src.split("\n").length,
+  };
+  return { blocks, cache, incremental: true, reused: k };
+}
+

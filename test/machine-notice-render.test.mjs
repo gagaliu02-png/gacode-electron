@@ -6,7 +6,7 @@
 //     Claude Code 的协作信息 XXX，这个渲染气泡需要根据不同来源进行渲染。」
 //
 // 服务端 T-287 已上线：在 user 行 `metadata` 里写两个新键
-//   · `notice_kind`  —— 机器可读的来源分类（六档枚举）
+//   · `notice_kind`  —— 机器可读的来源分类（七档枚举，T-300 加了 `pc_question`）
 //   · `notice_label` —— 服务端写好的中文抬头
 // 真相源：`unified-api/src/modules/yinian/machine-notice.js`（`NOTICE_KIND` / `NOTICE_LABEL`）
 // 契约：`docs/design/machine-notice-render-contract-2026-12-01.md`
@@ -14,7 +14,7 @@
 //
 // ## 覆盖断言（契约 §6 自查清单全部 7 条）
 //
-//   GC-T288-D1  六档 `notice_kind` 都能读出，且与服务端枚举**逐字一致**
+//   GC-T288-D1  七档 `notice_kind` 都能读出，且与服务端枚举**逐字一致**
 //   GC-T288-D2  未知 kind ⇒ `machine_event`（**不是** claude_code）
 //   GC-T288-D3  老消息（无 `notice_kind`）⇒ 渲染与改动前**逐字一致**
 //   GC-T288-D4  `card_ref` 仍优先渲染成卡片（不被系统注记分支抢走）
@@ -51,7 +51,9 @@ import {
   NOTICE_KIND_MACHINE_EVENT,
   NOTICE_KIND_MY_CODY,
   NOTICE_KIND_OTHER_CODY_SESSION,
+  NOTICE_KIND_PC_QUESTION,
   NOTICE_KINDS,
+  MACHINE_SOURCE_CRON,
   iconKindFor,
   isCodyCardNotice,
   isMachineNoticeText,
@@ -68,11 +70,11 @@ const repoSrc = (p) => readFileSync(join(REPO, p), "utf8");
 const repoCode = (p) => stripComments(repoSrc(p), p);
 
 // ===========================================================================
-// GC-T288-D1 · 六档 notice_kind 都能读出，且与服务端枚举逐字一致
+// GC-T288-D1 · 七档 notice_kind 都能读出，且与服务端枚举逐字一致
 // ===========================================================================
 
-test("GC-T288-D1 六档 notice_kind 都能读出，枚举与服务端逐字一致", () => {
-  // 六档一个不多一个不少（契约 §3 的表）。
+test("GC-T288-D1 七档 notice_kind 都能读出，枚举与服务端逐字一致", () => {
+  // 七档一个不多一个不少（契约 §3 的表 + T-300 的 pc_question）。
   assert.deepEqual(
     [...NOTICE_KINDS].sort(),
     [
@@ -82,8 +84,9 @@ test("GC-T288-D1 六档 notice_kind 都能读出，枚举与服务端逐字一�
       "machine_event",
       "my_cody",
       "other_cody_session",
+      "pc_question",
     ].sort(),
-    "六档枚举必须与服务端 NOTICE_KIND 逐字一致",
+    "七档枚举必须与服务端 NOTICE_KIND 逐字一致",
   );
 
   // 逐档读出（metadata 是对象形态）。
@@ -94,6 +97,7 @@ test("GC-T288-D1 六档 notice_kind 都能读出，枚举与服务端逐字一�
     [NOTICE_KIND_OTHER_CODY_SESSION, "other_cody_session"],
     [NOTICE_KIND_CRON, "cron"],
     [NOTICE_KIND_MACHINE_EVENT, "machine_event"],
+    [NOTICE_KIND_PC_QUESTION, "pc_question"],
   ];
   for (const [expected, literal] of cases) {
     const meta = { [METADATA_NOTICE_KIND_KEY]: literal };
@@ -114,6 +118,39 @@ test("GC-T288-D1 六档 notice_kind 都能读出，枚举与服务端逐字一�
   assert.equal(NOTICE_KIND_OTHER_CODY_SESSION, "other_cody_session");
   assert.equal(NOTICE_KIND_CRON, "cron");
   assert.equal(NOTICE_KIND_MACHINE_EVENT, "machine_event");
+  assert.equal(NOTICE_KIND_PC_QUESTION, "pc_question", "T-300 第七档，必须与服务端逐字一致");
+});
+
+// ===========================================================================
+// GC-T288-D1b · [PC-20261207-09 · T-300] pc_question 这一档的图标/配色
+//
+// 安卓 `NoticeRender.kt:94` + `WorkUnitNoticeStrip.kt:126-140` 的口径：
+//   · 图标 = 🤖 机器人（跟 Cody 系一致）；
+//   · **配色不是品牌橙** —— 它不是 Cody 自己说的话，是电脑端转来的题。
+// ===========================================================================
+
+test("GC-T288-D1b pc_question ⇒ 机器人图标，但配色不许继承 Cody 系", () => {
+  assert.equal(iconKindFor(NOTICE_KIND_PC_QUESTION), ICON_ROBOT, "pc_question 用机器人图标（同安卓）");
+  // 与 my_cody 区分：两者图标相同，但配色判据必须按 kind 精确匹配。
+  assert.equal(iconKindFor(NOTICE_KIND_MY_CODY), ICON_ROBOT);
+  const strip = repoCode("src/components/chat/MachineNoticeStrip.tsx");
+  // ⚠️ 只看**配色**那两行（图标那一支本来就该按 iconKind 判，不能一起否掉）。
+  const accentIdx = strip.indexOf("const accentClass");
+  const bodyIdx = strip.indexOf("const bodyClass");
+  assert.ok(accentIdx > 0 && bodyIdx > accentIdx, "抠不到配色判据");
+  const colorBlock = strip.slice(accentIdx, bodyIdx + 200);
+  assert.ok(
+    /noticeKind === NOTICE_KIND_MY_CODY/.test(colorBlock),
+    "配色必须按 **kind** 判（不是按 iconKind 分桶）—— 否则 pc_question 会继承紫灰",
+  );
+  assert.ok(
+    /noticeKind === NOTICE_KIND_OTHER_CODY_SESSION/.test(colorBlock),
+    "紫灰那一档也要按 kind 精确匹配",
+  );
+  assert.ok(
+    !/plan\.iconKind/.test(colorBlock),
+    "配色判据里不许出现 plan.iconKind（会把 pc_question 误判成 Cody 系）",
+  );
 });
 
 // ===========================================================================
@@ -337,7 +374,42 @@ test("GC-T288-D8 裸机器信封解析（老消息那一档）", () => {
   assert.equal(MACHINE_SOURCE_WORK_UNIT_RESULT, "work_unit_result");
   assert.equal(MACHINE_SOURCE_AGENT_MESSAGE, "agent_message");
   assert.equal(MACHINE_SOURCE_CLAUDE_CODE, "claude_code");
+  assert.equal(MACHINE_SOURCE_CRON, "cron");
   assert.equal(MACHINE_SENDER_ROLE, "external_agent");
+});
+
+// ===========================================================================
+// GC-T288-D8b · [PC-20261207-09] 只有 `[source=cron]` 一行的裸信封也要认得出
+//
+// 病根：服务端 `cronRef` 分支写 `metadata.source: 'cron'` 且 user 行正文就是一句
+//   说明句（「（定时任务 X 已执行）」），**没有** senderRole / isUserMessage 那几行。
+//   安卓 `MACHINE_SOURCES` 一直含 `cron`；PC 漏了 ⇒ 认不出 ⇒ 抬头退化成整段正文。
+// ===========================================================================
+
+test("GC-T288-D8b 单行 [source=cron] 信封必须认得出（对齐安卓 MACHINE_SOURCES）", () => {
+  const text = "[source=cron]\n（定时任务已执行）";
+  const env = parseMachineEnvelope(text);
+  assert.ok(env, "只有 source=cron 一行也是机器信（安卓一直这么认）");
+  assert.equal(env.source, MACHINE_SOURCE_CRON);
+  assert.equal(env.cleanText, "（定时任务已执行）", "干净正文 = 空行之后的说明句");
+
+  // 认出来之后，决策形状与安卓 `NoticeRender.plan` **一致**：
+  //   · 抬头链里**没有** cron 这一支（契约 §4.2：端侧不合成文案）⇒ 没有 notice_label 时
+  //     抬头退回正文；有 label 时（服务端 cron 行**会写**）抬头是服务端那句。
+  //   · 副文本取信封的 cleanText（不是整段原文）；
+  //   · 可展开（信封裸字段块）。
+  const noLabel = planNotice(text, null, null);
+  assert.equal(noLabel.body, "（定时任务已执行）", "副文本必须是 cleanText，不能是整段信封原文");
+  assert.equal(noLabel.expandable, true, "有信封 ⇒ 可展开（安卓同款）");
+
+  const withLabel = planNotice(text, "cron", "定时任务已执行");
+  assert.equal(withLabel.headline, "定时任务已执行", "服务端给了 label ⇒ 抬头原样用它");
+
+  // ⛔ 其它来源不受影响：work_unit_result / agent_message 仍是原行为。
+  assert.ok(parseMachineEnvelope("[source=work_unit_result]\n（后台任务已完成）"));
+  assert.ok(parseMachineEnvelope("[source=agent_message]\n（协作消息）"));
+  // ⛔ 不认识的值仍然不是信封（不因为这个改动而放宽）。
+  assert.equal(parseMachineEnvelope("[source=whatever]\n\n正文"), null);
 });
 
 // ===========================================================================
