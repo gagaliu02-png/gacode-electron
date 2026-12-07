@@ -35,7 +35,7 @@
  * 父组件拿到 recalled=true 时**不传 menu** — 这个组件再卡一道防误调.
  */
 
-import { useEffect, useState, type ReactNode } from "react";
+import { memo, useEffect, useState, type ReactNode } from "react";
 import { formatDistanceToNow } from "date-fns";
 import { zhCN } from "date-fns/locale";
 import { Markdown } from "../../lib/markdown";
@@ -855,7 +855,7 @@ function Dot({ delay }: { delay: number }) {
 // 主入口
 // ────────────────────────────────────────────────────────────
 
-export function MessageBubble(props: MessageBubbleProps & { messageId: string }) {
+export const MessageBubble = memo(function MessageBubble(props: MessageBubbleProps & { messageId: string }) {
   // 0.7.5: 拆出新字段分别传递, 不走 spread (避免某些 React 版本把未知 prop 推到 DOM).
   const {
     knowledgeRefs,
@@ -947,4 +947,4 @@ export function MessageBubble(props: MessageBubbleProps & { messageId: string })
   ) : (
     <AssistantBubble {...bubbleProps} />
   );
-}
+});

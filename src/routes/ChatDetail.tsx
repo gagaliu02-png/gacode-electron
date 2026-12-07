@@ -1155,21 +1155,46 @@ export function ChatDetail() {
   //     `applySupplementBoundary`、`clearLocalRow` 之前都必须调一次，
   //     否则最后一帧正文会留在 rAF 队列里没写入 ref 之外的 state。
   // ══════════════════════════════════════════════════════════════════
+  // ★ [PC-P0 · 2026-12-07] 阶段 2 渲染止损：把 phases / events / turnMeta / waitingFirstFrame
+  //   也纳入同一个 rAF 提交闸门。原先只有 content 走 ref+rAF，reasoning 每帧一次
+  //   setStreamingPhases（长 thinking 109 帧 = 109 次列表重渲染），事件/meta 同理。
+  //   现在所有流式 state 都先写 ref，rAF 里一次提交；终态/错误/取消/补充边界强制 flush。
+  const streamingEventsPending = useRef(false);
+  const streamingPhasesPending = useRef(false);
+  const streamingTurnMetaPending = useRef(false);
+  const waitingFirstFramePending = useRef(false);
   const flushRafRef = useRef<number | null>(null);
-  const flushStreamingContent = useCallback(() => {
+  const flushStreaming = useCallback(() => {
     if (flushRafRef.current != null) {
       cancelAnimationFrame(flushRafRef.current);
       flushRafRef.current = null;
     }
     setStreamingContent(streamingContentRef.current);
+    if (streamingEventsPending.current) {
+      streamingEventsPending.current = false;
+      setStreamingEvents(streamingEventsRef.current.slice());
+    }
+    if (streamingPhasesPending.current) {
+      streamingPhasesPending.current = false;
+      setStreamingPhases(streamingPhasesRef.current.slice());
+    }
+    if (streamingTurnMetaPending.current) {
+      streamingTurnMetaPending.current = false;
+      setStreamingTurnMeta({ ...streamingTurnMetaRef.current });
+    }
+    if (waitingFirstFramePending.current) {
+      waitingFirstFramePending.current = false;
+      setWaitingFirstFrame(false);
+    }
   }, []);
+  const flushStreamingContent = flushStreaming;
   const scheduleStreamingFlush = useCallback(() => {
     if (flushRafRef.current != null) return; // 同一帧只排一次
     flushRafRef.current = requestAnimationFrame(() => {
       flushRafRef.current = null;
-      setStreamingContent(streamingContentRef.current);
+      flushStreaming();
     });
-  }, []);
+  }, [flushStreaming]);
   // 卸载 / 切会话时清掉未提交的 rAF（否则可能把上一会话的正文写进新会话）。
   useEffect(() => () => {
     if (flushRafRef.current != null) cancelAnimationFrame(flushRafRef.current);
@@ -1523,9 +1548,15 @@ export function ChatDetail() {
   useEffect(() => {
     setPendingApprovals(chatId ? loadPendingApprovals(chatId) : []);
     setStreamingAssistantId(null);
+    // ★ [PC-P0] 清流式行时也清 pending 标记（rAF 已在终态/取消/错误帧同步 flush）。
+    streamingContentRef.current = "";
     setStreamingContent("");
     setStreamingEvents([]);
     setStreamingPhases([]);
+    streamingEventsPending.current = false;
+    streamingPhasesPending.current = false;
+    streamingTurnMetaPending.current = false;
+    waitingFirstFramePending.current = false;
     setStreamError(null);
     setWaitingFirstFrame(false);
     setStreamingStalled(false);
@@ -1570,9 +1601,18 @@ export function ChatDetail() {
     setStreamingTiming(null);
     streamingTimingRef.current = null;
     localRowIdRef.current = null;
+    // ★ [PC-P0] 换会话：撤销待提交的 rAF，清掉所有 pending 标记。
+    if (flushRafRef.current != null) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
     streamingContentRef.current = "";
     streamingPhasesRef.current = [];
     streamingEventsRef.current = [];
+    streamingEventsPending.current = false;
+    streamingPhasesPending.current = false;
+    streamingTurnMetaPending.current = false;
+    waitingFirstFramePending.current = false;
     turnTimingRef.current.clear();
     lastTurnTimingRef.current = null;
 
@@ -2232,11 +2272,20 @@ export function ChatDetail() {
    *   ⇒ 归零之后 arriving 的正文就是**新**气泡的内容（续答）。
    */
   const resetStreamingAccumulation = useCallback(() => {
+    // ★ [PC-P0] 撤销未提交的 rAF：否则下一轮第一段会带着上一轮的 pending 标记提交。
+    if (flushRafRef.current != null) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = null;
+    }
     streamingContentRef.current = "";
-    setStreamingContent("");
     streamingEventsRef.current = [];
-    setStreamingEvents([]);
     streamingPhasesRef.current = [];
+    streamingEventsPending.current = false;
+    streamingPhasesPending.current = false;
+    streamingTurnMetaPending.current = false;
+    waitingFirstFramePending.current = false;
+    setStreamingContent("");
+    setStreamingEvents([]);
     setStreamingPhases([]);
   }, []);
 
@@ -2353,8 +2402,9 @@ export function ChatDetail() {
       attachments: PendingAttachment[] | null,
     ) => {
       if (!chatId) return;
-      // waiting first frame → 收到任意 chunk 即结束 typing
-      setWaitingFirstFrame(false);
+      // ★ [PC-P0] waiting first frame → 收到任意 chunk 即结束 typing（rAF 合并提交）。
+      waitingFirstFramePending.current = true;
+      scheduleStreamingFlush();
       // ★ RC-5: 失败帧**不是内容帧** (正文空、无 messageId) ⇒ 单独一条路走,
       //   ⛔ 不许把它当普通帧累积 (它会把空正文当增量, 也会误触发终态分支)。
       if (isResumeFailedFrame(chunk)) {
@@ -2446,7 +2496,8 @@ export function ChatDetail() {
           Date.now(),
           chunk.thinkingCount
         ) as unknown as ExecutionPhase[];
-        setStreamingPhases(streamingPhasesRef.current);
+        streamingPhasesPending.current = true;
+        scheduleStreamingFlush();
       }
       // ★ 四要素 (服务端权威值) —— 端侧**只渲染不推算** (T-15 / T-16 / T-17)。
       //   服务端给了才覆盖; 没给 (老服务端) ⇒ 保持 null ⇒ 渲染层走本地兜底。
@@ -2477,7 +2528,8 @@ export function ChatDetail() {
             typeof chunk.startedAt === "number" ? chunk.startedAt : cur.startedAt,
         };
         streamingTurnMetaRef.current = next;
-        setStreamingTurnMeta(next);
+        streamingTurnMetaPending.current = true;
+        scheduleStreamingFlush();
       }
       // ★ [2026-11-13] 计时同步 —— 服务端给了 `startedAt` / `elapsedMs` 就用服务端的
       //   （四要素以服务端为权威，契约 订正 12 / T-15）；没给 ⇒ 保持本地时钟兜底。
@@ -2509,13 +2561,14 @@ export function ChatDetail() {
       //     文案在 `content` 里, 所以「撤 partial」= 把累计正文换成这一帧的 content。
       if (chunk.code === OUTPUT_FILTER_HIT_CODE) {
         streamingContentRef.current = chunk.content ?? "";
-        setStreamingContent(streamingContentRef.current);
         const next: StreamingTurnMeta = {
           ...streamingTurnMetaRef.current,
           terminalReason: "filtered",
         };
         streamingTurnMetaRef.current = next;
-        setStreamingTurnMeta(next);
+        streamingTurnMetaPending.current = true;
+        // 天眼帧是终态语义 ⇒ 同步 flush，不能让违规正文留在 rAF 队列里。
+        flushStreamingContent();
       }
       // 阶段 8 chat-id-13/17 — 抽 approval_request / approval_granted /
       //   approval_denied 事件走 ApprovalBanner / store, 不进 message.richEvents
@@ -2538,8 +2591,8 @@ export function ChatDetail() {
         }
         ensureRow();
         streamingEventsRef.current = [...streamingEventsRef.current, ev];
-        setStreamingEvents((prev) => [...prev, ev]);
-        // A2-D4-02 · tool 事件同时进 phases 时间线 (跟 web page.tsx:648-655 同款)
+        streamingEventsPending.current = true;
+        // tool 事件同时进 phases 时间线 (跟 web page.tsx:648-655 同款)
         streamingPhasesRef.current = [
           ...streamingPhasesRef.current,
           {
@@ -2548,7 +2601,8 @@ export function ChatDetail() {
             ts: Date.now(),
           },
         ];
-        setStreamingPhases(streamingPhasesRef.current);
+        streamingPhasesPending.current = true;
+        scheduleStreamingFlush();
       };
       if (chunk.event) dispatch(chunk.event);
       if (chunk.events && chunk.events.length > 0) {
@@ -2768,6 +2822,10 @@ export function ChatDetail() {
       streamingContentRef.current = "";
       streamingPhasesRef.current = [];
       streamingEventsRef.current = [];
+      streamingEventsPending.current = false;
+      streamingPhasesPending.current = false;
+      streamingTurnMetaPending.current = false;
+      waitingFirstFramePending.current = false;
       // ★ [订正 28 · L-28r] 新的一轮 ⇒ 「切开的气泡」整组清掉（那是**上一轮**的）。
       setCutRows([]);
       turnWasSplitRef.current = false;
