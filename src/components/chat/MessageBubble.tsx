@@ -216,8 +216,8 @@ export interface MessageBubbleProps {
   /**
    * ★ [T-288 · 2026-12-01] **机器信来源分类**（服务端 T-287 起写进 metadata）。
    *
-   *   六档：`claude_code` / `background_task` / `my_cody` /
-   *   `other_cody_session` / `cron` / `machine_event`（降级档）。
+   *   七档：`claude_code` / `background_task` / `my_cody` /
+   *   `other_cody_session` / `cron` / `machine_event`（降级档）/ `pc_question`（T-300）。
    *   null = 老消息 ⇒ 渲染走原有兜底，**逐字不变**。
    */
   noticeKind?: string | null;

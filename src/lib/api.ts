@@ -406,7 +406,7 @@ export interface ChatMessage {
    *   服务端把**所有** inbox 机器信都写成同一句说明 + 同一个 `metadata.source`
    *   ⇒ 端侧只看到一个值 ⇒ 只能全渲染成「Claude Code 的协作信息」。
    *   ⇒ 服务端起在 user 行 metadata 里写两个新键：
-   *       · `notice_kind`  —— 机器可读的来源分类（六档枚举）
+   *       · `notice_kind`  —— 机器可读的来源分类（七档枚举，含 T-300 的 `pc_question`）
    *       · `notice_label` —— 服务端写好的中文抬头
    *
    *   ⚠️ **null ≠ "machine_event"**：null = 老消息（服务端没写这个键）
