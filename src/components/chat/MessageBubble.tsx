@@ -35,7 +35,7 @@
  * 父组件拿到 recalled=true 时**不传 menu** — 这个组件再卡一道防误调.
  */
 
-import { memo, useEffect, useState, type ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { formatDistanceToNow } from "date-fns";
 import { zhCN } from "date-fns/locale";
 // ★ [PC-20261207-05 · 阶段 5] 秒表时间改由父层统一心跳下发（全局 1 个定时器）。
@@ -503,6 +503,91 @@ function UserBubble({
 }
 
 // ────────────────────────────────────────────────────────────
+// 秒表（执行耗时）
+//
+// ★ [PC-20261207-05 · 阶段 5 修正] **时钟订阅下沉到这里**：
+//   以前每个气泡各开 `setInterval(1s)` ⇒ 长会话 N 个定时器。
+//   中间方案是把 `useChatNow()` 放进气泡本体，但那样 context 每秒变化会让
+//   **所有**气泡重渲染（比原问题更糟）。现在的做法：
+//     · `ExecutionTimerLive` 只在 `isRunning` 时挂载 ⇒ 只有正在跑的那条订阅时钟；
+//     · 已结束的气泡走 `ExecutionTimerStatic`，完全不订阅 context，永不因 tick 重渲染。
+//   两种都渲染同一个 `data-testid="execution-timer"` 节点，契约调用方无感。
+// ────────────────────────────────────────────────────────────
+function formatElapsed(
+  isRunning: boolean,
+  startedAt: number | null,
+  finishedAt: number | null,
+  elapsedMs: number | null,
+  nowMs: number | null,
+): number {
+  // 1) 服务端权威值 —— **优先**
+  if (typeof elapsedMs === "number" && Number.isFinite(elapsedMs)) {
+    return Math.max(0, Math.floor(elapsedMs / 1000));
+  }
+  // 2) 本地时钟兜底 (老服务端 / 直播帧没带 elapsedMs)
+  //    ⚠️ 终点优先用 `finishedAt` —— 没有它的话，一轮结束就归 0（web 同款口径）。
+  if (startedAt == null) return 0;
+  const end = finishedAt ?? (isRunning ? nowMs : null);
+  if (end == null) return 0;
+  return Math.max(0, Math.floor((end - startedAt) / 1000));
+}
+
+function TimerLabel({ isRunning, elapsedSec }: { isRunning: boolean; elapsedSec: number }) {
+  return (
+    <span
+      data-testid="execution-timer"
+      aria-label={isRunning ? `已执行 ${elapsedSec} 秒` : `共执行 ${elapsedSec} 秒`}
+      className="text-[10px] text-muted-foreground tabular-nums"
+    >
+      {isRunning ? "已执行" : "共执行"} {elapsedSec}s
+    </span>
+  );
+}
+
+/** 已结束的气泡：不订阅时钟（`nowMs` 恒为 null，终点走 finishedAt / elapsedMs）。 */
+function ExecutionTimerStatic(props: {
+  startedAt: number | null;
+  finishedAt: number | null;
+  elapsedMs: number | null;
+}) {
+  const elapsedSec = formatElapsed(false, props.startedAt, props.finishedAt, props.elapsedMs, null);
+  return <TimerLabel isRunning={false} elapsedSec={elapsedSec} />;
+}
+
+/** 正在跑的气泡：每秒随父层心跳重渲染（全局只有这一处在订阅）。 */
+function ExecutionTimerLive(props: {
+  startedAt: number | null;
+  finishedAt: number | null;
+  elapsedMs: number | null;
+}) {
+  const nowMs = useChatNow();
+  const elapsedSec = formatElapsed(true, props.startedAt, props.finishedAt, props.elapsedMs, nowMs);
+  return <TimerLabel isRunning elapsedSec={elapsedSec} />;
+}
+
+/** 秒表入口 —— 只按 `isRunning` 决定是否订阅时钟，非运行态永不重渲染。 */
+function ExecutionTimer(props: {
+  isRunning: boolean;
+  startedAt: number | null;
+  finishedAt: number | null;
+  elapsedMs: number | null;
+}) {
+  return props.isRunning ? (
+    <ExecutionTimerLive
+      startedAt={props.startedAt}
+      finishedAt={props.finishedAt}
+      elapsedMs={props.elapsedMs}
+    />
+  ) : (
+    <ExecutionTimerStatic
+      startedAt={props.startedAt}
+      finishedAt={props.finishedAt}
+      elapsedMs={props.elapsedMs}
+    />
+  );
+}
+
+// ────────────────────────────────────────────────────────────
 // Assistant bubble
 // ────────────────────────────────────────────────────────────
 function AssistantBubble({
@@ -579,26 +664,12 @@ function AssistantBubble({
   //   气泡只消费、不再自建定时器。
   //   无 provider（单测 / 独立渲染）时 `nowMs === null` ⇒ 秒表停在 `Date.now()`
   //   这一帧，不再自动推进（旧行为是自建定时器；现在统一由父层负责）。
+  // ★ [PC-20260705 · 阶段 5 修正] 本组件**不**订阅时钟：
+  //   以前每个气泡各自 setInterval ⇒ N 个定时器；但若在这里直接 useChatNow()，
+  //   context 每秒变一次 ⇒ 长会话 N 个气泡每秒全部重渲染，比原来更糟。
+  //   现在把「订阅」下沉到 `ExecutionTimerLive`（只在正在跑时挂载）⇒ 每秒只有 1 个
+  //   小组件重渲染，历史气泡完全不参与。
   const isRunning = !!isStreaming && startedAt != null && finishedAt == null;
-  // 父层心跳（`ChatClockProvider`）优先；无 provider（单测 / 独立渲染）时用挂载时刻兜底。
-  // ⚠️ 兜底必须在**这里**完成，下面的终点判断保持 `finishedAt ?? (isRunning ? nowMs : null)`
-  //    的原始形状（web 逐字同款，且被 pc-execution-timer 测试当作契约锁着）。
-  const clockFromParent = useChatNow();
-  const [fallbackNowMs] = useState<number>(() => Date.now());
-  const nowMs = clockFromParent ?? fallbackNowMs;
-
-  const elapsedSec = (() => {
-    // 1) 服务端权威值 —— **优先**
-    if (typeof elapsedMs === "number" && Number.isFinite(elapsedMs)) {
-      return Math.max(0, Math.floor(elapsedMs / 1000));
-    }
-    // 2) 本地时钟兜底 (老服务端 / 直播帧没带 elapsedMs)
-    //    ⚠️ 终点优先用 `finishedAt` —— 没有它的话，一轮结束就归 0（web 同款口径）。
-    if (startedAt == null) return 0;
-    const end = finishedAt ?? (isRunning ? nowMs : null);
-    if (end == null) return 0;
-    return Math.max(0, Math.floor((end - startedAt) / 1000));
-  })();
   const showTimer = startedAt != null || elapsedMs != null;
 
   // ====== ★ R2-PC (T-12): 终态分类 ⇒ 端侧表现 ======
@@ -728,15 +799,12 @@ function AssistantBubble({
                 ) : null}
                 {/* ★ R2-web (T-15): 秒表 —— 服务端 elapsedMs 优先, 本地时钟兜底。 */}
                 {showTimer ? (
-                  <span
-                    data-testid="execution-timer"
-                    aria-label={
-                      isRunning ? `已执行 ${elapsedSec} 秒` : `共执行 ${elapsedSec} 秒`
-                    }
-                    className="text-[10px] text-muted-foreground tabular-nums"
-                  >
-                    {isRunning ? "已执行" : "共执行"} {elapsedSec}s
-                  </span>
+                  <ExecutionTimer
+                    isRunning={isRunning}
+                    startedAt={startedAt ?? null}
+                    finishedAt={finishedAt ?? null}
+                    elapsedMs={elapsedMs ?? null}
+                  />
                 ) : null}
               </div>
             ) : null}

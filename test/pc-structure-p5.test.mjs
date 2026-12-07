@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripComments } from "../scripts/lib/strip-comments.mjs";
 
 import {
   createLongFrameObserver,
@@ -158,4 +159,38 @@ test("S5f stop() 后不再记账", () => {
   obs.record(200);
   obs.record(300);
   assert.equal(obs.getStats().total.frames, before, "stop 后不应再记录帧");
+});
+
+// ────────────────────────────────────────────────────────────
+// S6 [PM 验收补充 · 2026-12-07] 时钟订阅的**范围**契约
+//
+// 反例（子 agent 第一版就是这么写的，已修）：在 AssistantBubble 本体里调
+// `useChatNow()` ⇒ context 每秒变化 ⇒ 长会话 N 个气泡每秒全部重渲染，
+// 比「每气泡一个 setInterval」更糟（定时器少了，重渲染反而从 1 条变成 N 条）。
+// ⇒ 断言：只有 `ExecutionTimerLive`（仅正在跑时挂载）可以订阅时钟。
+// ────────────────────────────────────────────────────────────
+test("S6 只有 ExecutionTimerLive 订阅时钟，气泡本体不订阅", () => {
+  // 去注释后再断言：注释里为了解释病根会提到 `useChatNow()` 字样。
+  const src = stripComments(readFileSync(join(HERE, "..", "src/components/chat/MessageBubble.tsx"), "utf8"));
+  const calls = [...src.matchAll(/useChatNow\s*\(\s*\)/g)];
+  assert.equal(calls.length, 1, `useChatNow() 应只出现 1 次，实际 ${calls.length} 次`);
+
+  // 必须在 ExecutionTimerLive 内部
+  const liveStart = src.indexOf("function ExecutionTimerLive");
+  assert.ok(liveStart > 0, "找不到 ExecutionTimerLive");
+  const liveEnd = src.indexOf("function ExecutionTimer(", liveStart);
+  const at = src.indexOf("useChatNow()");
+  assert.ok(at > liveStart && at < liveEnd, "useChatNow() 必须只在 ExecutionTimerLive 内");
+
+  // AssistantBubble 体内不许订阅
+  const bubbleStart = src.indexOf("function AssistantBubble(");
+  const bubbleEnd = src.indexOf("export const MessageBubble");
+  const body = src.slice(bubbleStart, bubbleEnd);
+  assert.ok(!body.includes("useChatNow()"), "AssistantBubble 本体不许订阅时钟");
+
+  // 已结束的气泡必须走不订阅的静态分支
+  assert.ok(
+    src.includes("ExecutionTimerStatic") && src.includes("isRunning ? ("),
+    "非运行态必须渲染不订阅时钟的静态秒表",
+  );
 });
