@@ -95,13 +95,33 @@ test("A4 切会话 ⇒ 清乐观行 + 清冻结标记", () => {
 
 // ---------------------------------------------------------------------------
 // A5 · 认亲判据**只有一份**（渲染层与 effect 共用 ⇒ 不会两处漂移）
+//
+// ★ [PC-阶段4 · 2026-12-07] 判据**搬家**了：原来比对字符串
+//   `m.clientMsgId === pendingUserMsg.clientMsgId` 内联在 ChatDetail 里；
+//   现在三类身份（user=clientMsgId / assistant=turnKey / supplement=inbox_id）
+//   统一收进 `src/lib/optimistic-merge.ts` 的 `mergeKeyOf()`。
+//   ⇒ 断言从「某个比对字符串出现一次」升级成「身份判据只有一处实现，
+//     且 ChatDetail 只接线、不内联」——语义比原来更强，不是放宽。
 // ---------------------------------------------------------------------------
-test("A5 client_msg_id 认亲判据全仓只许一份", () => {
-  const compares = src.match(/m\.clientMsgId === pendingUserMsg\.clientMsgId/g) || [];
+test("A5 认亲判据全仓只许一份（已收进 mergeKeyOf）", () => {
+  // ⛔ 旧的**内联**比对不许再出现在 ChatDetail（判据搬走后残留就是第二份）
+  const inlined = src.match(/m\.clientMsgId === pendingUserMsg\.clientMsgId/g) || [];
   assert.equal(
-    compares.length,
-    1,
-    "A5 认亲判据只许有一份（不许渲染层与 effect 各写一遍 ⇒ 会漂移）",
+    inlined.length,
+    0,
+    "A5 内联的 clientMsgId 比对应已收进 mergeKeyOf（残留 = 两份判据会漂移）",
+  );
+  // ✅ ChatDetail 必须**通过** mergeKeyOf 判亲（判据只有 lib 那一份）
+  assert.match(src, /mergeKeyOf\(pendingUserMsg\)/, "A5 ChatDetail 应调用 mergeKeyOf 判亲");
+  // ✅ 身份前缀的拼装只许在 lib 里（ChatDetail 自己拼 = 第二份实现）
+  for (const prefix of ["`cid:${", "`tk:${", "`supp:${"]) {
+    assert.ok(!src.includes(prefix), `A5 ChatDetail 不许自己拼身份前缀 ${prefix}`);
+  }
+  // ✅ 兜底：没有身份时才允许用内容判据（老服务端兼容路径必须保留）
+  assert.match(
+    src,
+    /m\.content === pendingUserMsg\.content/,
+    "A5 无身份时的内容兜底必须保留（老服务端行为不变）",
   );
 });
 

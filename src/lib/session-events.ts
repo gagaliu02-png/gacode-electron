@@ -102,3 +102,76 @@ export function readUserMessageProcessed(
   }
   return null;
 }
+
+/**
+ * ★ [PC-阶段4 · 2026-12-07] **新轮 user 行刚落库**的广播事件。
+ *
+ *   服务端 `session-events.js::emitUserRowCreated` 的帧形状（同样是**顶层** `events[]`）：
+ *
+ *     data: {"events":[{"type":"user_row_created","serverId":"123",
+ *            "clientMsgId":"01J…","turnKey":"tk_xxx","content":"…","createdAt":"…"}]}
+ *
+ *   ## 为什么 PC 必须消费它（这是「先双写后愈合」的根治点）
+ *
+ *     同一份身份服务端早就给了：`client_msg_id` 幂等 + `user_row_created` 精确回传。
+ *     Android 收到就**按身份原地插服务端那一行**（无双写）；PC 之前**完全没有消费点**
+ *     （全仓 grep `user_row_created` = 0 命中）⇒ 只能等终态后整表重拉 history 再猜认亲
+ *     ⇒ 猜的窗口里屏幕上是「乐观行 + 服务端行」两条。
+ *
+ *   ⚠️ **老服务端不发这个事件** ⇒ 读不到就是 null ⇒ 调用方保留现有 history 认亲兜底，
+ *     行为逐字不变。
+ *   ⚠️ 与 `user_message_processed` 一样：**必须在归一之前读**（它不是富事件，
+ *     归一层的「未知 type 跳过」会把它丢掉）。
+ */
+export interface UserRowCreatedEvent {
+  type: "user_row_created";
+  /** 服务端 user 行 id（**不透明字符串** —— bigint 走 JSON number 会丢精度）。 */
+  serverId: string;
+  /** 客户端幂等 id（端上按它对乐观行做 upsert）。 */
+  clientMsgId: string | null;
+  /** 新轮 turnKey（端上建 assistant 落点用）。 */
+  turnKey: string | null;
+  /** 用户正文（服务端权威值）。 */
+  content: string | null;
+  /** 落库时刻（ISO）。 */
+  createdAt: string | null;
+}
+
+/**
+ * `readUserRowCreated` —— 从一帧里读出「user 行已落库」事件。
+ *
+ * ⚠️ `events` 在**帧的顶层**（⛔ 不是 `rich_event` 事件里）—— 认错地方就收不到。
+ * ⚠️ 一帧里最多一条 ⇒ 命中就返回。
+ * ⚠️ `serverId` 缺失 ⇒ 这一条无用（没有服务端身份就没法 upsert）⇒ 跳过。
+ */
+export function readUserRowCreated(payload: unknown): UserRowCreatedEvent | null {
+  if (!payload || typeof payload !== "object") return null;
+  const events = (payload as { events?: unknown }).events;
+  if (!Array.isArray(events)) return null;
+  for (const ev of events) {
+    if (!ev || typeof ev !== "object") continue;
+    const o = ev as Record<string, unknown>;
+    if (o.type !== "user_row_created") continue;
+    const serverId = asTrimmed(o.serverId);
+    if (!serverId) continue;
+    return {
+      type: "user_row_created",
+      serverId,
+      clientMsgId: asTrimmed(o.clientMsgId),
+      turnKey: asTrimmed(o.turnKey),
+      content: typeof o.content === "string" ? o.content : null,
+      createdAt: typeof o.createdAt === "string" ? o.createdAt : null,
+    };
+  }
+  return null;
+}
+
+/** 去空白字符串；空 / 非字符串 / 非有限数字 ⇒ null。 */
+function asTrimmed(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const t = raw.trim();
+    return t.length > 0 ? t : null;
+  }
+  if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+  return null;
+}

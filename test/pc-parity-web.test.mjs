@@ -271,10 +271,10 @@ test("GC-G8-3 发送即插本地 user 行 (乐观上屏, 对标安卓 sendIntern
   // ★ [T-114 · 2026-11-23] 认亲判据提到**组件级**（messages 之前）——
   //   它要同时喂给「渲染层组 messages」和「认亲成功 ⇒ 冻结乐观行」那个 effect
   //   ⇒ 判据**只有一份**（不许两处漂移）⇒ 抠取范围要包含组件级那一块。
-  const adoptionMemo = src.slice(
-    src.indexOf("const { baseWithoutSplitTurn, historyHasSameUser }"),
-    src.indexOf("const { baseWithoutSplitTurn, historyHasSameUser }") + 6000,
-  );
+  // ★ [PC-阶段4 · 2026-12-07] 解构多了 historyHasSameAssistant（冻结行身份化撤除）
+  //   ⇒ 锚点改成只认前半截，免得以后再加字段又要改断言。
+  const adoptionAnchor = src.indexOf("const { baseWithoutSplitTurn, historyHasSameUser");
+  const adoptionMemo = src.slice(adoptionAnchor, adoptionAnchor + 8000);
   assert.ok(
     adoptionMemo.length > 100,
     "抠不到组件级认亲判据（historyHasSameUser 的定义处）",
@@ -288,24 +288,31 @@ test("GC-G8-3 发送即插本地 user 行 (乐观上屏, 对标安卓 sendIntern
   //   **提前撤掉** ⇒ 用户自己那条话在屏幕上「闪一下就没了」。
   //   ⇒ 有 client_msg_id ⇒ **逐字相等**才是同一条（物理同一条, 不是「看着像」）。
   const adoptSrc = adoptionMemo + messagesMemo;
+  // ★ [PC-阶段4] 身份判据搬进 mergeKeyOf 后，ChatDetail 不再直接读这个字段；
+  //   判据本体（clientMsgId → cid: 身份）在 lib/optimistic-merge.ts 里断言。
   assert.ok(
-    /pendingUserMsg\.clientMsgId/.test(adoptSrc),
-    "★ 撤掉临时行要用 **client_msg_id 精确匹配**（不是「同内容」猜）",
+    /mergeKeyOf\(pendingUserMsg\)/.test(adoptSrc) ||
+      /pendingUserMsg\.clientMsgId/.test(adoptSrc),
+    "★ 撤掉临时行要用 **身份精确匹配**（不是「同内容」猜）",
   );
+  // ★ [PC-阶段4] 精确匹配**搬进了** `mergeKeyOf()`（三类身份统一判据）
+  //   ⇒ 断言从「内联比对字符串」改成「走身份判据函数」, 语义不变（仍是逐字相等的身份）。
   assert.ok(
-    /m\.clientMsgId === pendingUserMsg\.clientMsgId/.test(adoptSrc),
-    "★ 精确匹配 = 两个 client_msg_id 逐字相等",
+    /mergeKeyOf\(pendingUserMsg\)/.test(adoptSrc) && /mergeKeyOf\(m\)/.test(adoptSrc),
+    "★ 精确匹配 = 用 mergeKeyOf 判身份逐字相等（判据在 lib/optimistic-merge.ts）",
   );
   assert.ok(
     /m\.content === pendingUserMsg\.content/.test(adoptSrc),
     "★ 老服务端 / 老数据（没有 client_msg_id）⇒ **原样落回**「同内容」判据（行为不变）",
   );
   // ★ [T-114] 判据**只有一份**（组件级那一份是唯一真值 ⇒ 渲染层与 effect 不会漂移）。
+  // ★ [PC-阶段4] 判据已**搬进 lib**（`mergeKeyOf`）⇒ ChatDetail 里内联比对必须为 0
+  //   （残留才是「两份判据」；判据本体只有 lib 那一份）。
   const clientIdCompares = src.match(/m\.clientMsgId === pendingUserMsg\.clientMsgId/g) || [];
   assert.equal(
     clientIdCompares.length,
-    1,
-    "★ client_msg_id 认亲判据**只许有一份**（不许渲染层与 effect 各写一遍）",
+    0,
+    "★ 内联的 client_msg_id 比对必须已收进 mergeKeyOf（残留 = 两份判据会漂移）",
   );
   // ★ [T-114] 认亲成功后**冻结**乐观行 —— 否则它会被反复加回/撤掉 ⇒「闪一下就没了」。
   assert.ok(
