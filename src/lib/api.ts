@@ -63,6 +63,43 @@ import { tryRefreshAccessToken } from "./auth-refresh";
 export const API_BASE = "https://www.gaga.sale/api/v1";
 
 /**
+ * ★ [T-342 登录保持 · 2026-12-08] 带 HTTP 状态码的错误对象。
+ *
+ * ## 为什么需要
+ *
+ * 原来统一 `throw new Error(msg)` ⇒ 调用方**拿不到状态码**，只能靠字符串匹配。
+ * 这导致 `auth.tsx` 的 hydrate 无法区分两类失败：
+ *
+ *   · **401 / 403** —— 服务端明确说「这枚 refresh token 废了」⇒ 该清盘、让用户重登
+ *   · **网络错误 / 超时 / 5xx** —— token 其实**完全有效**，只是这次没连上
+ *
+ * 混为一谈的后果是：任何一次网络抖动都会把有效 token 删掉 ⇒ 用户「每次启动都要重登」。
+ *
+ * ⇒ 现在错误带上 `status`，调用方按状态码决策，不再猜字符串。
+ */
+export interface HttpError extends Error {
+  /** HTTP 状态码；非 HTTP 层错误（fetch 抛的网络错）时为 undefined。 */
+  status?: number;
+}
+
+export function httpError(status: number, message: string): HttpError {
+  const err = new Error(message) as HttpError;
+  err.status = status;
+  return err;
+}
+
+/**
+ * 这个错误是不是「服务端明确拒绝了凭证」（而非网络抖动）。
+ *
+ * ⚠️ 只有 401 / 403 算。**5xx 不算** —— 那是服务端出问题，token 本身没问题，
+ *    下次启动应该继续用同一个 token 重试。
+ */
+export function isAuthRejected(err: unknown): boolean {
+  const s = (err as HttpError | undefined)?.status;
+  return s === 401 || s === 403;
+}
+
+/**
  * Auth state accessor — 延迟解析, 让 lib/auth.tsx 注册 useAuth 后再被读.
  * 避免 lib/api.ts 直接 import lib/auth.tsx 造成循环依赖.
  *
@@ -72,7 +109,18 @@ export const API_BASE = "https://www.gaga.sale/api/v1";
  */
 type AccessTokenGetter = () => string | null;
 type RefreshTokenGetter = () => string | null;
-type AuthClearer = () => void;
+/**
+ * 清除登录态的回调。
+ *
+ * ★ [T-342 登录保持 · 2026-12-08] 增 `reason` 参数：
+ *   - `'rejected'` = 服务端明确拒绝（401/403）⇒ 持久化 token 真废了，该清盘
+ *   - `'unknown'`  = 分不清（连续 401 但拿不到明确原因 / 网络问题）⇒ **保留** token
+ *
+ *   旧实现是无参的，所有清除都删文件 ⇒ 一次网络抖动就永久登出
+ *   （用户报「每次重启都要重登」的根因之一）。
+ */
+export type AuthClearReason = 'rejected' | 'unknown';
+type AuthClearer = (reason?: AuthClearReason) => void;
 
 export let getAccessToken: AccessTokenGetter = () => null;
 let getRefreshToken: RefreshTokenGetter = () => null;
@@ -186,9 +234,11 @@ export async function request<T>(
       // refresh 失败 → 清空 in-memory 状态 + 通知 UI 层 (App.tsx 的
       // AuthClearListener 会 toast + 跳 /login). Protected 路由也会
       // 在下次渲染时检测到 user=null 自动跳.
-      clearAuth();
+      // ★ [T-342] 这里**分不清**是真被拒还是网络问题 ⇒ 传 'unknown'，
+      //   上层只清内存、保留持久化 token（下次启动还能自动登录回来）。
+      clearAuth('unknown');
       window.dispatchEvent(new CustomEvent("gacode:auth-cleared"));
-      throw new Error("unauthorized");
+      throw httpError(401, "unauthorized");
     }
     // 用新 token 重发
     headers.set("Authorization", `Bearer ${fresh}`);
@@ -199,7 +249,9 @@ export async function request<T>(
     });
     // 二次 401 还是失败, 别再 refresh (避免死循环)
     if (res.status === 401) {
-      clearAuth();
+      // ★ [T-342] 刚换的新 token 又被 401 ⇒ 这次是**服务端明确拒绝**（rejected），
+      //   refresh token 本身很可能已经作废 ⇒ 允许上层清盘。
+      clearAuth('rejected');
       window.dispatchEvent(new CustomEvent("gacode:auth-cleared"));
       throw new Error("unauthorized");
     }
@@ -210,7 +262,7 @@ export async function request<T>(
   try {
     json = (await res.json()) as V2Response<T>;
   } catch {
-    throw new Error(`HTTP ${res.status} ${res.statusText}`);
+    throw httpError(res.status, `HTTP ${res.status} ${res.statusText}`);
   }
 
   if (!json || !json.ok) {
@@ -218,7 +270,7 @@ export async function request<T>(
       json?.error?.message ||
       json?.error?.code ||
       `HTTP ${res.status} ${res.statusText}`;
-    throw new Error(msg);
+    throw httpError(res.status, msg);
   }
 
   return json.data as T;

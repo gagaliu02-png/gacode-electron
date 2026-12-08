@@ -43,6 +43,7 @@ import {
 } from "react";
 import {
   authApi,
+  isAuthRejected,
   registerAuthAccessors,
   registerRefreshTokenGetter,
   registerSseAuthAccessor,
@@ -53,6 +54,7 @@ import { registerCancelAuthAccessors } from "./cancel";
 import { configureAuthRetry } from "./auth-retry";
 import { tryRefreshAccessToken } from "./auth-refresh";
 import { registerUploadAuthAccessors } from "./upload";
+import { diagLog } from "./diag";
 
 interface AuthContextValue {
   /** 当前 user (登录态) / null (未登录) */
@@ -199,12 +201,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // 路径也能更新内存 token + 拿 token 拼 /auth/refresh body.
   useEffect(() => {
     const snapshot = () => ({ token: accessToken });
-    registerAuthAccessors(() => accessToken, () => {
+    registerAuthAccessors(() => accessToken, (reason) => {
       setAccessTokenState(null);
       setRefreshTokenState(null);
       setUser(null);
-      // 清持久化文件 — fire-and-forget
-      void clearPersistedRefreshToken();
+      // ★ [T-342 登录保持 · 2026-12-08] **只有明确被拒才删盘**。
+      //
+      //   旧实现无条件删 ⇒ 一次网络抖动 / 5xx 就把 30 天有效的 refresh token
+      //   永久抹掉 ⇒ 用户「每次重启都要重登」（本次修的正是这个）。
+      //
+      //   reason='rejected'（401/403）⇒ token 真废了，删
+      //   reason='unknown'（分不清）    ⇒ 保留，下次启动还能自动登录回来
+      if (reason === 'rejected') {
+        diagLog("auth", "clearAuth(rejected): 服务端明确拒绝 ⇒ 清掉持久化 token");
+        void clearPersistedRefreshToken();
+      } else {
+        diagLog("auth", "clearAuth(unknown): 只清内存登录态，保留持久化 token");
+      }
     });
     registerRefreshTokenGetter(() => refreshToken);
     // stage 2: 取消 / 上传 fetch 也需要内存 token, 通过同一份 accessor 注入。
@@ -226,7 +239,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setAccessTokenState(null);
         setRefreshTokenState(null);
         setUser(null);
-        void clearPersistedRefreshToken();
+        // ★ [T-342 登录保持] 这里**不再删持久化 token**。
+        //
+        //   原因：这条路径由 SSE 续期失败触发，拿不到确切 HTTP 状态码
+        //   （可能是网络断、服务端重启、也可能是 token 真废了）。
+        //   在分不清的情况下删掉一个 30 天有效的凭证，代价远大于收益 ——
+        //   用户会「每次启动都要重登」（本次修的正是这个）。
+        //
+        //   ⇒ 只清**内存**登录态（本轮跳登录页），文件留着。
+        //     下次启动 hydrate 会用同一个 token 重试：
+        //       · 真废了 ⇒ 那时能拿到 401 ⇒ 按 rejected 分支清盘
+        //       · 只是网络问题 ⇒ 直接自动登录回来
+        diagLog("auth", "onAuthExpired: SSE 续期失败 ⇒ 只清内存登录态，保留持久化 token");
         window.dispatchEvent(new CustomEvent("gacode:auth-cleared"));
       },
     });
@@ -321,11 +345,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!persisted) {
         // 没持久化 token → 没登录, 直接跳 /login (ProtectedRoute 检测到
         // user=null 会跳). 不调 /auth/me (server 已不读 cookie 路径, 一定 401).
+        // ★ [T-338 诊断] 用户反馈「每次重启都要重登」⇒ 落盘定位到底是「没读到文件」
+        //   还是「refresh 被拒」。只记决策，不记 token 值。
+        diagLog("auth", "hydrate: 没有读到持久化 refreshToken ⇒ 判定未登录");
         setUser(null);
         setAccessTokenState(null);
         setLoading(false);
         return;
       }
+      diagLog("auth", `hydrate: 读到持久化 refreshToken（长度 ${persisted.length}）⇒ 开始 refresh`);
 
       // 有持久化 refreshToken → 先 refresh 拿新 accessToken + 新 refreshToken
       // (server 走 rotation, 旧 token 立刻失效).
@@ -363,13 +391,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             await clearPersistedRefreshToken();
           }
         }
-      } catch {
-        // refresh 失败 → 清盘 + 未登录
+      } catch (e) {
+        // ★ [T-342 登录保持 · 2026-12-08] refresh 失败的处置**必须按原因分类**。
+        //
+        //   旧实现：任何失败都 `clearPersistedRefreshToken()` ⇒ 把 30 天有效的
+        //   refresh token 永久删掉。后果（用户实测）：
+        //     ① 任一次网络抖动 / 服务端重启 / 代理切换 ⇒ token 被删
+        //     ② 下次启动读不到文件 ⇒ 直接判定未登录
+        //     ③ ⇒「每次重启都要重新登录」
+        //
+        //   新实现：
+        //     · 401/403（服务端明确拒绝）⇒ token 真的废了 ⇒ 清盘 + 跳登录
+        //     · 其它（网络 / 超时 / 5xx）⇒ token **完全有效** ⇒ 保留，下次启动再试
+        //     保留时仍然 setUser(null)（本轮没法自动登录），但**不删文件** ⇒
+        //     下次网络好了就能自动登录回来。
+        const err = e as { status?: number; code?: string; message?: string } | undefined;
+        const rejected = isAuthRejected(e);
+        diagLog(
+          "auth",
+          (rejected
+            ? "hydrate: refresh 被服务端拒绝（凭证真失效）⇒ 清盘并跳登录"
+            : "hydrate: refresh 临时失败（网络/5xx）⇒ 保留 token，下次启动重试")
+            + ` | status=${err?.status ?? "-"}`
+            + ` code=${err?.code ?? "-"}`
+            + ` msg=${(err?.message ?? String(e) ?? "").slice(0, 160)}`,
+        );
         if (!cancelled) {
           setUser(null);
           setAccessTokenState(null);
           setRefreshTokenState(null);
-          await clearPersistedRefreshToken();
+          if (rejected) {
+            await clearPersistedRefreshToken();
+          }
+          // ⛔ 临时失败时**不删** —— 这是本次修复的核心。
         }
       } finally {
         if (!cancelled) setLoading(false);
