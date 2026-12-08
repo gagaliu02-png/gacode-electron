@@ -269,6 +269,30 @@ export function upsertExternalTab(
   if (tab.origin === "agent") pendingSelectByScope[key] = tab.tabId;
 }
 
+/**
+ * ★ [T-338 Step1.6] 改一个外部 tab 在账本里记的 url（用户在地址栏让它导航之后）。
+ *
+ * 为什么必须跟：主进程那边 `gacode:navigate-browser-tab` 只改**池里**的 url，
+ *   渲染层账本还留着旧地址 ⇒ 用户切到别的 tab 再切回来，地址栏会显示**旧 url**
+ *   （页面其实已经在新地址了）。
+ *
+ * ⚠️ 只改 url，**不碰** `scope` / `origin` / `active` —— 导航不改变归属。
+ * ⚠️ tab 不在这个 scope 的账里 ⇒ 静默无操作（可能已被关掉）。
+ */
+export function setExternalTabUrl(
+  scope: string,
+  tabId: string,
+  url: string,
+): void {
+  const key = normalizeBrowserScope(scope);
+  const cur = snapshotOf(key);
+  if (!cur.tabs.some((t) => t.id === tabId && t.url !== url)) return;
+  commit(key, {
+    tabs: cur.tabs.map((t) => (t.id === tabId ? { ...t, url } : t)),
+    activeId: cur.activeId,
+  });
+}
+
 /** 取出（并清掉）该 scope「等着被选中」的 tab id。 */
 export function consumePendingSelectId(
   scope: string = DEFAULT_BROWSER_SCOPE,
@@ -284,6 +308,53 @@ export function peekPendingSelectId(
   scope: string = DEFAULT_BROWSER_SCOPE,
 ): string | null {
   return pendingSelectByScope[normalizeBrowserScope(scope)] ?? null;
+}
+
+// ===========================================================================
+// ★ [T-338 Step1.5] 「等着给用户展示」的 scope（窗口失焦时不抢屏，切回来补开）
+// ===========================================================================
+
+/**
+ * ★ [T-338 Step1.5] 「等着给用户展示」的 scope。
+ *
+ * 场景：agent 在 session A 开了浏览器，但窗口不在前台 ⇒ 不能强行抢屏，
+ *   先记下来；用户把窗口切回来时再打开该 session 的侧边栏面板。
+ * ⚠️ 只记**最新**一个（同 `pendingSelectId` 的策略），避免堆积。
+ *
+ * 与 `pendingSelectByScope` 的区别（别混）：
+ *   - `pendingSelectByScope` = 「面板**已经**开着，但还没选到那个 tab」⇒ 面板内消费；
+ *   - `pendingRevealScope`  = 「面板**还没**打开，因为窗口不在前台」⇒ 宿主层消费。
+ */
+let pendingRevealScope: string | null = null;
+
+/** 记下「有东西等着给用户展示」（窗口失焦时由宿主层调用）。 */
+export function setPendingReveal(scope: string): void {
+  pendingRevealScope = normalizeBrowserScope(scope);
+}
+
+/**
+ * 取出（并清掉）pending reveal —— **只在自己这个 scope 上消费**。
+ * 传别的 scope ⇒ 返回 `null` 且**不动**原来的记录（不是这个用户的）。
+ */
+export function consumePendingReveal(scope?: string): string | null {
+  const key = normalizeBrowserScope(scope);
+  if (pendingRevealScope !== key) return null;
+  const out = pendingRevealScope;
+  pendingRevealScope = null;
+  return out;
+}
+
+/** 当前 pending reveal 的 scope（只读，不消费）。 */
+export function peekPendingReveal(): string | null {
+  return pendingRevealScope;
+}
+
+/**
+ * 判断「有没有等着展示、且属于指定 session 的」。
+ * 返回 `true` 时**不消费**（由调用方真正打开面板后再 `consumePendingReveal`）。
+ */
+export function hasPendingRevealFor(scope: string): boolean {
+  return pendingRevealScope === normalizeBrowserScope(scope);
 }
 
 /**
@@ -350,6 +421,9 @@ export function clearScope(scope: string = DEFAULT_BROWSER_SCOPE): void {
   delete stateByScope[key];
   delete pendingSelectByScope[key];
   delete paneTabsByScope[key];
+  // ★ [T-338 Step1.5] 作用域被销毁 ⇒ 「等着展示」的记录一并作废
+  //   （否则切回这个 session 时会弹出一次早已过期的面板）。
+  if (pendingRevealScope === key) pendingRevealScope = null;
   if (had) emit(key);
 }
 
@@ -702,4 +776,6 @@ export function __resetBrowserTabsForTest(): void {
     delete listenersByScope[key];
   }
   lastPanelBrowserSessionId = null;
+  // ★ [T-338 Step1.5] pending reveal 也要清（否则跨测试串台）
+  pendingRevealScope = null;
 }

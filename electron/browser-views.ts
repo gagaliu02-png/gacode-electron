@@ -164,6 +164,317 @@ export interface BrowserViewHost {
 /** tab 的来源。 */
 export type TabOrigin = 'agent' | 'renderer';
 
+// ===========================================================================
+// 加载诊断（T-338 Step1）—— 「这个页面为什么打不开 / 白屏」
+// ===========================================================================
+//
+// ## 为什么要有这一层
+//
+// 之前：`did-fail-load` 全仓一个都没监听；`console-message` 只挂在**主窗口**上
+// ⇒ BrowserView 里页面 404 / 被墙 / JS 崩了，端侧工具什么都读不到
+// ⇒ `pc_browser_snapshot` 返回 `{text:"", elements:[]}`，模型只能看到一片空白。
+//
+// 现在：每条 tab 带一份诊断，导航开始时清空、事件到了往里追加，
+// 端侧工具按这份数据回一句话结论（`summary`）。
+//
+// ⚠️ 上限**硬性生效**（console ≤ 50 / failedLoads ≤ 20，超出丢最旧）
+//   —— 大页面 / 死循环报错的站点能刷出几万条 console，不限就是内存 + 上下文双爆。
+
+/** 诊断的上限（超出丢最旧）。 */
+export const DIAGNOSTICS_LIMITS = {
+  /** 页面 console 最多留多少条。 */
+  CONSOLE: 50,
+  /** 子资源加载失败最多留多少条。 */
+  FAILED_LOADS: 20,
+  /** 单条 console message 最多多少字符。 */
+  MESSAGE_CHARS: 500,
+  /** console 的来源文件最多多少字符。 */
+  SOURCE_CHARS: 200,
+  /** URL 最多多少字符（防止 data: / 超长 query 撑爆）。 */
+  URL_CHARS: 500,
+} as const;
+
+/** 主框架加载失败（`did-fail-load` 且 `isMainFrame = true`）。 */
+export interface BrowserLoadError {
+  /** Chromium 的 net error（负数，如 -105 ERR_NAME_NOT_RESOLVED）。 */
+  code: number;
+  /** 描述（如 `ERR_NAME_NOT_RESOLVED`）。 */
+  desc: string;
+  url: string;
+}
+
+/** 子资源（图片 / 脚本 / XHR）加载失败。 */
+export interface BrowserFailedLoad {
+  url: string;
+  code: number;
+  desc: string;
+}
+
+/** 页面 console 的 warning / error。 */
+export interface BrowserConsoleMessage {
+  /** `'warning'` | `'error'`。 */
+  level: string;
+  message: string;
+  /** 行号（0 = 浏览器不知道）。 */
+  line: number;
+  /** 来源文件 URL（可能为空串）。 */
+  source: string;
+}
+
+/** 一条 tab 的加载诊断。 */
+export interface BrowserDiagnostics {
+  /** `did-navigate` 拿到的 HTTP 状态码（`null` = 未知 / 非 HTTP）。 */
+  httpStatus: number | null;
+  /** 主框架加载失败。 */
+  loadError: BrowserLoadError | null;
+  /** 子资源加载失败（上限 `DIAGNOSTICS_LIMITS.FAILED_LOADS`）。 */
+  failedLoads: BrowserFailedLoad[];
+  /** 页面 console 的 warning / error（上限 `DIAGNOSTICS_LIMITS.CONSOLE`）。 */
+  console: BrowserConsoleMessage[];
+  /** 最近一次（主框架）导航开始的时间 —— 判断「是不是还在加载」。 */
+  navStartedAt: number | null;
+  /** 是否已加载完成（`did-finish-load`）。 */
+  didFinishLoad: boolean;
+  /** ★ 当前已提交的 URL（`did-navigate` 更新；`null` = 还没有一次提交成功的导航）。 */
+  currentUrl: string | null;
+}
+
+/** 空诊断（新 tab / 导航开始时）。 */
+export function emptyDiagnostics(): BrowserDiagnostics {
+  return {
+    httpStatus: null,
+    loadError: null,
+    failedLoads: [],
+    console: [],
+    navStartedAt: null,
+    didFinishLoad: false,
+    currentUrl: null,
+  };
+}
+
+/**
+ * ★ [T-338 Step1] 这个 `did-fail-load` 的 errorCode 是不是「正常中断」。
+ *
+ * `-3` = `ERR_ABORTED`：用户点了别的链接 / 被重定向 / 页面自己 `stop()`。
+ * ⇒ ⛔ **不能**当成加载失败上报，否则每次正常导航都会误报一条「页面加载失败」。
+ *
+ * ⚠️ [T-338 实测] 除了 `-3`，`-27` (`ERR_BLOCKED_BY_RESPONSE`) 也常见于
+ *    被 X-Frame-Options / CSP 拦下的资源 —— 那**是**真问题，照常记。
+ */
+export function isBenignLoadErrorCode(code: number): boolean {
+  return code === -3;
+}
+
+/**
+ * ★ [T-338 Step1] 把一次 `did-fail-load` 归类成诊断增量（纯函数 ⇒ 单测直接打）。
+ *
+ * ⚠️ 逻辑放在**池层**（不是 `main.ts` 的事件回调里）⇒ 「-3 不算失败」这条
+ *    能被单测直接覆盖，而不是只能靠源码静态断言。
+ *
+ * @returns 要追加的增量；`null` = **忽略**（正常中断：`-3 ERR_ABORTED`）。
+ */
+export function loadFailurePatch(args: {
+  errorCode: number;
+  errorDescription: string;
+  validatedURL: string;
+  isMainFrame: boolean;
+}): DiagnosticsPatch | null {
+  const code = Number(args.errorCode);
+  if (!Number.isFinite(code) || isBenignLoadErrorCode(code)) return null;
+  const url = clampText(args.validatedURL, DIAGNOSTICS_LIMITS.URL_CHARS);
+  const desc = clampText(args.errorDescription, DIAGNOSTICS_LIMITS.MESSAGE_CHARS);
+  return args.isMainFrame
+    ? { loadError: { code, desc, url } }
+    : { failedLoads: { url, code, desc } };
+}
+
+/**
+ * ★ [T-338 Step1] 把一次 `console-message` 归类成诊断增量（纯函数）。
+ *
+ * ⚠️ 只记 warning（`level = 2`）/ error（`level = 3`）—— verbose/info 是噪音，
+ *    记下来只会把 50 条预算占满，反而把真正的错误挤掉。
+ *
+ * @returns 要追加的增量；`null` = 忽略。
+ */
+export function consoleMessagePatch(args: {
+  level: number;
+  message: unknown;
+  line: number;
+  sourceId: unknown;
+}): DiagnosticsPatch | null {
+  const level = Number(args.level);
+  if (!Number.isFinite(level) || level < 2) return null;
+  return {
+    console: {
+      level: level >= 3 ? 'error' : 'warning',
+      message: clampText(args.message, DIAGNOSTICS_LIMITS.MESSAGE_CHARS),
+      line: Number.isFinite(args.line) ? Math.trunc(args.line) : 0,
+      source: clampText(args.sourceId, DIAGNOSTICS_LIMITS.SOURCE_CHARS),
+    },
+  };
+}
+
+/**
+ * 诊断的**增量**（`appendDiagnostics` 的入参）。
+ *
+ * ⚠️ 数组字段收的是**单条**（不是整个数组）—— 追加语义，上限由池强制。
+ */
+export interface DiagnosticsPatch {
+  httpStatus?: number | null;
+  /** 传 `null` = 显式清掉（不是「没改」）。 */
+  loadError?: BrowserLoadError | null;
+  failedLoads?: BrowserFailedLoad;
+  console?: BrowserConsoleMessage;
+  navStartedAt?: number | null;
+  didFinishLoad?: boolean;
+  currentUrl?: string | null;
+}
+
+/** 按字符上限截断（不切坏内容也不会无限长）。 */
+function clampText(value: unknown, max: number): string {
+  return String(value == null ? '' : value).slice(0, max);
+}
+
+/**
+ * ★ [T-338 Step1] 三态：`loading` / `ok` / `failed`。
+ *
+ * - `failed`：主框架加载报错，**或** HTTP 状态码 ≥ 400；
+ * - `loading`：还没 `did-finish-load`（且没失败）；
+ * - `ok`：加载完成且没报错。
+ */
+export function diagnosticsState(diag: BrowserDiagnostics): 'loading' | 'ok' | 'failed' {
+  if (diag.loadError) return 'failed';
+  if (typeof diag.httpStatus === 'number' && diag.httpStatus >= 400) return 'failed';
+  if (!diag.didFinishLoad) return 'loading';
+  return 'ok';
+}
+
+/**
+ * ★ [T-338 Step1] `summary` —— **给人 / 模型看的一句话结论**。
+ *
+ * 这是这套诊断最有价值的产出：模型不必自己读 console 数组推理，
+ * 一眼就知道「404 / 被墙 / 要登录 / JS 崩了 / 还在加载」。
+ *
+ * ## 生成规则（顺序即优先级）
+ *
+ * 1. 主框架 `loadError` ⇒ `页面加载失败：<人话原因>（net error <code> <desc>）`；
+ * 2. `httpStatus >= 400` ⇒ `页面加载失败：HTTP <code> <短语>（<人话原因>）`；
+ * 3. 还没加载完 ⇒ `页面仍在加载（已等待约 N 秒）…`；
+ * 4. 加载完了但有 console error ⇒ `页面已加载，但控制台有 N 条错误…（可能内容空白）`；
+ * 5. 加载完了、有子资源失败 ⇒ `页面已加载，但 N 个子资源加载失败…`；
+ * 6. 其余 ⇒ `页面正常加载${httpStatus ? `（HTTP xxx）` : ''}`；
+ *
+ * ⚠️ 一律**先给结论**，再给可操作线索 —— 不是罗列数据（那是数组字段的活）。
+ */
+export function summarizeDiagnostics(
+  diag: BrowserDiagnostics,
+  opts?: { now?: number; url?: string | null },
+): string {
+  const url = opts?.url ?? diag.currentUrl;
+
+  // ── 1. 主框架加载失败 ──
+  if (diag.loadError) {
+    const e = diag.loadError;
+    // ⚠️ errorCode -3 (ERR_ABORTED) 是正常中断 ⇒ 池层就不会存成 loadError。
+    return `页面加载失败：${humanizeNetError(e.code, e.desc)}（net error ${e.code} ${e.desc}）`;
+  }
+
+  // ── 2. HTTP 状态码异常 ──
+  if (typeof diag.httpStatus === 'number' && diag.httpStatus >= 400) {
+    return `页面加载失败：HTTP ${diag.httpStatus} ${httpStatusPhrase(diag.httpStatus)}`;
+  }
+
+  // ── 3. 还在加载 ──
+  if (!diag.didFinishLoad) {
+    const started = diag.navStartedAt;
+    const now = opts?.now ?? Date.now();
+    const waited = typeof started === 'number' && now > started ? now - started : null;
+    const secs = waited === null ? null : Math.round(waited / 100) / 10;
+    return secs === null
+      ? '页面仍在加载中（还没有完成回调）—— 稍后再 snapshot 一次；若一直这样，可能服务端不响应。'
+      : `页面仍在加载中（已等待约 ${secs} 秒）—— 稍后再 snapshot 一次；若一直这样，可能是服务端不响应或连接被挂住。`;
+  }
+
+  // ── 4. 加载完了但有 console 错误（白屏最常见的原因）──
+  const consoleErrors = diag.console.filter((c) => c.level === 'error');
+  if (consoleErrors.length > 0) {
+    const first = consoleErrors[0]!.message.slice(0, 120);
+    return `页面已加载，但控制台有 ${consoleErrors.length} 条错误（可能导致内容空白）：${first}`;
+  }
+
+  // ── 5. 加载完了但子资源挂了 ──
+  if (diag.failedLoads.length > 0) {
+    const first = diag.failedLoads[0]!;
+    return `页面已加载，但 ${diag.failedLoads.length} 个子资源加载失败（可能缺图/样式/接口数据）：${first.desc || first.code} ${first.url}`.slice(0, 300);
+  }
+
+  // ── 6. 正常 ──
+  const code = typeof diag.httpStatus === 'number' && diag.httpStatus > 0 ? `（HTTP ${diag.httpStatus}）` : '';
+  return `页面正常加载${code}${url ? `：${url}` : ''}`;
+}
+
+/** Chromium net error ⇒ 一句话人话原因（认不出来就回描述本身）。 */
+export function humanizeNetError(code: number, desc: string): string {
+  switch (code) {
+    case -3: return '加载被中断（通常是用户/页面自己取消了这次导航）';
+    case -6: return '文件找不到（FILE_NOT_FOUND）';
+    case -7: return '连接超时 —— 服务端没响应，或者被网络/防火墙挡了';
+    case -21: return '网络配置被改了（NETWORK_CHANGED）—— 通常是切换 Wi-Fi / 代理导致';
+    case -100: return '连接被关闭（CONNECTION_CLOSED）';
+    case -101: return '连接被重置 —— 常见于被墙 / 被中间设备拦截';
+    case -102: return '服务器拒绝连接 —— 端口没开或服务没起';
+    case -104: return '连接失败 —— 网络不通';
+    case -105: return '域名解析失败 —— 域名写错、DNS 有问题，或该域名被墙';
+    case -106: return '本机没有网络（网卡/DNS 断了）';
+    case -109: return '主机不可达';
+    case -118: return '连接超时 —— 服务端没响应，或者被墙';
+    case -130: return '代理连接失败 —— 检查本机代理设置';
+    case -137: return '域名解析失败（NAME_RESOLUTION_FAILED）';
+    case -200: return '证书无效（CERT_COMMON_NAME_INVALID）';
+    case -201: return '证书已过期或尚未生效（CERT_DATE_INVALID）';
+    case -202: return '证书签发机构不受信任（CERT_AUTHORITY_INVALID）—— 可能是自签/中间人代理';
+    case -207: return '证书与站点不匹配（CERT_INVALID）';
+    case -300: return '无效的 URL 或协议';
+    case -324: return '服务器返回空响应（EMPTY_RESPONSE）—— 连接建立了但什么都没有';
+    case -501: return '不支持的协议';
+    default: return desc ? `加载出错（${desc}）` : '加载出错';
+  }
+}
+
+/** HTTP 状态码 ⇒ 短语 + 人话可能原因。 */
+export function httpStatusPhrase(status: number): string {
+  const phrases: Record<number, string> = {
+    400: '请求不合法（Bad Request）',
+    401: '需要登录（Unauthorized）',
+    403: 'Forbidden（可能是防盗链 / 需要登录 / IP 被封）',
+    404: 'Not Found（页面不存在）',
+    405: '方法不被允许（Method Not Allowed）',
+    406: '内容协商失败（Not Acceptable）',
+    408: '请求超时（Request Timeout）',
+    409: '冲突（Conflict）',
+    410: '页面已删除（Gone）',
+    412: '前置条件失败（Precondition Failed）',
+    418: "I'm a teapot",
+    429: '请求太频繁被限流（Too Many Requests）',
+    451: '因法律原因不可用（Unavailable For Legal Reasons）',
+    500: '服务器内部错误（Internal Server Error）',
+    501: '服务器不支持该功能（Not Implemented）',
+    502: '网关错误（Bad Gateway）—— 上游服务挂了',
+    503: '服务不可用（Service Unavailable）—— 服务器过载或维护',
+    504: '网关超时（Gateway Timeout）—— 上游服务没响应',
+    520: 'Cloudflare 未知错误',
+    521: 'Cloudflare：源站拒绝连接',
+    522: 'Cloudflare：连接源站超时',
+    523: 'Cloudflare：源站不可达',
+    524: 'Cloudflare：源站响应超时',
+  };
+  const base = phrases[status];
+  if (base) return base;
+  if (status >= 500) return '服务器错误（Server Error）';
+  if (status >= 400) return '请求被拒绝（Client Error）';
+  return '非正常状态码';
+}
+
 /** 池里的一条 tab。 */
 export interface PoolEntry {
   view: BrowserView;
@@ -184,6 +495,13 @@ export interface PoolEntry {
   /** 当前是不是"停靠可见"状态。 */
   docked: boolean;
   lastUsedAt: number;
+  /**
+   * ★ [T-338 Step1] 加载诊断 —— 让 agent 能回答「这个页面为什么打不开 / 白屏」。
+   *
+   * ⚠️ 只由 `BrowserViewPool` 的 `resetDiagnostics` / `appendDiagnostics` 写，
+   *    外部只读（`getDiagnostics` 返回的是**副本**，改了也不影响池）。
+   */
+  diagnostics: BrowserDiagnostics;
 }
 
 /** 对外暴露的 tab 摘要（给渲染层画 tab 条用）。 */
@@ -327,6 +645,8 @@ export class BrowserViewPool {
       rect: null,
       docked: false,
       lastUsedAt: Date.now(),
+      // ★ [T-338 Step1] 每条 tab 自带一份诊断（空 = 还没开始导航）
+      diagnostics: emptyDiagnostics(),
     };
     this.tabs.set(tabId, entry);
     return entry;
@@ -618,4 +938,208 @@ export class BrowserViewPool {
     this.contentRects.clear();
     this.activeScopeTab.clear();
   }
+
+  // ── 加载诊断（T-338 Step1）────────────────────────────────────────────
+
+  /**
+   * ★ [T-338 Step1] 读一条 tab 的诊断（**副本** —— 外部改不动池里的状态）。
+   *
+   * ⚠️ tab 不存在 ⇒ `null`（⛔ 不造一份空诊断糊弄 —— 那会让端侧把
+   *    「tab 已被关掉」误报成「页面还在加载」）。
+   */
+  getDiagnostics(tabId: string): BrowserDiagnostics | null {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return null;
+    const d = entry.diagnostics;
+    return {
+      httpStatus: d.httpStatus,
+      loadError: d.loadError ? { ...d.loadError } : null,
+      failedLoads: d.failedLoads.map((x) => ({ ...x })),
+      console: d.console.map((x) => ({ ...x })),
+      navStartedAt: d.navStartedAt,
+      didFinishLoad: d.didFinishLoad,
+      currentUrl: d.currentUrl,
+    };
+  }
+
+  /**
+   * ★ [T-338 Step1] **导航开始时清空**（`did-start-loading` / `did-navigate` 调）。
+   *
+   * ⛔ **必须做** —— 不清的话新页面会带着上一个页面的错误
+   *    ⇒ 模型看到「404」但页面其实是好的（或者反之）。
+   *
+   * @param url 新页面的 URL（给了就顺手记下；不给 ⇒ `null`，等 `did-navigate` 补）。
+   */
+  resetDiagnostics(tabId: string, url?: string | null): boolean {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return false;
+    entry.diagnostics = emptyDiagnostics();
+    entry.diagnostics.currentUrl = typeof url === 'string' && url ? clampText(url, DIAGNOSTICS_LIMITS.URL_CHARS) : null;
+    return true;
+  }
+
+  /**
+   * ★ [T-338 Step1] 往诊断里追加一条（**内部用** —— 只有 `main.ts` 的事件回调该调它）。
+   *
+   * ## 语义
+   *
+   * - 标量字段（`httpStatus` / `loadError` / `navStartedAt` / `didFinishLoad`）：
+   *   **给了才改**（`undefined` = 不动；`loadError: null` = 显式清掉）。
+   * - 数组字段（`console` / `failedLoads`）：**单条追加**，超出上限**丢最旧**。
+   * - 文本一律截断（URL 500 / message 500 / source 200）⇒ 防大页面撑爆。
+   *
+   * @returns 条目存在并写成功 ⇒ `true`（tab 已不在池里 ⇒ `false`，静默，不抛）。
+   */
+  appendDiagnostics(tabId: string, patch: DiagnosticsPatch): boolean {
+    const entry = this.tabs.get(tabId);
+    if (!entry || !patch || typeof patch !== 'object') return false;
+    const d = entry.diagnostics;
+
+    if (patch.httpStatus !== undefined) {
+      // ⚠️ 非 HTTP 导航给的是 -1 / 0 ⇒ 归一成 null（「未知」），不装成真实状态码。
+      const n = typeof patch.httpStatus === 'number' && Number.isFinite(patch.httpStatus) ? patch.httpStatus : null;
+      d.httpStatus = n !== null && n > 0 ? n : null;
+    }
+
+    if (patch.loadError !== undefined) {
+      if (patch.loadError === null) {
+        d.loadError = null;
+      } else {
+        d.loadError = {
+          code: Number(patch.loadError.code) || 0,
+          desc: clampText(patch.loadError.desc, DIAGNOSTICS_LIMITS.MESSAGE_CHARS),
+          url: clampText(patch.loadError.url, DIAGNOSTICS_LIMITS.URL_CHARS),
+        };
+      }
+    }
+
+    if (patch.failedLoads !== undefined) {
+      const item = patch.failedLoads;
+      d.failedLoads.push({
+        url: clampText(item?.url, DIAGNOSTICS_LIMITS.URL_CHARS),
+        code: Number(item?.code) || 0,
+        desc: clampText(item?.desc, DIAGNOSTICS_LIMITS.MESSAGE_CHARS),
+      });
+      // ⛔ 上限硬性生效：超出丢**最旧**
+      if (d.failedLoads.length > DIAGNOSTICS_LIMITS.FAILED_LOADS) {
+        d.failedLoads.splice(0, d.failedLoads.length - DIAGNOSTICS_LIMITS.FAILED_LOADS);
+      }
+    }
+
+    if (patch.console !== undefined) {
+      const item = patch.console;
+      d.console.push({
+        level: clampText(item?.level, 16) || 'warning',
+        message: clampText(item?.message, DIAGNOSTICS_LIMITS.MESSAGE_CHARS),
+        line: Number.isFinite(item?.line) ? Math.trunc(item?.line as number) : 0,
+        source: clampText(item?.source, DIAGNOSTICS_LIMITS.SOURCE_CHARS),
+      });
+      // ⛔ 上限硬性生效：超出丢**最旧**
+      if (d.console.length > DIAGNOSTICS_LIMITS.CONSOLE) {
+        d.console.splice(0, d.console.length - DIAGNOSTICS_LIMITS.CONSOLE);
+      }
+    }
+
+    if (patch.navStartedAt !== undefined) d.navStartedAt = patch.navStartedAt;
+    if (patch.didFinishLoad !== undefined) d.didFinishLoad = !!patch.didFinishLoad;
+    if (patch.currentUrl !== undefined) {
+      d.currentUrl = patch.currentUrl ? clampText(patch.currentUrl, DIAGNOSTICS_LIMITS.URL_CHARS) : null;
+    }
+    return true;
+  }
+
+  /**
+   * ★ [T-338 Step1] 一条 tab 的**对外诊断视图**（端侧工具直接用）。
+   *
+   * 把内部诊断 + 当前 URL 合成业务口径：`ok` / `url` / `httpStatus` / `load` /
+   * `console` / `failedLoads` / `summary`。
+   *
+   * @param opts.consoleLimit / opts.failedLoadsLimit 输出截断（默认不截 —— 内部已封顶）。
+   * @param opts.now 判定「还在加载多久」用的时间（单测注入固定值）。
+   */
+  buildDiagnosticsReport(
+    tabId: string,
+    opts?: {
+      url?: string | null;
+      consoleLimit?: number;
+      failedLoadsLimit?: number;
+      now?: number;
+    },
+  ): BrowserDiagnosticsReport | null {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return null;
+    return toDiagnosticsReport(entry.diagnostics, {
+      url: opts?.url ?? entry.url,
+      consoleLimit: opts?.consoleLimit,
+      failedLoadsLimit: opts?.failedLoadsLimit,
+      now: opts?.now,
+    });
+  }
+}
+
+// ===========================================================================
+// 对外诊断视图（T-338 Step1）
+// ===========================================================================
+
+/** 端侧工具 / 模型看到的诊断形状。 */
+export interface BrowserDiagnosticsReport {
+  /** 结论：`false` 表示「页面没正常打开」（失败或还在加载）。 */
+  ok: boolean;
+  /** 当前 tab 的 URL（池里登记的）。 */
+  url: string;
+  /** HTTP 状态码（`null` = 未知）。 */
+  httpStatus: number | null;
+  load: {
+    state: 'loading' | 'ok' | 'failed';
+    /** 主框架的错误（没失败 ⇒ 不出现）。 */
+    error?: { code: number; desc: string; url: string };
+  };
+  /** 页面 console 的 warning/error（已截断）。 */
+  console: BrowserConsoleMessage[];
+  /** 子资源加载失败（已截断）。 */
+  failedLoads: BrowserFailedLoad[];
+  /** ★ 一句话结论（给人 / 模型看）。 */
+  summary: string;
+}
+
+/**
+ * ★ [T-338 Step1] 把内部诊断压成**对外视图**（纯函数 ⇒ 可单测）。
+ *
+ * ⚠️ `ok` 的口径：`state === 'ok'` 才是 `true`。
+ *    还在加载（`loading`）算 `false` —— 「没打开」和「打开了」是模型要区分的第一件事。
+ */
+export function toDiagnosticsReport(
+  diag: BrowserDiagnostics,
+  opts?: {
+    url?: string | null;
+    consoleLimit?: number;
+    failedLoadsLimit?: number;
+    now?: number;
+  },
+): BrowserDiagnosticsReport {
+  const url = opts?.url ?? diag.currentUrl ?? '';
+  const state = diagnosticsState(diag);
+  const consoleLimit = normalizeLimit(opts?.consoleLimit);
+  const failedLimit = normalizeLimit(opts?.failedLoadsLimit);
+  return {
+    ok: state === 'ok',
+    url,
+    httpStatus: diag.httpStatus,
+    load: {
+      state,
+      ...(diag.loadError
+        ? { error: { code: diag.loadError.code, desc: diag.loadError.desc, url: diag.loadError.url } }
+        : {}),
+    },
+    // ⚠️ 截断取**最后 N 条**（最新的更能解释当前的空白）
+    console: consoleLimit === null ? diag.console.map((x) => ({ ...x })) : diag.console.slice(-consoleLimit).map((x) => ({ ...x })),
+    failedLoads: failedLimit === null ? diag.failedLoads.map((x) => ({ ...x })) : diag.failedLoads.slice(-failedLimit).map((x) => ({ ...x })),
+    summary: summarizeDiagnostics(diag, { now: opts?.now, url }),
+  };
+}
+
+/** 输出条数上限归一：`undefined` / 非法 / ≤0 ⇒ `null`（不截）。 */
+function normalizeLimit(n: unknown): number | null {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return null;
+  return Math.trunc(n);
 }

@@ -64,6 +64,18 @@ export interface GacodeBridge {
   isWindowFocused: () => Promise<boolean>;
 
   /**
+   * ★ [T-338 Step1.5] 订阅「窗口焦点变化」（主进程 → 渲染层）。
+   *
+   * 与 `isWindowFocused()` 互补：那个是**主动问一次**，这个是**被动收变化**。
+   * 用途：agent 开浏览器时窗口不在前台 ⇒ 渲染层记一笔 pending reveal，
+   *   用户把窗口切回来（收到 `{ focused: true }`）时补开侧边栏浏览器面板。
+   * 返回的函数调用 = 取消订阅。
+   */
+  onWindowFocusChanged: (
+    callback: (e: { focused: boolean }) => void,
+  ) => () => void;
+
+  /**
    * 监听「用户点了 Windows Toast」事件 (C4-11, 主进程 → 渲染层)。
    * payload = 站内路由 path (外链由主进程自己 shell.openExternal, 不走这里)。
    * 返回的函数调用 = 取消订阅。
@@ -98,6 +110,18 @@ export interface GacodeBridge {
 
   /** 提到顶层 (BrowserView 允许多层堆叠)。 */
   focusBrowserTab: (tabId: string) => void;
+
+  /**
+   * ★ [T-338 Step1.6] 让一个**已存在**的 tab 导航到新地址（地址栏可编辑用）。
+   *
+   * ⚠️ 只接受 `http:` / `https:` —— 渲染层拦一次，主进程再拦一次（纵深防御）。
+   * ⚠️ 导航**不改变**该 tab 的 `scope` / `origin`（归属不变）。
+   * 失败（tab 已关 / 协议不允许 / 加载报错）⇒ `{ ok: false, error }`，不抛。
+   */
+  navigateBrowserTab: (
+    tabId: string,
+    url: string,
+  ) => Promise<{ ok: boolean; error?: string }>;
 
   /**
    * 监听 BrowserView 关闭事件 (主进程 → 渲染层)。

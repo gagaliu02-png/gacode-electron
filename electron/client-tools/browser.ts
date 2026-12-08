@@ -36,6 +36,9 @@
 
 import type { BrowserView } from 'electron';
 import type { ClientToolArtifact, ClientToolResult } from './types.ts';
+// ★ [T-338 Step1] 诊断的对外形状住在池层（`browser-views.ts`）—— 这里只 `import type`
+//   ⇒ node --test 照样能直接加载本文件（类型在剥离时被删掉）。
+import type { BrowserDiagnosticsReport } from '../browser-views.ts';
 
 // ===========================================================================
 // 依赖注入：主进程的 tab 池
@@ -97,6 +100,17 @@ export interface BrowserTabPool {
   entries(): Iterable<[string, BrowserTabEntry]>;
   /** 读一个活 tab 的标题（复用分支也要如实回报，不回空串）。 */
   titleOf?(tabId: string): string;
+  /**
+   * ★ [T-338 Step1] 读一条 tab 的**加载诊断**（HTTP 状态码 / 加载失败 / console / 结论）。
+   *
+   * 主进程那边是 `browserPool.buildDiagnosticsReport(tabId, opts)`。
+   * ⚠️ 没接线（老版本主进程）⇒ 端侧如实说「这个 PC 版本不提供加载诊断」，不假装正常。
+   * ⚠️ tab 不存在 ⇒ `null`。
+   */
+  diagnostics?(
+    tabId: string,
+    opts?: { consoleLimit?: number; failedLoadsLimit?: number },
+  ): BrowserDiagnosticsReport | null;
   /**
    * ★ [2026-11-17 · T-027-d0ck] 聚焦一个 tab（停靠 + 置顶 + focus）。
    *   复用分支调它 ⇒ 用户**看得见** agent 复用了他正在看的那个 tab。
@@ -624,15 +638,70 @@ export function buildElementIndex(tabId: string, raw: unknown): SnapshotElement[
 }
 
 /**
+ * ★ [T-338 Step1] `snapshot` 输出里的诊断**瘦身版**（控制体积）。
+ *
+ * ⛔ 完整诊断走 `pc_browser_diagnose`（console 50 / failedLoads 20 / message 500 字）。
+ *    这里是**每次读页面都顺带带**的 ⇒ 必须小：console ≤ 10、failedLoads ≤ 10，
+ *    单条 message 再砍到 200 字（source 100）。
+ *
+ * @param level `0` = 完整瘦身（10+10 条）；`1` = 只留 3 条 console；`2` = 只留结论。
+ *   总量兜底时逐级降，保证 stdout 不超 12KB。
+ */
+export function compactDiagnosticsForSnapshot(
+  diag: BrowserDiagnosticsReport | null,
+  level: 0 | 1 | 2 = 0,
+): Record<string, unknown> | null {
+  if (!diag) return null;
+  const base: Record<string, unknown> = {
+    ok: diag.ok,
+    state: diag.load?.state ?? 'loading',
+    httpStatus: diag.httpStatus,
+    summary: String(diag.summary ?? '').slice(0, 400),
+    ...(diag.load?.error
+      ? { error: { code: diag.load.error.code, desc: String(diag.load.error.desc ?? '').slice(0, 120) } }
+      : {}),
+  };
+  if (level >= 2) return base;
+
+  const n = level === 1 ? 3 : 10;
+  const consoleRows = (diag.console ?? []).slice(-n).map((c) => ({
+    level: String(c.level ?? '').slice(0, 16),
+    message: String(c.message ?? '').slice(0, 200),
+    line: c.line ?? 0,
+    ...(c.source ? { source: String(c.source).slice(0, 100) } : {}),
+  }));
+  const failedRows = level === 1
+    ? []
+    : (diag.failedLoads ?? []).slice(-n).map((f) => ({
+      url: String(f.url ?? '').slice(0, 200),
+      code: f.code ?? 0,
+      desc: String(f.desc ?? '').slice(0, 120),
+    }));
+  return {
+    ...base,
+    ...(consoleRows.length ? { console: consoleRows } : {}),
+    ...(failedRows.length ? { failedLoads: failedRows } : {}),
+    // ★ 告诉模型「还有更多」+ 去哪个工具拿全量
+    ...(diag.console?.length > n || diag.failedLoads?.length > n
+      ? { more: '诊断已截断；要完整清单请调 pc_browser_diagnose' }
+      : {}),
+  };
+}
+
+/**
  * 把原始快照**压成**回传给模型的紧凑 JSON 字符串（纯函数，可单测）。
  *
  * ⚠️ 三层限长全在这里做，⛔ 不许把 raw 直接 JSON.stringify 出去。
+ *
+ * ★ [T-338 Step1] `diagnostics` 是**顺带**带回的加载诊断（瘦身版，≤ 10 条 console）
+ *   —— 白屏时 `text`/`elements` 都是空的，模型靠这一段才知道「为什么空」。
  */
 export function buildSnapshotOutput(args: {
   tabId: string;
   raw: RawSnapshot;
   cursor?: number;
   limit?: number;
+  diagnostics?: BrowserDiagnosticsReport | null;
 }): string {
   const { tabId, raw } = args;
   const fullText = typeof raw.text === 'string' ? raw.text : '';
@@ -668,15 +737,23 @@ export function buildSnapshotOutput(args: {
   //    ⚠️ 光砍 text 不够 —— 200 项元素表本身就可能 > 12KB（实测 24KB）⇒
   //       上一版只砍 text 时 stdout 照样 24635 字节（单测 GC-P31-12 抓到）。
   //    ⚠️ 用循环算真实 JSON 字节，不靠估算（JSON 转义会放大字节数）。
-  const render = (text: string, elems: SnapshotElement[], forceTruncated: boolean): string => {
+  const render = (
+    text: string,
+    elems: SnapshotElement[],
+    forceTruncated: boolean,
+    diagLevel: 0 | 1 | 2 = 0,
+  ): string => {
     // ★ 游标语义：只看**正文实际给了多少字节** ⇒ 严格前进（at > cursor）
     //   且原文还没读完（at < fullBytes）才给 next_cursor。
     //   ⛔ text 被兜底砍到 0 时 at === cursor ⇒ **不给**（给了 0 就是假游标，
     //      模型拿 cursor=0 无限重读 ⇒ 测出来过 next_cursor>0 的坑）。
     const at = cursor + Buffer.byteLength(text, 'utf8');
     const hasMore = at > cursor && at < Buffer.byteLength(fullText, 'utf8');
+    const diag = compactDiagnosticsForSnapshot(args.diagnostics ?? null, diagLevel);
     return JSON.stringify({
       ...base, text, elements: elems, truncated: base.truncated || forceTruncated,
+      // ★ [T-338 Step1] 诊断跟着走（`null` = 老主进程 / 读不到 ⇒ 不塞这个键）
+      ...(diag ? { diagnostics: diag } : {}),
       ...(hasMore ? { next_cursor: at } : {}),
     });
   };
@@ -701,6 +778,14 @@ export function buildSnapshotOutput(args: {
       elems = elems.slice(0, Math.floor(elems.length / 2));
       candidate = render(cut, elems, true);
       guard2 += 1;
+    }
+    // ③ ★ [T-338 Step1] 最后砍诊断明细（**只留结论**）—— 结论是白屏时最有价值的那一行，
+    //    ⛔ 不能先砍它；只有 text/元素都砍空了还超才动它。
+    if (Buffer.byteLength(candidate, 'utf8') > SNAPSHOT_LIMITS.TOTAL_BYTES) {
+      candidate = render(cut, elems, true, 1);
+    }
+    if (Buffer.byteLength(candidate, 'utf8') > SNAPSHOT_LIMITS.TOTAL_BYTES) {
+      candidate = render(cut, elems, true, 2);
     }
     out = candidate;
   }
@@ -792,11 +877,119 @@ export async function pcBrowserSnapshot(
       raw,
       cursor: typeof args.cursor === 'number' ? args.cursor : undefined,
       limit: typeof args.limit === 'number' ? args.limit : undefined,
+      // ★ [T-338 Step1] 顺带带回加载诊断（瘦身版）—— 白屏时只有这一段能解释原因
+      diagnostics: readDiagnostics(tabId),
     });
     return { status: 'ok', exitCode: 0, stdout };
   } catch (e) {
     return { status: 'error', error: `读取页面失败: ${(e as Error).message}` };
   }
+}
+
+// ===========================================================================
+// ★ [T-338 Step1] 加载诊断 —— 「这个页面为什么打不开 / 白屏」
+//
+// ## 病根
+//
+//   之前 `did-fail-load` 全仓一个都没监听，`console-message` 只挂在主窗口上
+//   ⇒ 页面 404 / 被墙 / JS 崩了，端侧什么都读不到
+//   ⇒ `snapshot` 回 `{text:"", elements:[]}`，模型只能看到一片空白。
+//
+// ## 两条出口
+//
+//   ① `pc_browser_snapshot` 顺带带一段**瘦身版**（console ≤10 条）—— 每次看页面都有；
+//   ② `pc_browser_diagnose` 回**完整版**（console ≤50 / failedLoads ≤20）—— 专门排查。
+// ===========================================================================
+
+/**
+ * 读一条 tab 的诊断（没接线 / 读失败 ⇒ `null`，不抛）。
+ *
+ * ⚠️ 老版本主进程没有 `diagnostics` 这个成员 ⇒ 返回 `null`
+ *    ⇒ snapshot 输出里就不出现 `diagnostics` 键（⛔ 不编一份「正常」骗模型）。
+ */
+function readDiagnostics(
+  tabId: string,
+  opts?: { consoleLimit?: number; failedLoadsLimit?: number },
+): BrowserDiagnosticsReport | null {
+  if (!pool?.diagnostics) return null;
+  try {
+    return pool.diagnostics(tabId, opts) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * ★ [T-338 Step1] `pc_browser_diagnose` —— 完整加载诊断。
+ *
+ * 回答「这个页面为什么打不开 / 为什么白屏」：HTTP 状态码、主框架错误、
+ * console 的 warning/error、失败的子资源，外加一句**自动生成的结论**（`summary`）。
+ *
+ * ## 与 `pc_browser_snapshot` 的分工
+ *
+ * - `snapshot`：页面**内容**（文本 + 元素表）+ 一小段诊断（≤10 条 console）；
+ * - `diagnose`：**只**看诊断，但给全（console 50 / failedLoads 20）+ 每条报错细节。
+ *
+ * ⇒ 白屏时先 `snapshot`（顺带就知道结论）；结论指向「控制台报错」再来这里要全量。
+ */
+export async function pcBrowserDiagnose(
+  rawArgs: Record<string, unknown> | null,
+  ctx?: BrowserToolContext,
+): Promise<ClientToolResult> {
+  if (!pool) {
+    return { status: 'error', error: '浏览器池还没接线（主进程未就绪）—— 请稍后重试' };
+  }
+  const args = rawArgs || {};
+  const tabId = resolveLiveTab(pool.entries(), {
+    tabId: typeof args.tabId === 'string' ? args.tabId : null,
+    url: typeof args.url === 'string' ? args.url : null,
+  }, { sessionId: ctx?.sessionId ?? null, activeTabId: activeTabIdInScope(ctx) });
+  if (!tabId) {
+    return {
+      status: 'error',
+      error: '没有可诊断的浏览器页面（tab 可能已被关掉）—— 请先 pc_browser_open 打开一个页面',
+    };
+  }
+
+  // ⚠️ 没接线 = 老主进程 ⇒ 如实说，不假装「页面正常」（那会把白屏误报成 ok）
+  if (!pool.diagnostics) {
+    return {
+      status: 'error',
+      error: '这个 PC 版本的浏览器不提供加载诊断（diagnostics 未接线）—— 升级客户端后再试',
+    };
+  }
+
+  let report: BrowserDiagnosticsReport | null = null;
+  try {
+    report = pool.diagnostics(tabId) ?? null;
+  } catch (e) {
+    return { status: 'error', error: `读取加载诊断失败: ${(e as Error).message}` };
+  }
+  if (!report) {
+    return { status: 'error', error: '这个标签的加载诊断已丢失（tab 可能刚被关掉）—— 请重新 pc_browser_open' };
+  }
+
+  let title = '';
+  try { title = pool.titleOf?.(tabId) || ''; } catch { /* ignore */ }
+
+  return {
+    status: 'ok',
+    exitCode: 0,
+    stdout: JSON.stringify({
+      tool: 'pc_browser_diagnose',
+      tabId,
+      title,
+      // ★ 顶层就把结论摊开 —— 模型不用挖嵌套
+      ...report,
+      /**
+       * ⚠️ `ok` 的口径（跟池层一致）：`load.state === 'ok'`。
+       *    ⇒ 还在加载（loading）算 `ok:false` —— 「没打开」和「打开了」是模型要分清的第一件事。
+       */
+      hint: report.ok
+        ? '页面加载正常。若内容仍不符合预期（如列表为空），那是页面自身的数据问题，可 pc_browser_snapshot 读页面文字确认。'
+        : '页面没有正常打开。先看 summary 一句话结论；console/failedLoads 里有具体报错。必要时 pc_browser_open 重新打开一次。',
+    }),
+  };
 }
 
 // ===========================================================================

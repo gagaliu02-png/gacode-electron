@@ -87,6 +87,12 @@ contextBridge.exposeInMainWorld('gacode', {
   isWindowFocused: (): Promise<boolean> =>
     ipcRenderer.invoke('gacode:is-focused'),
 
+  // ★ [T-338 Step1.5] 窗口焦点变化推送（agent 开浏览器时判「用户是否在看」）。
+  //   与上方的 `isWindowFocused()` 互补：那个是**问一次**，这个是**订阅变化**。
+  //   用途：窗口失焦时 agent 开了浏览器 tab ⇒ 先记 pending，用户切回来再补开面板。
+  onWindowFocusChanged: (callback: (e: { focused: boolean }) => void): (() => void) =>
+    listenMain<{ focused: boolean }>('gacode:window-focus-changed', (e) => callback(e)),
+
   // C4-11: 用户点了 Windows Toast → 主进程推回站内落点 → 渲染层跳路由
   onNotificationClick: (callback: (target: string) => void): (() => void) =>
     listenMain<string>('gacode:notification-clicked', (target) => callback(target)),
@@ -111,6 +117,12 @@ contextBridge.exposeInMainWorld('gacode', {
   focusBrowserTab: (tabId: string): void => {
     ipcRenderer.send('gacode:focus-browser-tab', { tabId });
   },
+  /** ★ [T-338 Step1.6] 让已存在的 tab 导航到新地址（地址栏可编辑）。 */
+  navigateBrowserTab: (
+    tabId: string,
+    url: string,
+  ): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('gacode:navigate-browser-tab', { tabId, url }),
 
   // 阶段 4: BrowserView tab 关闭事件 (主进程 → 渲染层)
   // 给 webview-bridge.ts 做"主进程关掉 tab 时反向通知渲染"用

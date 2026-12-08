@@ -714,3 +714,55 @@ data: {"events":[{"type":"user_message_processed","inboxId":"123","processedAt":
 - `npm test` ⇒ **647/648**（唯一失败 `RC-W7 md5` 是**既有**基线问题：主仓 `src/lib/sse/merge-history.ts` 有未提交的 T-052 改动，与本批无关）
 - `npx tsc --noEmit -p tsconfig.web.json --composite false` ⇒ **0 错**
 - `npx tsc --noEmit -p tsconfig.node.json --composite false` ⇒ **0 错**
+
+## T-338 Step1 · PC 浏览器**加载诊断**（2026-12-08 · PC 端）
+
+> 「这个页面为什么打不开 / 为什么白屏」—— 这是 agent 以前**完全答不了**的问题。
+
+### 病根（三条，已核实）
+
+1. `did-fail-load` **全仓一个都没监听** ⇒ 加载失败事后查不到；
+2. `console-message` 只挂在**主窗口**（`main.ts` 的截图调试块）⇒ BrowserView 里页面报错收不到；
+3. HTTP 状态码（403/404/500）根本没记录。
+⇒ 白屏时 `pc_browser_snapshot` 回 `{text:"", elements:[]}`，模型看到一片空白，
+**无法判断是 404、超时、被墙、还是 JS 崩了**。
+
+### 契约（端侧落点）
+
+| 文件 | 作用 |
+|---|---|
+| `electron/browser-views.ts` | `BrowserDiagnostics` 数据结构 + `DIAGNOSTICS_LIMITS`（console ≤ 50 / failedLoads ≤ 20，**超出丢最旧**）；`emptyDiagnostics` / `diagnosticsState`（三态）/ `summarizeDiagnostics`（一句话结论）/ `humanizeNetError` / `httpStatusPhrase`；池方法 `resetDiagnostics` / `appendDiagnostics` / `getDiagnostics` / `buildDiagnosticsReport`；纯函数 `loadFailurePatch` / `consoleMessagePatch`（**`-3 ERR_ABORTED` 直接忽略**） |
+| `electron/main.ts` | `attachTabDiagnostics(tabId, view)`：`did-start-loading`（记 `navStartedAt`）/ `did-navigate`（**换页面清空旧诊断** + 记 HTTP 状态码，`chrome-error:` 错误页**不清**）/ `did-fail-load` / `console-message`（只收 level ≥ 2）/ `did-finish-load`。`setBrowserTabPool({ diagnostics })` 走**方案 A**（接口成员，不新增独立出口） |
+| `electron/client-tools/browser.ts` | `pc_browser_snapshot` 输出**顺带**带 `diagnostics`（瘦身：console ≤ 10 / failedLoads ≤ 10，总量兜底时逐级降）；新增 `pc_browser_diagnose`（**全量**：console 50 / failedLoads 20） |
+| `electron/client-tools/executor.ts` | `pc_browser_diagnose: 15000` + switch case |
+| `electron/client-tools/clientToolArgs.ts` | `pc_browser_diagnose` 只接受 `tabId` / `url` |
+| `gaclaw/src/llm/client-tools.js` | 服务端 spec（`CAP_MASTER + CAP_BROWSER`，`timeout_ms: 15000`）；`tool-taxonomy` 归 **read** |
+| `test/t338-browser-diagnostics.test.mjs`（新） | 19 例：两条上限 / reset 清空 / 404⇒failed / loadError⇒failed / 正常⇒ok / **-3 不记失败** / console 只收 warn+error / 瘦身 vs 全量 / 未接线不假装正常 / `main.ts` 真挂了监听 |
+
+### `summary` 生成规则（顺序即优先级）
+
+1. 主框架 `loadError` ⇒ `页面加载失败：<人话原因>（net error <code> <desc>）`；
+2. `httpStatus ≥ 400` ⇒ `页面加载失败：HTTP <code> <短语>`（403 = 防盗链/需登录，404 = 不存在，502/504 = 上游挂了…）；
+3. 还没 `did-finish-load` ⇒ `页面仍在加载中（已等待约 N 秒）…`；
+4. 加载完但 console 有 error ⇒ `页面已加载，但控制台有 N 条错误（可能导致内容空白）：<首条>`；
+5. 加载完但有子资源失败 ⇒ `页面已加载，但 N 个子资源加载失败…`；
+6. 其余 ⇒ `页面正常加载（HTTP xxx）`。
+
+### 三态口径
+
+`failed`（主框架报错 **或** HTTP ≥ 400）/ `loading`（还没加载完）/ `ok`。
+★ **对外 `ok` 只在 `state === 'ok'` 时为 true** —— 还在加载算「没打开」
+（「没打开」和「已打开但内容为空」是模型要分清的第一件事）。
+
+### ⚠️ 两条红线
+
+1. ⛔ **`-3 ERR_ABORTED` 不算失败** —— 用户点别的链接 / 重定向 / 页面自己 `stop()`
+   都会报这个码；当成失败 ⇒ **每次正常导航都误报**一条「页面加载失败」。
+2. ⛔ **导航换页面必须清空旧诊断**（`resetDiagnostics`）—— 否则新页面带着上一个页面的 404。
+   ⚠️ 唯一例外：Chromium 的**报错页**（`chrome-error://chromewebdata/`）不清，
+   否则刚记下的 `loadError` 会被自己的 `did-navigate` 立刻抹掉。
+
+### 验证（已跑）
+
+- `npx tsc --noEmit -p tsconfig.node.json --composite false` ⇒ **0 错**
+- `node --test test/pc-browser-*.test.mjs test/t339-browser-scope.test.mjs test/t340-browser-bg-control.test.mjs test/t338-browser-diagnostics.test.mjs` ⇒ **95/95**

@@ -25,6 +25,8 @@ import {
   BrowserViewPool,
   normalizeDockRect,
   normalizeScope,
+  loadFailurePatch,
+  consoleMessagePatch,
   type TabOrigin,
 } from './browser-views';
 import { executeClientTool } from './client-tools/executor';
@@ -389,6 +391,21 @@ function createWindow(): void {
   mainWindow.on('resize', () => relayoutBrowserTabs(mainWindow!));
   mainWindow.on('move', () => relayoutBrowserTabs(mainWindow!));
 
+  // ★ [T-338 Step1.5] 窗口焦点变化 ⇒ 推给渲染层
+  //   用途：agent 在窗口失焦时开了浏览器 tab，用户切回来要能补开侧边栏面板
+  //   （照 MiniMax 的 pendingRevealTabId）。此前主进程没有任何 focus 监听，这是新增。
+  //   ⚠️ 与下方 close / closed 无关，各管各的。
+  mainWindow.on('focus', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('gacode:window-focus-changed', { focused: true });
+    }
+  });
+  mainWindow.on('blur', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('gacode:window-focus-changed', { focused: false });
+    }
+  });
+
   // PR2:close 按钮 = 隐藏到托盘,不真退出。
   // 仅当 isQuiting (托盘"退出" / before-quit) 时才让窗口真关。
   mainWindow.on('close', (e) => {
@@ -450,6 +467,78 @@ function registerBrowserCacheIpc(): void {
 }
 
 /**
+ * ★ [T-338 Step1] 给一条 tab 的 webContents 挂**加载诊断**监听。
+ *
+ * ## 为什么挂在这里（而不是端侧工具里）
+ *
+ * 端侧工具只在「模型来读」的那一刻跑 ⇒ 事件早过去了。诊断必须**从导航开始就在听**。
+ *
+ * ## 五个事件
+ *
+ * | 事件 | 干什么 |
+ * |---|---|
+ * | `did-start-loading` | 记 `navStartedAt`（判断「是不是还在加载」）+ `didFinishLoad=false` |
+ * | `did-navigate` | **清空**上一个页面的诊断 + 记 HTTP 状态码 + 当前 URL |
+ * | `did-fail-load` | `-3 ERR_ABORTED` 跳过（正常中断）；主框架 ⇒ `loadError`，子资源 ⇒ `failedLoads` |
+ * | `console-message` | 只记 warning/error（level ≥ 2） |
+ * | `did-finish-load` | `didFinishLoad = true` |
+ *
+ * ⚠️ **不手动移除**：这些监听挂在 `wc` 上，`wc` 销毁就跟着没了。
+ * ⚠️ **一个 tab 只挂一次** —— 只在 `openBrowserTab` 里调，别在别处重复挂
+ *    （重复挂 ⇒ 同一条错误被记两遍，50 条预算浪费一半）。
+ * ⚠️ 回调里一律先判条目还在不在（`appendDiagnostics` / `resetDiagnostics` 自身已做），
+ *    再判 `wc.isDestroyed()` 兜住「销毁瞬间来一发事件」。
+ */
+function attachTabDiagnostics(tabId: string, view: BrowserView): void {
+  const wc = view.webContents;
+
+  // ① 导航开始 —— 记开始时间（专门用来回答「是不是还在加载」）
+  wc.on('did-start-loading', () => {
+    browserPool.appendDiagnostics(tabId, {
+      navStartedAt: Date.now(),
+      didFinishLoad: false,
+      // ⚠️ 这里**不清** loadError：Electron 的 `did-fail-load` 会先于
+      //    `did-start-loading` 报到（失败页面随后可能加载错误页）⇒ 清了就把真错误抹了。
+      //    真正的「换页面」以 ② `did-navigate` 为准。
+    });
+  });
+
+  // ② 提交了一次导航（主框架）—— **换页面 ⇒ 清空旧诊断**
+  wc.on('did-navigate', (_e, url, httpResponseCode) => {
+    // ⚠️ [T-338] Chromium 的**报错页**（`chrome-error://chromewebdata/`）也会触发
+    //    `did-navigate` —— 但它是**这次失败的产物**，不是「换了一个页面」。
+    //    ⇒ 不清（否则刚记下的 `loadError` 会被自己立刻抹掉，白屏又变回"查不到原因"）。
+    const isErrorPage = typeof url === 'string' && url.startsWith('chrome-error:');
+    if (!isErrorPage) browserPool.resetDiagnostics(tabId, url);
+    browserPool.appendDiagnostics(tabId, {
+      // ⚠️ 非 HTTP 导航给 -1 ⇒ 池里会归一成 null（「未知」）
+      httpStatus: httpResponseCode,
+      navStartedAt: Date.now(),
+    });
+  });
+
+  // ③ 加载失败（主框架 / 子资源）
+  wc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    // ⚠️ 归类和「-3 跳过」都在池层（`loadFailurePatch`）⇒ 单测能直接覆盖
+    const patch = loadFailurePatch({ errorCode, errorDescription, validatedURL, isMainFrame });
+    if (!patch) return;
+    browserPool.appendDiagnostics(tabId, patch);
+  });
+
+  // ④ 页面 console（只收 warning / error）
+  wc.on('console-message', (_e, level, message, line, sourceId) => {
+    const patch = consoleMessagePatch({ level, message, line, sourceId });
+    if (!patch) return;
+    browserPool.appendDiagnostics(tabId, patch);
+  });
+
+  // ⑤ 加载完成
+  wc.on('did-finish-load', () => {
+    browserPool.appendDiagnostics(tabId, { didFinishLoad: true });
+  });
+}
+
+/**
  * ★ [2026-11-15 · 订正 31 · M0] 开 tab 的**唯一实现**。
  *
  * 渲染层 `gacode:open-browser-tab` 与端侧工具 `pc_browser_open` 都调它
@@ -479,11 +568,9 @@ async function openBrowserTab(
       webviewTag: false,
     },
   });
-  try {
-    await view.webContents.loadURL(target);
-  } catch (err) {
-    console.warn(`[gacode-electron] BrowserView loadURL failed: ${target}`, err);
-  }
+  // ⚠️ [T-338 Step1] `add` 挪到 `loadURL` **之前**：
+  //    下面那组诊断监听必须赶在首次导航前挂上，而且事件回调要能写进池里的条目
+  //    ⇒ 条目先登记，否则 `did-start-loading` / `did-navigate` 那几发全丢。
   const origin: TabOrigin = opts?.origin ?? 'renderer';
   // ★ [T-339] 不传 scope ⇒ `'drawer'`（向后兼容）
   const scope = normalizeScope(opts?.scope);
@@ -493,6 +580,12 @@ async function openBrowserTab(
     sessionId: opts?.sessionId ?? null,
     scope,
   });
+  attachTabDiagnostics(tabId, view);
+  try {
+    await view.webContents.loadURL(target);
+  } catch (err) {
+    console.warn(`[gacode-electron] BrowserView loadURL failed: ${target}`, err);
+  }
   // ★ [2026-11-17 · T-027-d0ck] 停靠到**渲染层上报的内容区矩形**
   //   （该 scope 还没上报过 ⇒ 池里只停泊，绝不兜底成整个窗口）。
   browserPool.dock(tabId);
@@ -589,6 +682,42 @@ function registerBrowserTabIpc(): void {
     (_event, args: { tabId: string }) => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
       focusExistingTab(mainWindow, args?.tabId);
+    },
+  );
+
+  /**
+   * ★ [T-338 Step1.6] 让一个**已存在**的 tab 导航到新地址（地址栏可编辑用）。
+   *
+   * ⚠️ 只接受 `http:` / `https:` —— 渲染层已经过滤一次，这里再拦一道（纵深防御）。
+   *   ⛔ 地址栏**不能**把 agent 的 tab 导到 `file:` / `javascript:` / `gacode:` 等
+   *   （用户自己的 `<webview>` tab 仍走 `normalizeUrl` 的老口径，那是既有行为，不动）。
+   * ⚠️ 导航**不改变**归属：`scope` / `origin` / `sessionId` 一律保持原样，
+   *   只更新池里登记的 `url`（否则 `list-browser-tabs` 还会报旧地址）。
+   */
+  ipcMain.handle(
+    'gacode:navigate-browser-tab',
+    async (
+      _event,
+      args: { tabId: string; url: string },
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const tabId = typeof args?.tabId === 'string' ? args.tabId : '';
+      const url = typeof args?.url === 'string' ? args.url.trim() : '';
+      if (!tabId || !url) return { ok: false, error: 'tabId / url 缺失' };
+      if (!/^https?:\/\//i.test(url)) return { ok: false, error: '只允许 http/https 地址' };
+      const entry = browserPool.get(tabId);
+      if (!entry || entry.view.webContents.isDestroyed()) {
+        return { ok: false, error: 'tab 已关闭' };
+      }
+      try {
+        await entry.view.webContents.loadURL(url);
+      } catch (e) {
+        return { ok: false, error: (e as Error).message };
+      }
+      // 池里的登记地址跟着走（scope / origin 不动 —— 导航不改变归属）
+      entry.url = url;
+      entry.lastUsedAt = Date.now();
+      console.log(`[gacode-electron] BrowserView navigated: tabId=${tabId} url=${url}`);
+      return { ok: true };
     },
   );
 
@@ -704,6 +833,16 @@ function registerBrowserTabIpc(): void {
       if (!entry || entry.view.webContents.isDestroyed()) return '';
       try { return entry.view.webContents.getTitle() || ''; } catch { return ''; }
     },
+    /**
+     * ★ [T-338 Step1] 加载诊断 —— 让 agent 能回答「这个页面为什么打不开 / 白屏」。
+     *
+     * ⚠️ 只读池里的内存诊断，**不 evalInTab**（页面白屏 / JS 崩了也能读）。
+     * ⚠️ tab 不在池里 ⇒ `null`（端侧如实报「诊断丢失」，不造一份「正常」）。
+     */
+    diagnostics: (tabId, opts) => browserPool.buildDiagnosticsReport(tabId, {
+      consoleLimit: opts?.consoleLimit,
+      failedLoadsLimit: opts?.failedLoadsLimit,
+    }),
     // ★ [2026-11-17 · T-027-d0ck] 复用分支也要让**用户看得见**（聚焦那个 tab）
     //   ⚠️ [T-340-pc] 这条**保留**：`pc_browser_open` 明确要让用户看见刚复用的页面。
     focus: (tabId) => browserPool.focus(tabId),

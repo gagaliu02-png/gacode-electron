@@ -38,6 +38,7 @@ import {
   reportBrowserRect as reportBrowserRectToHost,
   setBrowserActiveTab,
   setBrowserPaneTabs,
+  setExternalTabUrl,
   subscribeBrowserTabs,
 } from "../../lib/browser-tabs";
 import type { BookmarkEntry } from "../../../shared/types";
@@ -376,9 +377,21 @@ export function BrowserPane({ isVisible = true, scope: scopeProp }: BrowserPaneP
     setBrowserActiveTab(null, scope);
   }, [scope]);
 
+  /**
+   * 地址栏回填 —— **当前显示的是哪个 tab，就显示它的 url**。
+   *
+   * ★ [T-338 Step1.6] 病根：原来只读 `active?.url`（用户自己的 `<webview>` tab），
+   *   而用户切到 agent 的 tab 时 `activeExternal` 才是屏幕上真正显示的那个 ⇒
+   *   `active` 仍是那条 webview tab（可能 url 为空）⇒ 地址栏空白。
+   *   ⇒ agent tab 优先（它才是在显示的那一个）。
+   *
+   * ⚠️ 绝不能只写 `activeExternal`：没有 agent tab 时要落回用户自己的 tab。
+   * ⚠️ 依赖数组用标量（`?.url` / `?.id`），别把对象塞进去（每次渲染新建对象 ⇒ 死循环）。
+   */
   useEffect(() => {
-    setUrlInput(active?.url ?? "");
-  }, [active?.url, active?.id]);
+    const shown = activeExternal?.url ?? active?.url ?? "";
+    setUrlInput(shown);
+  }, [activeExternal?.url, active?.url, active?.id]);
 
   // 启动时拉一次 bookmarks
   useEffect(() => {
@@ -420,6 +433,51 @@ export function BrowserPane({ isVisible = true, scope: scopeProp }: BrowserPaneP
    *     · `openInNewTab(url)`  —— **另开**一个新标签 (长按菜单「在新标签中打开」)
    */
   const navigateCurrent = (url: string) => {
+    // ★ [T-338 Step1.6] 当前**显示的是 agent 的 tab** ⇒ 让它自己导航。
+    //   病根：本函数原来只认 `active`（用户自己的 webview tab）⇒ 用户改完地址栏
+    //   回车后走不到任何分支（agent tab 的 id 不在 React `tabs` 里）⇒ 毫无反应。
+    //
+    // ⚠️ **只放 http/https**：用户自己的 tab 仍走 `normalizeUrl`（允许 file: /
+    //   mailto: / gacode: 的既有行为不动），但那套地址**不能**塞给 agent 的 tab。
+    if (activeExternal) {
+      const tabId = activeExternal.id;
+      // ⚠️ 只放 http/https（file: / mailto: / javascript: 一律拒绝）。
+      //   ⚠️ 拒绝时**明说**，别静默 return —— 静默就是用户报的「点了没反应」。
+      if (!/^https?:\/\//i.test(url)) {
+        toast({
+          message: "agent 打开的页面只支持 http/https 地址",
+          variant: "warning",
+        });
+        return;
+      }
+      const navigate = window.gacode?.navigateBrowserTab;
+      if (!navigate) {
+        toast({ message: "当前环境不支持跳转 agent 页面", variant: "warning" });
+        return;
+      }
+      void navigate(tabId, url)
+        .then((res) => {
+          // ⚠️ 主进程拒了 / tab 已关 ⇒ **不改账本、不动地址栏**（不留假数据）
+          if (!res?.ok) {
+            toast({
+              message: `跳转失败：${res?.error ?? "未知原因"}`,
+              variant: "danger",
+            });
+            return;
+          }
+          // 成功才记：否则切走再切回来地址栏会显示旧 url（页面其实已经在新地址）。
+          setExternalTabUrl(scope, tabId, url);
+          recordHistory(url);
+          setUrlInput(url);
+        })
+        .catch((err: unknown) => {
+          toast({
+            message: `跳转失败：${(err as Error)?.message ?? "未知原因"}`,
+            variant: "danger",
+          });
+        });
+      return;
+    }
     // ★ [2026-12-08] 没有 tab（用户把最后一个也关掉了）⇒ 就地新建一个并导航。
     //   旧实现直接 return ⇒ 零 tab 时地址栏「输网址没反应」，用户会以为坏了。
     if (!active) {

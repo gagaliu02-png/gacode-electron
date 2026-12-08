@@ -128,6 +128,12 @@ const RULES: Record<string, Rule> = {
   pc_project: { string: ['path'] },
   pc_screenshot: { string: ['path'], bool: ['full_page'] },
   pc_open_path: { required: ['path'], string: ['path'], minLength: { path: 1 } },
+  // ★ [T-338 Step1] 加载诊断：只认同 tabId / url（跟 pc_browser_snapshot 的选 tab 语义一致）。
+  //   ⚠️ 不设 required —— 两个都不给就走「本会话兜底选 tab」。
+  pc_browser_diagnose: {
+    string: ['tabId', 'url'],
+    maxLength: { tabId: 200, url: 2000 },
+  },
   pc_system_info: {},
   pc_process_list: {},
 };

@@ -72,7 +72,10 @@ import {
 // ★ [2026-11-17 · T-027-d0ck] 浏览器 tab 的全局桥（agent 开了什么 ⇒ 用户看得见）。
 import {
   AGENT_TAB_OPENED_EVENT,
+  consumePendingReveal,
+  hasPendingRevealFor,
   sessionBrowserScope,
+  setPendingReveal,
   startBrowserTabBridge,
   type AgentTabOpenedDetail,
 } from "../../lib/browser-tabs";
@@ -306,11 +309,21 @@ export function AppShell({ children }: { children: ReactNode }) {
       void window.gacode
         ?.isWindowFocused?.()
         .then((focused) => {
-          if (!focused) return;
           // ★ 当前正在看某个会话 ⇒ 就地打开侧边栏 browser tab，ChatDetail 保持可见。
           //   ⚠️ 读 `pathnameRef.current` 而**不是**闭包里的 `location`（见上面的说明）。
           const pathname = pathnameRef.current;
           const chatId = readChatIdFromPathname(pathname);
+          if (!focused) {
+            // ★ [T-338 Step1.5] 窗口不在前台 ⇒ **没有用户在看**，不能抢屏；但也**不能丢**：
+            //   记一笔 pending reveal，等用户把窗口切回来（`gacode:window-focus-changed`
+            //   `{focused:true}`）再补开侧边栏面板（照 MiniMax 的 pendingRevealTabId）。
+            //   ⚠️ 只记「对得上当前会话」的 —— agent 在别的 session 开的 tab 与本会话无关。
+            if (chatId) {
+              const sc = sessionBrowserScope(chatId);
+              if (!scope || scope === sc) setPendingReveal(sc);
+            }
+            return;
+          }
           if (chatId) {
             // ★ [T-339-pc] agent 在**别的 session** 开的 tab 不该抢当前会话的屏 ——
             //   只在对得上「用户正在看的这个会话」时才打开面板；否则用户切过去
@@ -332,6 +345,35 @@ export function AppShell({ children }: { children: ReactNode }) {
     // ⚠️ 只在挂载时接一次（不把 navigate 放进依赖 ⇒ 避免反复退订重订）。
     //   所有随时间变化的值都走 ref，闭包本身不持有快照。
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /**
+   * ★ [T-338 Step1.5] 窗口**重新**获得焦点 ⇒ 补开「失焦期间 agent 开了浏览器」的侧边栏面板。
+   *
+   * 场景（用户原话）：在看 session A → 说「打开 xx 网站」→ 立刻 alt-tab 走 → agent 开完
+   *   浏览器 → 用户切回来 ⇒ 面板要自动弹出，而不是让用户手动点。
+   *
+   * 实现契约：
+   *   - 上方 `onAgentTabOpened` 在窗口失焦时 `setPendingReveal(scope)` 而不抢屏；
+   *   - 这里收到 `{focused:true}` 后，**只**在「当前会话的 scope 就是 pending 那个」时消费并打开。
+   *
+   * ⚠️ **绝对不要引入闭包快照** —— 依赖 `[]` ⇒ 闭包里只有挂载那一刻的值。
+   *   `pathnameRef` 这个坑已经踩过两次（T-339 / 2026-12-08 第二次修复），第三次就是失职。
+   */
+  useEffect(() => {
+    const api = window.gacode;
+    if (typeof api?.onWindowFocusChanged !== "function") return;
+    const off = api.onWindowFocusChanged((e) => {
+      if (!e?.focused) return;
+      const pathname = pathnameRef.current;
+      const chatId = readChatIdFromPathname(pathname);
+      if (!chatId) return;
+      const sc = sessionBrowserScope(chatId);
+      if (!hasPendingRevealFor(sc)) return;
+      consumePendingReveal(sc);
+      openSessionPanelTab(chatId, "sidebar", "browser");
+    });
+    return off;
   }, []);
 
   const title = headerTitle ?? resolveTitle(location.pathname);  const showBack = isSubRoute(location.pathname);
