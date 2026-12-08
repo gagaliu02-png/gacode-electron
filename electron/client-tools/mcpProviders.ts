@@ -63,6 +63,7 @@ interface McpToolInfo {
   inputSchema?: unknown;
 }
 
+/** 一个在跑的 MCP provider 子进程的运行时句柄（仅供本模块内部管理）。 */
 interface RunningProvider {
   child: ChildProcessWithoutNullStreams;
   /** 请求 id → resolver */
@@ -88,6 +89,51 @@ export function mcpProvidersFile(): string {
   return path.join(mcpConfigDir(), 'mcp-providers.json');
 }
 
+/**
+ * 把 CDP 端口写进指定 provider 的 env（幂等）。
+ *
+ * 什么都不做的情况：文件不存在 / 文件损坏 / 该 provider 不存在（用户可能没装这个 MCP）。
+ * 只在值真的变了时才写文件：每次启动端口都会变（port=0 由 Chromium 分配），
+ * 但没变时不能白白改 mtime。
+ *
+ * 写文件保持原有权限（tmp + rename，不新建/覆盖式 change mode）。
+ */
+export function syncProviderCdpPort(providerId: string, port: number): void {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return;
+  const file = mcpProvidersFile();
+  let parsed: ProvidersFile;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as ProvidersFile;
+  } catch (_) {
+    return; // 文件不存在 / 坏 ⇒ 静默跳过，不创建
+  }
+  const cfg = parsed?.providers?.[providerId];
+  if (!cfg || typeof cfg !== 'object') return;
+  const env = cfg.env && typeof cfg.env === 'object' ? cfg.env : {};
+  if (env.XHS_CDP_PORT === String(port)) return;
+  cfg.env = { ...env, XHS_CDP_PORT: String(port) };
+
+  // 保持其它字段原样，只是整文件重写（JSON 美化格式与现有 gaclawMcpSetup 一致）。
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, file);
+
+  // 重启正在跑的 provider 子进程，让它读到新 env。
+  // 权衡：登录态在进程内（点点扫码后的 cookie / 浏览器 context）。
+  //   首次配置时本来就没登录；点点会把 cookie 落盘（~/.claude/tmp/xhs/cookies.json 等），
+  //   重启后下次调用从浏览器登录态 / 落盘文件恢复。不重启 ⇒ 端口永远是旧的死端口 ⇒ 功能全废。
+  const rp = _running.get(providerId);
+  if (rp) {
+    _running.delete(providerId);
+    for (const p of rp.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`provider ${providerId} 配置变更（CDP 端口），请重试`));
+    }
+    rp.pending.clear();
+    try { rp.child.kill(); } catch (_) { /* ignore */ }
+  }
+}
+
 const IDLE_MS = 10 * 60 * 1000;
 const CALL_TIMEOUT_MS = 180000;
 
@@ -104,6 +150,55 @@ export function readProviders(): Record<string, McpProviderConfig> {
   } catch (_) {
     return {};
   }
+}
+
+/**
+ * [T-341 · MCP-3] 给状态面板用的**脱敏**运行状态。
+ * ⛔ 刻意不含 `command` / `args` / `env` / `cwd` —— 配置里可能带 API key，
+ *    状态面板经 IPC 送渲染层，只能是这些白名单字段。
+ */
+export interface ProviderRuntimeStatus {
+  providerId: string;
+  /** 本机配置里有这条 provider。 */
+  configured: boolean;
+  /** 子进程是否正在跑（跑过一次但已退出 ⇒ false）。 */
+  running: boolean;
+  /** 进程 PID（跑着时才有）。 */
+  pid: number | null;
+  /** 上次成功调用时间（epoch ms；没调用过 ⇒ null）。 */
+  lastUsedAt: number | null;
+  /** 工具白名单条数；没设白名单 ⇒ null。 */
+  toolCount: number | null;
+}
+
+/**
+ * 聚合「配置 + 运行时」快照（只读；⛔ 不改子进程管理逻辑）。
+ *
+ * ⚠️ 这里**不调用** `listProviderTools()` —— 那个函数会 `ensureProvider()` 起进程
+ *    （状态查询必须是纯读，不能在面板刷新时偷偷 spawn 子进程）。
+ *    工具数来自已握手完的 `rp.tools.length`：没启动过 ⇒ null。
+ * 配置读失败（文件坏/不存在）⇒ readProviders() 返回 {} ⇒ 仍把**在跑的**进程列出来。
+ */
+export function listProviderStatus(): ProviderRuntimeStatus[] {
+  const providers = readProviders();
+  const ids = new Set<string>([...Object.keys(providers), ..._running.keys()]);
+  const rows: ProviderRuntimeStatus[] = [];
+  for (const providerId of ids) {
+    const cfg = providers[providerId];
+    const rp = _running.get(providerId);
+    const running = !!rp && rp.child.exitCode === null && !rp.child.killed;
+    rows.push({
+      providerId,
+      configured: !!cfg,
+      running,
+      // 进程没了就不报 PID（它已经不属于这个 provider 的运行态）。
+      pid: running ? (rp!.child.pid ?? null) : null,
+      lastUsedAt: running ? rp!.lastUsedAt : null,
+      toolCount: running && rp!.tools.length ? rp!.tools.length : null,
+    });
+  }
+  rows.sort((a, b) => a.providerId.localeCompare(b.providerId));
+  return rows;
 }
 
 /** 本机是否配了至少一个可用 provider（用于能力声明 `mcp=1`）。 */

@@ -15,7 +15,7 @@ import { createTray } from './tray';
 import { createAppMenu } from './menu';
 import { registerNotificationIpc } from './notifications';
 // ★ [T-044 · 2026-11-18] 渲染层诊断日志（落盘）—— 打包版没有 devtools ⇒ console.log 看不到.
-import { registerDiagIpc } from './diag-log';
+import { registerDiagIpc, appendDiag } from './diag-log';
 // [P3/P4 · 2026-11-12] 端侧执行（`pc_*`）—— 主进程那半：执行器 + 闸门 + 设备通道。
 import { registerClientToolIpc, setClientToolWindow } from './client-tools/ipc';
 // [2026-11-15 · 订正 31 · M0] 浏览器端侧工具 —— 把**现有** tab 池注给执行器
@@ -46,6 +46,10 @@ import { deviceClient, peerJobManager } from './client-tools/deviceClient';
 import { getAppIcon, logIconStatus } from './icon';
 // ★ [T-142] PC 启动时确保 Claude Code user-scope MCP 工具 mcp__gaclaw__send 可用。
 import { ensureGaclawMcpConfigured } from './client-tools/gaclawMcpSetup';
+// ★ [T-341 MCP-1] 让点点这类外部 MCP 复用我们的内置浏览器：
+//   解析真实 CDP 端口 + 写进 provider env + 重启已跑的子进程。
+import { resolveCdpPortAsync } from './client-tools/cdpPort.ts';
+import { syncProviderCdpPort, shutdownProviders } from './client-tools/mcpProviders.ts';
 
 // CommonJS 下 __dirname 已有,这里只是为了类型注释
 // const __filename = fileURLToPath(import.meta.url); // ESM 模式才需要
@@ -84,6 +88,19 @@ const isDev = process.env.NODE_ENV === 'development' || process.argv.includes('-
 //    （抓到了被遮挡区域 / 未重绘窗口）—— gaga 肉眼确认标题栏已变深色。
 //    ⇒ 原生 frame 的颜色**不要**拿屏幕像素取样当证据。
 nativeTheme.themeSource = 'dark';
+
+// ★ [T-341 MCP-1] 给「点点」这类外部 MCP 用的 CDP 端口。
+//
+// 做法：让 Chromium 自己挑端口（`--remote-debugging-port=0`），真实端口写到 userData 下
+// 的 `DevToolsActivePort`，ready 后再解析（resolveCdpPortAsync）。比「先探测空闲端口再让
+// Chromium 用」安全：后者有 TOCTOU 竞态 —— 探测到端口后可能被别的进程抢先占用。
+//
+// 安全边界（务必看清）：
+//   · 只绑 127.0.0.1（remote-debugging-address），不监听外网；
+//   · 端口随机能降低被外部扫描命中的概率，但**不是零风险** —— 本机任何进程仍可连上
+//     CDP 控制这个浏览器（包括所有 cookie / 页面内容）。别把它当成安全隔离机制。
+app.commandLine.appendSwitch('remote-debugging-port', '0');
+app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1');
 
 // 阶段 0 验证用:Electron 启动并截一张 PNG,然后退出。
 // 用于 evidence 截图 — 走 webContents.capturePage() (正确捕获 GPU 内容),
@@ -391,6 +408,26 @@ function createWindow(): void {
   // 阶段 4 — 窗口 resize 时调整 BrowserView 布局
   mainWindow.on('resize', () => relayoutBrowserTabs(mainWindow!));
   mainWindow.on('move', () => relayoutBrowserTabs(mainWindow!));
+
+  // ★ [T-342 登录保持 · 2026-12-08] **无条件**把渲染层的 console.warn/error 落盘。
+  //
+  //   背景：用户报「每次重启都要重登」，排查时发现渲染层的关键错误（refresh 失败原因）
+  //   在打包版里**完全不可见** —— 没有 devtools，`console.warn` 直接消失。
+  //   `diag.log` 那条 IPC 通道也有盲区：`diagLog` 走的是「入队 + 异步批量写」，
+  //   页面跳转 / 快速重载时最后几条可能还没刷盘。
+  //
+  //   ⇒ 这里在主窗口上直接挂 console-message，只收 warning/error（level ≥ 1），
+  //     走和 diag-log 同一个 appendDiag 通道（它自己有 64KB 缓冲 + 定时刷新）。
+  //   ⚠️ 只记 warning/error，不记 log —— 否则日志会被正常输出刷爆。
+  //   ⚠️ 不记用户内容：渲染层的 warn/error 是我们自己的诊断输出，不含消息正文。
+  mainWindow.webContents.on('console-message', (_e, level, message, line, sourceId) => {
+    if (level < 1) return; // 0=verbose/log, 1=warning, 2=error
+    const lv = level === 2 ? 'error' : 'warn';
+    appendDiag(
+      'renderer',
+      `[${lv}] ${String(message).slice(0, 500)} (${String(sourceId || '').slice(0, 120)}:${line})`,
+    );
+  });
 
   // ★ [T-338 Step1.5] 窗口焦点变化 ⇒ 推给渲染层
   //   用途：agent 在窗口失焦时开了浏览器 tab，用户切回来要能补开侧边栏面板
@@ -1363,7 +1400,7 @@ let pendingDeepLink: string | null = null;
 }
 
 // 应用就绪后建窗口
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   // PR1 遗留修复:GPU/cache stderr 噪声。
   // Electron 默认 userData 是 %APPDATA%/Electron,多账户/多 app 共享容易冲突。
   // 切到 %APPDATA%/Gacode 后,Windows 权限 OK + 不再和别的 Electron app 抢 cache 目录。
@@ -1421,6 +1458,23 @@ app.whenReady().then(() => {
   // ★ [P3/P4 · 2026-11-12] 端侧执行 (`pc_*`) —— 执行 / 闸门 / 审计 / 设备通道。
   //   ⚠️ 必须在 app.whenReady() 之后 (要用 app.getPath('userData'))。
   registerClientToolIpc();
+
+  // ★ [T-341 MCP-1] 把内置浏览器的真实 CDP 端口同步给「点点」（xhs-dots MCP）。
+  //   Chromium 在 ready 时把 port=0 分配到的实际端口写进 DevToolsActivePort；
+  //   解析失败只 warn，不影响 PC 启动（点点没装/用户没配时本来就是静默跳过）。
+  //   ⚠️ 放在 registerClientToolIpc() 附近（都在 ready 里）：点点可能已经在跑（旧端口），
+  //      提前同步 + 重启，后续派单才能连到新端口。
+  try {
+    const { port } = await resolveCdpPortAsync(app.getPath('userData'));
+    if (port !== null) {
+      syncProviderCdpPort('xhs-dots', port);
+      console.log(`[T-341] CDP 端口 ${port} 已同步给 xhs-dots（仅 loopback）`);
+    } else {
+      console.warn('[T-341] 无法解析内置浏览器 CDP 端口，xhs-dots 仍旧配置；本次启动点点可能自己拉起 Chrome');
+    }
+  } catch (e) {
+    console.warn('[T-341] syncProviderCdpPort failed:', (e as Error).message);
+  }
 
   // ★ [T-142] 自动安装/刷新全局 Claude Code MCP 工具（user scope）。
   //   失败只记日志，绝不影响 PC 启动（老会话还有结果块兜底 T-141）。
@@ -1684,6 +1738,8 @@ app.whenReady().then(() => {
 app.on('before-quit', () => {
   isQuiting = true;
   console.log('[gacode-electron] before-quit, isQuiting=true');
+  // ★ [T-341] 退出时收掉常驻 MCP provider 子进程，避免孤儿进程。
+  try { shutdownProviders(); } catch (_) { /* ignore */ }
 });
 
 // 所有窗口关闭时:如果用户在主动退出,真退出 app;否则保持进程活在托盘里
