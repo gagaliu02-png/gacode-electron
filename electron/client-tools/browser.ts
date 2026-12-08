@@ -36,6 +36,8 @@
 
 import type { BrowserView } from 'electron';
 import type { ClientToolArtifact, ClientToolResult } from './types.ts';
+// ★ [T-338 Step4/5] snapshotId 的哈希口径（SHA-256 前 12 位）。
+import { createHash } from 'crypto';
 // ★ [T-338 Step1] 诊断的对外形状住在池层（`browser-views.ts`）—— 这里只 `import type`
 //   ⇒ node --test 照样能直接加载本文件（类型在剥离时被删掉）。
 import type { BrowserDiagnosticsReport } from '../browser-views.ts';
@@ -449,8 +451,18 @@ export const SNAPSHOT_LIMITS = {
   MAX_ELEMENTS: 200,
   /** 单个元素 text 最多多少字符（不是字节）。 */
   ELEMENT_TEXT_CHARS: 80,
-  /** 整个 stdout JSON 字节上限（兜底，前面两项都过了也可能超）。 */
-  TOTAL_BYTES: 12 * 1024,
+  /** 整个 stdout JSON 字节上限（兜底；★ [T-338 Step4/5] 语义树+分页 ⇒ 12KB→32KB/页）。 */
+  TOTAL_BYTES: 32 * 1024,
+  /** ★ [T-338 Step4] 语义树最大深度（root=0，最深到 6）。 */
+  TREE_MAX_DEPTH: 6,
+  /** ★ [T-338 Step4] 中间容器（group 节点）最多多少个。 */
+  TREE_MAX_GROUPS: 60,
+  /** ★ [T-338 Step4] 语义树最多多少个节点（每个 ref 一个）。 */
+  TREE_MAX_NODES: 200,
+  /** ★ [T-338 Step5] 元素表每页默认条数。 */
+  PAGE_LIMIT: 100,
+  /** ★ [T-338 Step5] 元素表每页上限条数。 */
+  PAGE_LIMIT_MAX: 200,
 } as const;
 
 /**
@@ -464,6 +476,9 @@ export const SNAPSHOT_LIMITS = {
  * 伪元素文字（::before/::after）、shadow DOM、同源 iframe（坐标换算到主 frame 视口）。
  */
 export const INTERACTIVE_COLLECTOR_JS = `
+  // ★ [T-338 Step4] 语义树的「中间容器」表（由 __collectInteractive 填）——
+  //   非可交互但包住可交互子元素的容器（form / div.card …）⇒ **不占 e 编号**。
+  var __GROUPS = [];
   function __normText(v) { return String(v == null ? '' : v).replace(/\\s+/g, ' ').trim(); }
   function __ownText(el) {
     let t = el.innerText || el.value || el.getAttribute('aria-label') ||
@@ -486,7 +501,10 @@ export const INTERACTIVE_COLLECTOR_JS = `
     try { if (getComputedStyle(el).cursor === 'pointer') return true; } catch (_) {}
     return false;
   }
-  function __walk(root, ox, oy, out, depth, limit) {
+  // ★ [T-338 Step4] 一次深度优先遍历，产出**扁平可见元素表**（含 parentIndex = 最近的
+  //   已入表祖先的下标）。父子关系用 seen 反查而不是 closest()：closest 只能按选择器找，
+  //   说不出「本表第几项」，且会把不可见/未入表的祖先也算进去。
+  function __walk(root, ox, oy, out, depth, limit, seen) {
     if (depth > 4 || out.length >= limit) return;
     let all;
     try { all = root.querySelectorAll('*'); } catch (_) { return; }
@@ -501,21 +519,32 @@ export const INTERACTIVE_COLLECTOR_JS = `
       if (cs.visibility === 'hidden' || cs.display === 'none' || cs.opacity === '0') continue;
       const left = ox + r.left, top = oy + r.top;
       const x = left + r.width / 2, y = top + r.height / 2;
+      let pi = null;
+      let anc = el.parentElement || null;
+      let guard = 0;
+      while (anc && guard < 400) {
+        if (seen.has(anc)) { pi = seen.get(anc); break; }
+        anc = anc.parentElement || null;
+        guard += 1;
+      }
       out.push({
         tag, text: __ownText(el).slice(0, 200),
         role: el.getAttribute('role') || '', placeholder: el.getAttribute('placeholder') || '',
+        label: el.getAttribute('aria-label') || el.getAttribute('role') || '',
         x: Math.round(x), y: Math.round(y),
         left: Math.round(left), top: Math.round(top),
         width: Math.round(r.width), height: Math.round(r.height),
         interactive: __isInteractive(el),
+        parentIndex: pi,
         inView: x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight,
       });
+      seen.set(el, out.length - 1);
       // shadow DOM 与主 frame 共用坐标系 ⇒ 偏移不变；iframe 是独立坐标系 ⇒ 叠加 host 左上角。
-      if (el.shadowRoot) __walk(el.shadowRoot, ox, oy, out, depth + 1, limit);
+      if (el.shadowRoot) __walk(el.shadowRoot, ox, oy, out, depth + 1, limit, seen);
       if (tag === 'iframe') {
         try {
           const d = el.contentDocument;
-          if (d && d.body) __walk(d.body, left, top, out, depth + 1, limit);
+          if (d && d.body) __walk(d.body, left, top, out, depth + 1, limit, seen);
         } catch (_) { /* 跨域 iframe 读不到 ⇒ 跳过 */ }
       }
     }
@@ -523,11 +552,92 @@ export const INTERACTIVE_COLLECTOR_JS = `
   function __collectAll(limit) {
     const out = [];
     const b = document.body || document.documentElement;
-    if (b) __walk(b, 0, 0, out, 0, limit || 3000);
+    if (b) __walk(b, 0, 0, out, 0, limit || 3000, new Map());
     return out;
   }
+  /**
+   * 可交互元素编号表素材（snapshot 与 act 共用 ⇒ 编号/坐标严格同源）。
+   *
+   * ★ [T-338 Step4] 每个元素带两条父指针（最多一条非空）：
+   *   · parentIndex —— 最近**可交互**祖先在**本表**里的下标（没有 = null）；
+   *   · groupIndex  —— 最近**容器**（非可交互的中间层，见 __GROUPS）下标（没有 = null）。
+   *   ⚠️ 两个下标都在**过滤后**的编号表里 ⇒ 和 e1..eN 一一对应（act 的 e12 不受影响）。
+   *   ⚠️ 容器**不占 e 编号**：它只出现在 __GROUPS 里（tag/name/parentIndex/parentGroup）。
+   */
   function __collectInteractive(limit) {
-    return __collectAll(4000).filter(function (e) { return e.interactive && e.inView; }).slice(0, limit || 400);
+    const all = __collectAll(4000);
+    const keepIdx = {};
+    const keep = [];
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].interactive && all[i].inView) { keepIdx[i] = keep.length; keep.push(i); }
+    }
+    const n = Math.min(keep.length, limit || 400);
+    const isKept = function (ai) { return ai != null && keepIdx[ai] != null && keepIdx[ai] < n; };
+    const groups = [];
+    const groupByAll = {};
+    // 给一个**非可交互**祖先建容器节点（memo）；父指针往上继续解析，直到撞到已编号元素。
+    const groupFor = function (ai) {
+      if (groupByAll[ai] != null) return groupByAll[ai];
+      if (groups.length >= ${SNAPSHOT_LIMITS.TREE_MAX_GROUPS}) return null;
+      const a = all[ai];
+      if (!a) return null;
+      const gi = groups.length;
+      groupByAll[ai] = gi;
+      groups.push({
+        tag: a.tag, name: (a.label || a.text.slice(0, 40) || ''), parentIndex: null, parentGroup: null,
+      });
+      let cur = a.parentIndex;
+      let guard = 0;
+      while (cur != null && guard < 400) {
+        guard += 1;
+        if (isKept(cur)) { groups[gi].parentIndex = keepIdx[cur]; break; }
+        const p = all[cur];
+        if (!p) break;
+        if (p.tag === 'body' || p.tag === 'html') break;   // body/html 不当容器（否则满树都是它）
+        const made = groupFor(cur);
+        if (made != null) groups[gi].parentGroup = made;
+        break;
+      }
+      return gi;
+    };
+    // 一个元素「最近的容器祖先」= 它祖先链上第一个**非可交互且不是 body/html** 的节点。
+    const nearestGroup = function (ai) {
+      let cur = all[ai] ? all[ai].parentIndex : null;
+      let guard = 0;
+      while (cur != null && guard < 400) {
+        guard += 1;
+        if (isKept(cur)) return null;                     // 先撞到编号元素 ⇒ 容器链被它隔断
+        const p = all[cur];
+        if (!p) return null;
+        if (p.tag === 'body' || p.tag === 'html') return null;
+        const made = groupFor(cur);
+        if (made != null) return made;
+        cur = p.parentIndex;
+      }
+      return null;
+    };
+    const out = [];
+    for (let j = 0; j < n; j++) {
+      const ai = keep[j];
+      const e = all[ai];
+      let parentIndex = null;
+      let cur = e.parentIndex, guard = 0;
+      while (cur != null && guard < 400) {
+        guard += 1;
+        if (isKept(cur)) { parentIndex = keepIdx[cur]; break; }
+        const p = all[cur];
+        if (!p) break;
+        cur = p.parentIndex;
+      }
+      out.push({
+        tag: e.tag, text: e.text, role: e.role, placeholder: e.placeholder,
+        x: e.x, y: e.y, left: e.left, top: e.top, width: e.width, height: e.height,
+        interactive: e.interactive, inView: e.inView,
+        parentIndex, groupIndex: nearestGroup(ai),
+      });
+    }
+    __GROUPS = groups;
+    return out;
   }
 `;
 
@@ -558,10 +668,20 @@ export const SNAPSHOT_SCRIPT = `(() => {
   }
 
   // ② 可交互元素 → 编号表素材（与 act 的 ELEM_IDX 解析共用同一段抽取器）
-  const elements = __collectInteractive(${SNAPSHOT_LIMITS.MAX_ELEMENTS}).map(function (e) {
-    return { tag: e.tag, text: e.text, role: e.role, placeholder: e.placeholder, x: e.x, y: e.y };
+  //   ★ [T-338 Step4] 多带 parentIndex / groupIndex（语义树的父子关系）；
+  //     编号仍是**表内顺序** e1..eN ⇒ act 的 e12 契约不变。
+  const collected = __collectInteractive(${SNAPSHOT_LIMITS.MAX_ELEMENTS});
+  const elements = collected.map(function (e) {
+    return {
+      tag: e.tag, text: e.text, role: e.role, placeholder: e.placeholder, x: e.x, y: e.y,
+      // ★ [T-338 Step5] 矩形只参与 snapshotId 指纹，**不进**回传体（buildSnapshotOutput 会剔）
+      left: e.left, top: e.top, width: e.width, height: e.height,
+      parentIndex: e.parentIndex, groupIndex: e.groupIndex,
+    };
   });
   return {
+    // ★ [T-338 Step4] 中间容器（form / div.card …）—— 不占 e 编号，只给语义树当骨架
+    groups: __GROUPS,
     title: document.title || '', url: location.href, text: chunks.join('\\n'), elements,
     viewport: { w: innerWidth, h: innerHeight },
     // ★ [T-028] 坐标系契约：滚动位置 + 缩放比（截图物理像素 / CSS px）
@@ -946,6 +1066,11 @@ export interface RawSnapshot {
   url?: unknown;
   text?: unknown;
   elements?: unknown;
+  /**
+   * ★ [T-338 Step4] 中间容器（`form` / `div.card` …）—— 不占 `e` 编号，
+   *   只给语义树当骨架。形状见 `RawGroupRow`。
+   */
+  groups?: unknown;
   viewport?: unknown;
   /** ★ [T-028] 页面滚动位置（viewport 坐标 vs 文档坐标 的换算基准）。 */
   scroll?: unknown;
@@ -965,6 +1090,59 @@ export interface SnapshotElement {
   y?: number;
 }
 
+/**
+ * ★ [T-338 Step4] 语义树节点。
+ *
+ * ⚠️ `ref` 就是**现有的元素编号**（`e1..eN`）—— 不新造编号体系，
+ *    否则 `pc_browser_act` 的 `e12` 会对不上。容器节点（`role:'group'`）没有 `ref`。
+ */
+export interface SnapshotTreeNode {
+  ref?: string;
+  role: string;
+  name: string;
+  depth: number;
+  children: SnapshotTreeNode[];
+}
+
+/** ★ [T-338 Step4] 语义树（`snapshot` 输出里的增量信息；超限时**先砍它**）。 */
+export interface SnapshotTree {
+  roots: SnapshotTreeNode[];
+  /** 本树里的节点数（含容器节点）。 */
+  total: number;
+  /** 有节点因深度/节点数上限被丢掉。 */
+  truncated: boolean;
+  /** 本树实际最大深度（0 = 只有根）。 */
+  maxDepth: number;
+}
+
+/** 归一化后的原始元素行（编号 + 父指针；语义树与编号表共用同一份）。 */
+interface NormalizedElementRow {
+  id: string;
+  tag: string;
+  text: string;
+  role: string;
+  name: string;
+  placeholder: string;
+  x: number | null;
+  y: number | null;
+  /** ★ 只参与 `snapshotId` 的指纹（不进回传体）。 */
+  rect: { left: number; top: number; width: number; height: number } | null;
+  /** 最近的**可交互**祖先在 rows 里的下标。 */
+  parentIndex: number | null;
+  /** 最近的**容器**祖先在 groups 里的下标。 */
+  groupIndex: number | null;
+}
+
+/** 注入脚本回的中间容器行。 */
+interface RawGroupRow {
+  tag: string;
+  name: string;
+  /** 最近的**可交互**祖先在 rows 里的下标。 */
+  parentIndex: number | null;
+  /** 外一层的容器下标。 */
+  parentGroup: number | null;
+}
+
 /** 编号表内存态（按 tabId 存；⛔ 不落盘、不进日志）。 */
 const elementIndex = new Map<string, { ids: string[]; at: number }>();
 
@@ -979,37 +1157,230 @@ export function clearElementIndex(tabId: string): void {
   elementIndex.delete(tabId);
 }
 
-/** 按 UTF-8 字节截断字符串（不切坏 surrogate pair）。 */
+/**
+ * 按 UTF-8 字节截断字符串（不切坏 surrogate pair）。
+ *
+ * ⚠️ 必须**真的**不超 `maxBytes`：直接 `buf.subarray(0, n).toString('utf8')` 在切到
+ *    半个汉字/emoji 时会吐出 U+FFFD（3 字节）⇒ 结果反而比 n **长**
+ *    （实测 8192 字节的截断吐出 8193 字节 ⇒ 单测「正文 ≤8KB」抓到）。
+ *    这里把尾部的替换字符逐字削掉，保证 `byteLength(out) <= maxBytes`。
+ */
 function truncateUtf8(s: string, maxBytes: number): { text: string; truncated: boolean } {
   const buf = Buffer.from(s, 'utf8');
   if (buf.length <= maxBytes) return { text: s, truncated: false };
-  // 用 Buffer 的 decoder 保证不吐出半个汉字 / 半个 emoji
-  const cut = buf.subarray(0, maxBytes).toString('utf8');
+  let cut = buf.subarray(0, maxBytes).toString('utf8');
+  // 最多削 3 个字符就够（一个 U+FFFD 顶替一个不完整的多字节序列）
+  for (let i = 0; i < 4 && Buffer.byteLength(cut, 'utf8') > maxBytes; i += 1) {
+    cut = cut.slice(0, -1);
+  }
   return { text: cut, truncated: true };
 }
 
-/** 从原始注入结果造出「编号元素表」（纯函数，可单测）。 */
-export function buildElementIndex(tabId: string, raw: unknown): SnapshotElement[] {
+/**
+ * 从原始注入结果**归一化**成内部行（编号 + 父指针 + 指纹素材）。
+ *
+ * ★ [T-338 Step4] 编号规则**一字不改**（老契约：第 i 个原始行 ⇒ `e{i+1}`，最多 200 项）
+ *   —— `pc_browser_act` 的 `e12` 靠它索引。语义树只是**额外**引用这些编号。
+ */
+function normalizeElementRows(raw: unknown): NormalizedElementRow[] {
   const list = Array.isArray(raw) ? raw : [];
-  const out: SnapshotElement[] = [];
+  const out: NormalizedElementRow[] = [];
+  const num = (v: unknown): number | null => (Number.isFinite(v) ? Math.round(v as number) : null);
+  const idxOf = (v: unknown, max: number): number | null =>
+    (Number.isFinite(v) && (v as number) >= 0 && (v as number) < max ? Math.round(v as number) : null);
   for (let i = 0; i < list.length && out.length < SNAPSHOT_LIMITS.MAX_ELEMENTS; i += 1) {
     const e = list[i];
     if (!e || typeof e !== 'object') continue;
     const o = e as Record<string, unknown>;
+    const role = String(o.role ?? '').slice(0, 30);
+    const label = String(o.label ?? '').trim().slice(0, SNAPSHOT_LIMITS.ELEMENT_TEXT_CHARS);
     const text = String(o.text ?? '').slice(0, SNAPSHOT_LIMITS.ELEMENT_TEXT_CHARS);
-    const item: SnapshotElement = {
+    const rect = (o.rect && typeof o.rect === 'object' ? o.rect : o) as Record<string, unknown>;
+    const left = num(rect.left), top = num(rect.top);
+    const width = num(rect.width), height = num(rect.height);
+    out.push({
       id: `e${i + 1}`,
       tag: String(o.tag ?? '').slice(0, 30),
       text,
-    };
-    if (o.role) item.role = String(o.role).slice(0, 30);
-    if (o.placeholder) item.placeholder = String(o.placeholder).slice(0, 80);
-    if (Number.isFinite(o.x)) item.x = Math.round(o.x as number);
-    if (Number.isFinite(o.y)) item.y = Math.round(o.y as number);
-    out.push(item);
+      role,
+      // 语义树显示名：元素自身文字优先，空则退回 aria-label / placeholder / role
+      name: (String(o.text ?? '').trim() || label || String(o.placeholder ?? '').trim() || role)
+        .slice(0, SNAPSHOT_LIMITS.ELEMENT_TEXT_CHARS),
+      placeholder: String(o.placeholder ?? '').slice(0, 80),
+      x: num(o.x),
+      y: num(o.y),
+      rect: left !== null && top !== null && width !== null && height !== null
+        ? { left, top, width, height }
+        : null,
+      parentIndex: idxOf(o.parentIndex, SNAPSHOT_LIMITS.MAX_ELEMENTS),
+      groupIndex: idxOf(o.groupIndex, SNAPSHOT_LIMITS.TREE_MAX_GROUPS),
+    });
   }
+  return out;
+}
+
+/** 归一化原始容器行（`raw.groups`）。 */
+function normalizeGroupRows(raw: unknown): RawGroupRow[] {
+  const list = Array.isArray(raw) ? raw : [];
+  const out: RawGroupRow[] = [];
+  const int = (v: unknown): number | null =>
+    (Number.isFinite(v) && (v as number) >= 0 ? Math.round(v as number) : null);
+  for (let i = 0; i < list.length && out.length < SNAPSHOT_LIMITS.TREE_MAX_GROUPS; i += 1) {
+    const g = list[i];
+    if (!g || typeof g !== 'object') continue;
+    const o = g as Record<string, unknown>;
+    out.push({
+      tag: String(o.tag ?? 'div').slice(0, 30),
+      name: String(o.name ?? '').trim().slice(0, SNAPSHOT_LIMITS.ELEMENT_TEXT_CHARS),
+      parentIndex: int(o.parentIndex),
+      parentGroup: int(o.parentGroup),
+    });
+  }
+  return out;
+}
+
+/**
+ * 从原始注入结果造出「编号元素表」（纯函数，可单测）。
+ *
+ * ⚠️ 顺序 / 编号规则**不变**（`e{i+1}`，最多 `MAX_ELEMENTS` 项）——
+ *    `pc_browser_act` 用 `e12` 索引这张表，动它就是破坏契约。
+ */
+export function buildElementIndex(tabId: string, raw: unknown): SnapshotElement[] {
+  const out = toSnapshotElements(normalizeElementRows(raw));
   elementIndex.set(tabId, { ids: out.map((x) => x.id), at: Date.now() });
   return out;
+}
+
+/** 归一化行 → 对外的元素表（只保留回传字段）。 */
+function toSnapshotElements(rows: NormalizedElementRow[]): SnapshotElement[] {
+  return rows.map((r) => {
+    const item: SnapshotElement = { id: r.id, tag: r.tag, text: r.text };
+    if (r.role) item.role = r.role;
+    if (r.placeholder) item.placeholder = r.placeholder;
+    if (r.x !== null) item.x = r.x;
+    if (r.y !== null) item.y = r.y;
+    return item;
+  });
+}
+
+/**
+ * ★ [T-338 Step4] 由归一化行 + 容器行造出**轻量语义树**（纯函数，可单测）。
+ *
+ * 规则：
+ *   · 每个**可交互元素**是一个节点（`ref` = 现有 `e{N}` 编号，⛔ 不新造编号体系）；
+ *   · 非可交互但包住可交互子元素的容器 ⇒ `role:'group'` 的中间节点，**无 `ref`**、不占编号；
+ *   · 父指针：元素优先挂「最近的可交互祖先」，否则挂「最近的容器」，都没有 ⇒ 根；
+ *   · `depth` 超过 `TREE_MAX_DEPTH` 的节点**被丢掉**（`truncated:true`），不无限递归。
+ *
+ * @param offset 元素表分页偏移：只有落在 `[offset, offset+limit)` 的元素才进树
+ *   （容器按需保留 —— 只在它的子树还有节点时才留）。
+ */
+export function buildSnapshotTree(args: {
+  rows: NormalizedElementRow[];
+  groups: RawGroupRow[];
+  offset?: number;
+  limit?: number;
+}): SnapshotTree {
+  const rows = args.rows;
+  const groups = args.groups;
+  const n = rows.length;
+  const offset = Math.max(0, Math.round(args.offset ?? 0));
+  const limit = Math.max(0, Math.round(args.limit ?? n));
+  const end = Math.min(n, offset + limit);
+  const inPage = (i: number): boolean => i >= offset && i < end;
+
+  type Node = SnapshotTreeNode & { _key: string };
+  const roots: Node[] = [];
+  const byKey = new Map<string, Node>();
+  const mkNode = (key: string, role: string, name: string, ref?: string): Node => {
+    const node: Node = { role, name, depth: 0, children: [], _key: key };
+    if (ref) node.ref = ref;
+    byKey.set(key, node);
+    return node;
+  };
+
+  const groupParentOf = (gi: number): number | null => {
+    const g = groups[gi];
+    return g && g.parentGroup !== null && g.parentGroup < groups.length ? g.parentGroup : null;
+  };
+  /**
+   * 本页内的祖先链（由近到远）：0..N 个容器下标 + 最后一个本页内的可交互祖先。
+   * ⚠️ 父在别的页 ⇒ 该元素在本页成为**根**（树跟着页走）。
+   */
+  const ancestryOf = (i: number): { groupsChain: number[]; parentRow: number | null } => {
+    const chain: number[] = [];
+    let cur = rows[i].parentIndex;
+    let guard = 0;
+    while (cur !== null && cur < n && guard < 400) {
+      guard += 1;
+      if (inPage(cur)) return { groupsChain: chain.reverse(), parentRow: cur };
+      cur = rows[cur].parentIndex;
+    }
+    let g = rows[i].groupIndex;
+    let gguard = 0;
+    while (g !== null && g < groups.length && gguard < 400) {
+      gguard += 1;
+      chain.push(g);
+      g = groupParentOf(g);
+    }
+    return { groupsChain: chain.reverse(), parentRow: null };
+  };
+
+  let dropped = 0;
+  let nodeCount = 0;
+
+  for (let i = offset; i < end; i += 1) {
+    const r = rows[i];
+    const { groupsChain, parentRow } = ancestryOf(i);
+    let parent: Node | null = parentRow !== null ? (byKey.get(`e${parentRow}`) ?? null) : null;
+    // 容器链：从最外层往里层挂；缺的补建（容器不占 e 编号，只占 _key = g{下标}）
+    for (const g of groupsChain) {
+      const key = `g${g}`;
+      let gn = byKey.get(key) ?? null;
+      if (!gn) {
+        if (nodeCount >= SNAPSHOT_LIMITS.TREE_MAX_NODES) break;
+        gn = mkNode(key, 'group', groups[g]?.name || groups[g]?.tag || 'group');
+        nodeCount += 1;
+        gn.depth = parent ? parent.depth + 1 : 0;
+        (parent ? parent.children : roots).push(gn);
+      }
+      parent = gn;
+    }
+    const depth = parent ? parent.depth + 1 : 0;
+    // depth 上限：超了就整条链丢（⛔ 不无限递归，也不把祖先链都塞进来）
+    if (depth > SNAPSHOT_LIMITS.TREE_MAX_DEPTH || nodeCount >= SNAPSHOT_LIMITS.TREE_MAX_NODES) {
+      dropped += 1;
+      continue;
+    }
+    const elemNode = mkNode(`e${i}`, r.role || r.tag || 'element', r.name, r.id);
+    elemNode.depth = depth;
+    nodeCount += 1;
+    (parent ? parent.children : roots).push(elemNode);
+  }
+
+  // 去掉空容器（没有子节点 ⇒ 零信息）+ 剥掉内部 `_key`（⛔ 不外泄）
+  const prune = (list: Node[]): SnapshotTreeNode[] => list
+    .map((x) => {
+      const children = prune(x.children as Node[]);
+      const out: SnapshotTreeNode = { role: x.role, name: x.name, depth: x.depth, children };
+      if (x.ref) out.ref = x.ref;
+      return out;
+    })
+    .filter((x) => !(x.role === 'group' && x.children.length === 0));
+  const pruned = prune(roots);
+
+  const countNodes = (list: SnapshotTreeNode[]): number =>
+    list.reduce((acc, x) => acc + 1 + countNodes(x.children), 0);
+  const maxDepthOf = (list: SnapshotTreeNode[]): number =>
+    list.reduce((acc, x) => Math.max(acc, x.depth, maxDepthOf(x.children)), 0);
+
+  return {
+    roots: pruned,
+    total: countNodes(pruned),
+    // 元素表本身还有下一页 ⇒ 树也标截断（模型知道「树没画全」）
+    truncated: dropped > 0 || end < n,
+    maxDepth: maxDepthOf(pruned),
+  };
 }
 
 /**
@@ -1063,6 +1434,64 @@ export function compactDiagnosticsForSnapshot(
   };
 }
 
+/** ★ [T-338 Step5] 元素表分页信息。 */
+export interface SnapshotPageInfo {
+  offset: number;
+  limit: number;
+  total: number;
+  hasMore: boolean;
+  /** 下一页的 offset；`hasMore:false` 时是 `null`。 */
+  nextOffset: number | null;
+}
+
+/**
+ * ★ [T-338 Step5] 本次快照的内容指纹（`snapshotId`）。
+ *
+ * 参与字段：`url` / `title` / `scroll` + **全部元素**的 `{编号, role, 显示名, 矩形}`。
+ * ⚠️ 用**全部**元素而不是当前页 —— 否则翻页时页面没变、指纹却变了，
+ *    调用方带 `snapshotId` 翻第二页会被误判 stale。
+ * ⚠️ 不含正文（text）：正文受 cursor 分页影响，且长页面正文截断会误伤翻页。
+ */
+export function computeSnapshotId(raw: RawSnapshot): string {
+  const rows = normalizeElementRows(raw.elements);
+  const scroll = raw.scroll && typeof raw.scroll === 'object' ? raw.scroll : null;
+  const canon = JSON.stringify({
+    url: typeof raw.url === 'string' ? raw.url : '',
+    title: typeof raw.title === 'string' ? raw.title : '',
+    scroll,
+    elements: rows.map((r) => [r.id, r.role, r.name, r.rect]),
+  });
+  return createHash('sha256').update(canon).digest('hex').slice(0, 12);
+}
+
+/**
+ * 调用方带的 `snapshotId` 是否**已经过期**（页面变了）。
+ *
+ * 规则：没带（`undefined` / 空串）⇒ 不算过期（第一页调用方通常不传）；
+ *       带了且与当前不一致 ⇒ 过期（`stale`）。
+ */
+export function isSnapshotStale(expected: unknown, current: string): boolean {
+  if (typeof expected !== 'string' || !expected.trim()) return false;
+  return expected.trim() !== current;
+}
+
+/** 把树的深度压到 `maxDepth` 以内（降级用：浅树比没树好，但比 full 小）。 */
+function clampTreeDepth(tree: SnapshotTree, maxDepth: number): SnapshotTree {
+  const walk = (nodes: SnapshotTreeNode[], depth: number): SnapshotTreeNode[] => nodes
+    .filter((x) => x.depth <= maxDepth)
+    .map((x) => ({ ...x, children: depth >= maxDepth ? [] : walk(x.children, depth + 1) }));
+  const roots = walk(tree.roots, 0);
+  const count = (list: SnapshotTreeNode[]): number =>
+    list.reduce((a, x) => a + 1 + count(x.children), 0);
+  return { roots, total: count(roots), truncated: true, maxDepth: Math.min(tree.maxDepth, maxDepth) };
+}
+
+/** 只留根节点（再降一级）。 */
+function rootsOnlyTree(tree: SnapshotTree): SnapshotTree {
+  const roots = tree.roots.map((x) => ({ ...x, children: [] as SnapshotTreeNode[] }));
+  return { roots, total: roots.length, truncated: true, maxDepth: roots.length ? 0 : -1 };
+}
+
 /**
  * 把原始快照**压成**回传给模型的紧凑 JSON 字符串（纯函数，可单测）。
  *
@@ -1070,101 +1499,163 @@ export function compactDiagnosticsForSnapshot(
  *
  * ★ [T-338 Step1] `diagnostics` 是**顺带**带回的加载诊断（瘦身版，≤ 10 条 console）
  *   —— 白屏时 `text`/`elements` 都是空的，模型靠这一段才知道「为什么空」。
+ * ★ [T-338 Step4] 新增 `tree`（轻量语义树）—— **element 扁平表一字不动**，
+ *   `tree` 里的 `ref` 就是同一份 `e{N}` 编号 ⇒ `pc_browser_act` 的 e12 契约不受影响。
+ * ★ [T-338 Step5] 新增 `page` / `snapshotId`：元素表按 `offset` + 页大小分页；
+ *   正文（text）只在 `offset === 0` 的页带上。
  */
 export function buildSnapshotOutput(args: {
   tabId: string;
   raw: RawSnapshot;
+  /** 正文分页游标（**字节**偏移，老契约不变）。 */
   cursor?: number;
+  /** 正文本次最多回多少**字节**（老契约：`limit` = 正文，不是页大小）。 */
   limit?: number;
+  /** ★ [T-338 Step5] 元素表分页偏移（默认 0；负数按 0）。 */
+  offset?: number;
+  /** ★ [T-338 Step5] 元素表每页条数（默认 100，上限 200）。 */
+  pageLimit?: number;
   diagnostics?: BrowserDiagnosticsReport | null;
 }): string {
   const { tabId, raw } = args;
   const fullText = typeof raw.text === 'string' ? raw.text : '';
   const cursor = Number.isInteger(args.cursor) && (args.cursor as number) > 0 ? (args.cursor as number) : 0;
-  const limit = Number.isInteger(args.limit) && (args.limit as number) > 0
+  const textLimit = Number.isInteger(args.limit) && (args.limit as number) > 0
     ? Math.min(args.limit as number, SNAPSHOT_LIMITS.TEXT_BYTES)
     : SNAPSHOT_LIMITS.TEXT_BYTES;
 
   // ① 正文按 cursor 分页 + 字节截断
-  const page = Buffer.from(fullText, 'utf8').subarray(cursor, cursor + limit).toString('utf8');
+  //   ⚠️ 不能直接 `buf.subarray(...).toString()` —— 切到半个汉字会多吐一个 U+FFFD，
+  //      结果比 TEXT_BYTES 长 1~2 字节（单测「正文 ≤8KB」抓到）。
+  const page = truncateUtf8(
+    Buffer.from(fullText, 'utf8').subarray(cursor).toString('utf8'),
+    textLimit,
+  ).text;
   const nextCursor = cursor + Buffer.from(page, 'utf8').length;
   const textTruncated = nextCursor < Buffer.from(fullText, 'utf8').length;
 
-  // ② 元素表（只在第一页带；后续页不重复塞 200 项进上下文）
-  const elements = cursor === 0 ? buildElementIndex(tabId, raw.elements) : [];
+  // ② 元素表（只在正文第一页带；后续页不重复塞 200 项进上下文）
+  //   ⚠️ rows 总是归一化（`page.total` 要如实）——只是 `cursor>0` 时**不回**元素本体。
+  const rows = normalizeElementRows(raw.elements);
+  const groups = normalizeGroupRows(raw.groups);
+  const total = rows.length;
+  const pageOffset = Number.isInteger(args.offset) && (args.offset as number) > 0 ? (args.offset as number) : 0;
+  const pageLimit = Number.isInteger(args.pageLimit) && (args.pageLimit as number) > 0
+    ? Math.min(args.pageLimit as number, SNAPSHOT_LIMITS.PAGE_LIMIT_MAX)
+    : SNAPSHOT_LIMITS.PAGE_LIMIT;
+  const pageEnd = Math.min(total, pageOffset + pageLimit);
+  const pageRows = cursor === 0 && pageOffset < total ? rows.slice(pageOffset, pageEnd) : [];
+  const snapshotId = computeSnapshotId(raw);
 
-  const base = {
-    tool: 'pc_browser_snapshot',
-    tabId,
-    url: typeof raw.url === 'string' ? raw.url.slice(0, 500) : '',
-    title: typeof raw.title === 'string' ? raw.title.slice(0, 200) : '',
-    viewport: raw.viewport && typeof raw.viewport === 'object' ? raw.viewport : undefined,
-    // ★ [T-028] 坐标系契约：滚动位置 + 缩放比
-    scroll: raw.scroll && typeof raw.scroll === 'object' ? raw.scroll : undefined,
-    scale: typeof raw.scale === 'number' ? raw.scale : undefined,
-    text: page,
-    elements,
-    truncated: textTruncated || (cursor === 0 && Array.isArray(raw.elements) && raw.elements.length > SNAPSHOT_LIMITS.MAX_ELEMENTS),
-    ...(textTruncated ? { next_cursor: nextCursor } : {}),
+  // ★ 编号表内存态记**全部**编号（act 可能引用别的页的 e12）
+  elementIndex.set(tabId, { ids: rows.map((x) => x.id), at: Date.now() });
+
+  const elements = toSnapshotElements(pageRows);
+  const pageInfo: SnapshotPageInfo = {
+    offset: pageOffset,
+    limit: pageLimit,
+    total,
+    hasMore: pageEnd < total,
+    nextOffset: pageEnd < total ? pageEnd : null,
   };
+  const fullTree = cursor === 0 && pageRows.length
+    ? buildSnapshotTree({ rows, groups, offset: pageOffset, limit: pageLimit })
+    : null;
+  // ★ 元素表本身超上限 / 还有下一页 ⇒ 标 truncated（老语义保留）
+  const baseTruncated = textTruncated
+    || (cursor === 0 && Array.isArray(raw.elements) && raw.elements.length > SNAPSHOT_LIMITS.MAX_ELEMENTS);
 
-  // ③ 总量兜底：还超就**依次**砍 text、再砍元素表，直到 ≤ 12KB。
-  //    ⚠️ 光砍 text 不够 —— 200 项元素表本身就可能 > 12KB（实测 24KB）⇒
-  //       上一版只砍 text 时 stdout 照样 24635 字节（单测 GC-P31-12 抓到）。
+  // ③ 总量兜底：**tree 精简 → elements 裁剪 → 诊断精简**（结论永不砍）。
+  //    ⚠️ 顺序是刻意的：tree 是增量信息，elements 是操作命脉 ⇒ 先砍 tree。
   //    ⚠️ 用循环算真实 JSON 字节，不靠估算（JSON 转义会放大字节数）。
-  const render = (
-    text: string,
-    elems: SnapshotElement[],
-    forceTruncated: boolean,
-    diagLevel: 0 | 1 | 2 = 0,
-  ): string => {
-    // ★ 游标语义：只看**正文实际给了多少字节** ⇒ 严格前进（at > cursor）
-    //   且原文还没读完（at < fullBytes）才给 next_cursor。
-    //   ⛔ text 被兜底砍到 0 时 at === cursor ⇒ **不给**（给了 0 就是假游标，
-    //      模型拿 cursor=0 无限重读 ⇒ 测出来过 next_cursor>0 的坑）。
-    const at = cursor + Buffer.byteLength(text, 'utf8');
+  const render = (opt: {
+    text: string;
+    elems: SnapshotElement[];
+    tree: SnapshotTree | null;
+    forceTruncated: boolean;
+    diagLevel: 0 | 1 | 2;
+  }): string => {
+    // 游标语义：只看**正文实际给了多少字节** ⇒ 严格前进且原文没读完才给 next_cursor。
+    // ⛔ text 被砍到 0 时 at === cursor ⇒ **不给**（假游标会让模型无限重读）。
+    const at = cursor + Buffer.byteLength(opt.text, 'utf8');
     const hasMore = at > cursor && at < Buffer.byteLength(fullText, 'utf8');
-    const diag = compactDiagnosticsForSnapshot(args.diagnostics ?? null, diagLevel);
+    const diag = compactDiagnosticsForSnapshot(args.diagnostics ?? null, opt.diagLevel);
     return JSON.stringify({
-      ...base, text, elements: elems, truncated: base.truncated || forceTruncated,
+      tool: 'pc_browser_snapshot',
+      tabId,
+      url: typeof raw.url === 'string' ? raw.url.slice(0, 500) : '',
+      title: typeof raw.title === 'string' ? raw.title.slice(0, 200) : '',
+      viewport: raw.viewport && typeof raw.viewport === 'object' ? raw.viewport : undefined,
+      // ★ [T-028] 坐标系契约：滚动位置 + 缩放比
+      scroll: raw.scroll && typeof raw.scroll === 'object' ? raw.scroll : undefined,
+      scale: typeof raw.scale === 'number' ? raw.scale : undefined,
+      // ★ [T-338 Step5] 正文只在第一页带（offset>0 的翻页不重复塞 8KB）
+      text: pageOffset === 0 ? opt.text : '',
+      elements: opt.elems,
+      page: pageInfo,
+      snapshotId,
+      ...(opt.tree ? { tree: opt.tree } : {}),
+      truncated: baseTruncated || opt.forceTruncated,
       // ★ [T-338 Step1] 诊断跟着走（`null` = 老主进程 / 读不到 ⇒ 不塞这个键）
       ...(diag ? { diagnostics: diag } : {}),
       ...(hasMore ? { next_cursor: at } : {}),
     });
   };
-  let out = render(page, elements, false);
-  if (Buffer.byteLength(out, 'utf8') > SNAPSHOT_LIMITS.TOTAL_BYTES) {
-    // ① 先砍 text（按 UTF-8 字节，decoder 保证不切坏汉字）
-    let cut = page;
-    let candidate = out;
-    let guard = 0;
-    while (Buffer.byteLength(candidate, 'utf8') > SNAPSHOT_LIMITS.TOTAL_BYTES && cut.length > 0 && guard < 64) {
-      const nextBytes = Math.max(0, Math.floor(Buffer.byteLength(cut, 'utf8') / 2));
-      const next = cut.slice(0, Math.floor(cut.length / 2));   // ⛔ 用字符二分，必然递减到空串
-      cut = truncateUtf8(next, nextBytes).text;
-      candidate = render(cut, elements, true);
-      guard += 1;
-      if (cut === '' ) break;
+
+  // 逐级降级：候选按「信息量从多到少」排列，取第一个装得下的。
+  const treeLevels: Array<SnapshotTree | null> = fullTree
+    ? [fullTree, clampTreeDepth(fullTree, 2), rootsOnlyTree(fullTree), null]
+    : [null];
+  const elemLevels: SnapshotElement[][] = [];
+  {
+    let e = elements;
+    elemLevels.push(e);
+    let g = 0;
+    while (e.length > 0 && g < 16) {
+      e = e.slice(0, Math.floor(e.length / 2));
+      elemLevels.push(e);
+      g += 1;
     }
-    // ② text 砍到 0 还超 ⇒ 砍元素表（同样带保护）
-    let elems = elements;
-    let guard2 = 0;
-    while (Buffer.byteLength(candidate, 'utf8') > SNAPSHOT_LIMITS.TOTAL_BYTES && elems.length > 0 && guard2 < 32) {
-      elems = elems.slice(0, Math.floor(elems.length / 2));
-      candidate = render(cut, elems, true);
-      guard2 += 1;
-    }
-    // ③ ★ [T-338 Step1] 最后砍诊断明细（**只留结论**）—— 结论是白屏时最有价值的那一行，
-    //    ⛔ 不能先砍它；只有 text/元素都砍空了还超才动它。
-    if (Buffer.byteLength(candidate, 'utf8') > SNAPSHOT_LIMITS.TOTAL_BYTES) {
-      candidate = render(cut, elems, true, 1);
-    }
-    if (Buffer.byteLength(candidate, 'utf8') > SNAPSHOT_LIMITS.TOTAL_BYTES) {
-      candidate = render(cut, elems, true, 2);
-    }
-    out = candidate;
   }
-  return out;
+  const textLevels: string[] = [page];
+  {
+    let t = page;
+    let g = 0;
+    while (t.length > 0 && g < 16) {
+      const nextBytes = Math.max(0, Math.floor(Buffer.byteLength(t, 'utf8') / 2));
+      t = truncateUtf8(t.slice(0, Math.floor(t.length / 2)), nextBytes).text;
+      textLevels.push(t);
+      g += 1;
+    }
+  }
+
+  const budget = SNAPSHOT_LIMITS.TOTAL_BYTES;
+  let fallback = '';
+  // ① tree 逐级精简（elements / text 保持满的）
+  for (const tree of treeLevels) {
+    const out = render({ text: page, elems: elements, tree, forceTruncated: tree !== fullTree, diagLevel: 0 });
+    fallback = out;
+    if (Buffer.byteLength(out, 'utf8') <= budget) return out;
+  }
+  // ② elements 再裁（降级后不再带树 —— 树引用不到被裁掉的元素会误导）
+  for (const elems of elemLevels) {
+    const out = render({ text: page, elems, tree: null, forceTruncated: true, diagLevel: 0 });
+    fallback = out;
+    if (Buffer.byteLength(out, 'utf8') <= budget) return out;
+  }
+  // ③ text 再裁
+  for (const t of textLevels) {
+    const out = render({ text: t, elems: [], tree: null, forceTruncated: true, diagLevel: 0 });
+    fallback = out;
+    if (Buffer.byteLength(out, 'utf8') <= budget) return out;
+  }
+  // ④ 最后砍诊断明细（**只留结论**）—— 结论是白屏时最有价值的那一行，⛔ 不能先砍它
+  for (const level of [1, 2] as const) {
+    const out = render({ text: '', elems: [], tree: null, forceTruncated: true, diagLevel: level });
+    fallback = out;
+    if (Buffer.byteLength(out, 'utf8') <= budget) return out;
+  }
+  return fallback;
 }
 
 /**
@@ -1217,6 +1708,45 @@ export function resolveLiveTab(
   return live[0][0];
 }
 
+/**
+ * ★ [T-338 Step5] 把模型入参解释成「正文预算 + 元素分页」。
+ *
+ * ## 为什么 `limit` 有两种含义
+ *
+ *   老契约（GC-P31-13 钉住的）里 `limit` = **本次正文最多回多少字节**，模型已经这么用。
+ *   而 Step5 要的「每页多少条元素」也是 `limit`。两者都叫 limit 但语义不兼容。
+ *
+ *   ⇒ 按**调用姿态**区分（不改老行为）：
+ *     · 首页（既没 `offset` 也没 `snapshotId`）⇒ `limit` = 正文字节数，页大小走默认 100；
+ *     · 翻页（有 `offset` 或 `snapshotId`）⇒ `limit` = 元素页大小（此时正文本来就不带）；
+ *     · `pageLimit` 任何时候都表示元素页大小（**推荐的显式写法**）。
+ *
+ * ⚠️ 这是一处**与 spec 不一致**的取舍：spec 写「`limit` 默认 100 上限 200」，
+ *    但直接改老语义会让 `pc_browser_snapshot({limit:3000})`（GC-P31-13、GC-P31-12 在用）
+ *    从「回 3000 字节正文」变成「回 200 条元素」⇒ 破坏既有测试与模型行为。
+ */
+export function resolveSnapshotPaging(args: Record<string, unknown>): {
+  textLimit: number | undefined;
+  offset: number | undefined;
+  pageLimit: number | undefined;
+} {
+  const numOf = (v: unknown): number | undefined =>
+    (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+  const hasOffset = numOf(args.offset) !== undefined;
+  const hasId = typeof args.snapshotId === 'string' && !!args.snapshotId.trim();
+  const isPaging = hasOffset || hasId;
+
+  const rawLimit = numOf(args.limit);
+  const rawPageLimit = numOf(args.pageLimit);
+
+  return {
+    // 翻页时 limit 不再当正文用（那页本来就不带正文）
+    textLimit: isPaging ? undefined : rawLimit,
+    offset: numOf(args.offset),
+    pageLimit: rawPageLimit ?? (isPaging ? rawLimit : undefined),
+  };
+}
+
 /** `pc_browser_snapshot` 的端侧实现。 */
 export async function pcBrowserSnapshot(
   rawArgs: Record<string, unknown> | null,
@@ -1247,11 +1777,25 @@ export async function pcBrowserSnapshot(
     if (!raw || typeof raw !== 'object') {
       return { status: 'error', error: '页面读取失败：注入脚本没有返回快照对象' };
     }
+    // ★ [T-338 Step5] 翻页稳定性：调用方带了 `snapshotId` 就要跟当前页面指纹比对。
+    //   ⛔ 不一致 ⇒ 直接 stale 错误（继续翻会拿到**另一个页面**的元素表，模型会点错）。
+    //   ⚠️ 第一页通常不传 ⇒ 不校验，返回新的 id。
+    const currentId = computeSnapshotId(raw);
+    if (isSnapshotStale(args.snapshotId, currentId)) {
+      return {
+        status: 'error',
+        error: 'stale: 页面已变化（snapshotId 不匹配），请重新 pc_browser_snapshot',
+      };
+    }
+    const paging = resolveSnapshotPaging(args);
     const stdout = buildSnapshotOutput({
       tabId,
       raw,
       cursor: typeof args.cursor === 'number' ? args.cursor : undefined,
-      limit: typeof args.limit === 'number' ? args.limit : undefined,
+      limit: paging.textLimit,
+      // ★ [T-338 Step5] 元素表分页（见 resolveSnapshotPaging 的语义表）
+      offset: paging.offset,
+      pageLimit: paging.pageLimit,
       // ★ [T-338 Step1] 顺带带回加载诊断（瘦身版）—— 白屏时只有这一段能解释原因
       diagnostics: readDiagnostics(tabId),
     });
