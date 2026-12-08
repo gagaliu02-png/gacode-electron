@@ -92,8 +92,8 @@ export function WorkspacePanel({ sessionId }: WorkspacePanelProps) {
         ].join(" ")}
       />
 
-      <div className="shrink-0 h-12 px-3 flex items-center gap-2 border-b border-border">
-        <span className="text-sm font-medium text-fg truncate">工作区</span>
+      <div className="shrink-0 h-14 px-4 bg-background border-b border-border flex items-center gap-2">
+        <span className="font-medium text-fg truncate">工作区</span>
         <div className="flex-1" />
         <button
           type="button"
