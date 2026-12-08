@@ -548,6 +548,17 @@ function registerBrowserTabIpc(): void {
       clearElementIndex(args.tabId);
       // ★ [T-028] 截图元信息同理作废
       clearShotMeta(args.tabId);
+      // ★ [2026-12-08 真机 bug 修复] **手动关闭必须自己通知渲染层**。
+      //   旧实现只靠 `webContents.on('destroyed')` 那条回调发事件，但 `browserPool.destroy()`
+      //   里已经 `destroy()` 了 webContents ⇒ 那条回调可能不再触发（或被 earlier 摘出池后
+      //   拿不到 tabId）⇒ 渲染层 `browser-tabs` store 永远留着这条 ⇒ 用户看到 **agent tab
+      //   的「×」点了没反应、怎么也关不掉**。这里补一次显式通知，重复通知由 store 的
+      //   `removeExternalTab`（filter 幂等）兜住。
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('gacode:browser-tab-closed', {
+          tabId: args.tabId,
+        });
+      }
       console.log(
         `[gacode-electron] BrowserView closed: tabId=${args.tabId}`,
       );

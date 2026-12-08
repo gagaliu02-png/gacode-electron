@@ -115,13 +115,26 @@ export function SidebarPanel({ sessionId }: SidebarPanelProps) {
         onChange={(key) => openTab(sid, "sidebar", key as PanelTabKey)}
       />
 
+      {/* ⚠️ [2026-12-08 真机 bug 修复] body 必须是 **flex 容器**：
+          它是 `flex-1` 的 flex 子项（高度由 flex 算出），但**百分比高度在非 flex
+          容器里解析不出来** ⇒ 子元素的 `h-full` 会塌成内容高度 ⇒ webview 的
+          `height:100%` 归零 ⇒ 页面**加载了（进度条在动）但白屏**。
+          ⇒ 这里改 `flex flex-col`，包装层用 `flex-1 min-h-0` 顺着 flex 链传递高度。
+          `p-3` 只给非浏览器 tab（浏览器要自己贴满，见下面条件 className）。 */}
       <div
         data-testid="sidebar-panel-body"
-        className="flex-1 min-h-0 overflow-y-auto p-3"
+        className={[
+          "flex-1 min-h-0 flex flex-col",
+          // 浏览器 tab 不要内边距和滚动（BrowserPane 自己管滚动）；files 占位要。
+          activeTab === "browser" ? "overflow-hidden" : "overflow-y-auto p-3",
+        ].join(" ")}
       >
         {/* ★ T-335-pc: 浏览器常驻挂载（display:none 而非卸载）⇒ 切到 files 再切回来
             不丢 tabs/urlInput/history/bookmarks。`isVisible` 控制停靠矩形的上报与清理。 */}
-        <div style={{ display: activeTab === "browser" ? undefined : "none" }}>
+        <div
+          className="flex-1 min-h-0"
+          style={{ display: activeTab === "browser" ? undefined : "none" }}
+        >
           <BrowserPane isVisible={activeTab === "browser"} />
         </div>
         {activeTab === "files" ? <FilesTabPlaceholder /> : null}

@@ -157,6 +157,26 @@ function isSubRoute(pathname: string): boolean {
   return pathname !== "/";
 }
 
+/**
+ * 从 `/chat/:id` 的 pathname 解出当前会话 id（已 decode）。
+ *
+ * ⚠️ [2026-12-08] 抽成**组件外的纯函数**，而不是只做 `useMemo`：
+ *   `agent 开了浏览器 tab` 那个 effect 挂载时就捕获了作用域，**引用不到后面才定义的
+ *   `currentChatId`**（运行期 ReferenceError，被 catch 吞掉 ⇒ Cody 开浏览器毫无反应）。
+ *   两侧共用本函数 ⇒ 口径统一，且谁都能在任意位置调用。
+ */
+function readChatIdFromPathname(pathname: string): string | null {
+  if (!pathname.startsWith("/chat/")) return null;
+  const raw = pathname.slice("/chat/".length).split("/")[0];
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    // 畸形百分号编码 ⇒ 用原样（宁可对不上，也不要整页崩）。
+    return raw;
+  }
+}
+
 function initials(displayName: string): string {
   const s = displayName.trim();
   if (!s) return "?";
@@ -270,8 +290,11 @@ export function AppShell({ children }: { children: ReactNode }) {
         .then((focused) => {
           if (!focused) return;
           // ★ 当前正在看某个会话 ⇒ 就地打开侧边栏 browser tab，ChatDetail 保持可见。
-          //   `currentChatId` 由上面的 useMemo 从 pathname 解出（已 decode）。
-          const chatId = currentChatId;
+          //   ⚠️ [2026-12-08 修复] **不能引用 `currentChatId`** —— 它定义在本文件更靠下的
+          //      387 行，而本 effect 闭包在挂载时就捕获了作用域 ⇒ 运行期访问会抛
+          //      ReferenceError（被下面 `.catch` 吞掉）⇒ 表现为「Cody 开浏览器什么都没发生 /
+          //      仍旧跳到旧入口」。这里直接从 pathname 现算（与 currentChatId 同口径，含 decode）。
+          const chatId = readChatIdFromPathname(location.pathname);
           if (chatId) {
             openSessionPanelTab(chatId, "sidebar", "browser");
             return;
@@ -286,8 +309,9 @@ export function AppShell({ children }: { children: ReactNode }) {
       window.removeEventListener(AGENT_TAB_OPENED_EVENT, onAgentTabOpened);
       dispose();
     };
-    // ⚠️ 只在挂载时接一次（location/navigate/currentChatId 用闭包旧值也没关系：
-    //   兜底跳转只需要 "/browser" 常量；chat 页打开由 currentChatId 分支处理）。
+    // ⚠️ 只在挂载时接一次。闭包里的 `location` 是挂载那一刻的值 —— 兜底跳转只需要
+    //   判断「当前不在 /browser」，用旧值可接受；chatId 则**现从 pathname 算**，
+    //   不依赖闭包快照（见上面的 readChatIdFromPathname）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -384,17 +408,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   //   而会话表里的 `c.id` 是**原始 id** ⇒ 不 decode 两边对不上：
   //     · 侧栏高亮（`isActive`）会挑不出来；
   //     · ★「当前正看着的会话」判不出来 ⇒ 会**误弹**一条本不该弹的提示。
-  const currentChatId = useMemo(() => {
-    if (!location.pathname.startsWith("/chat/")) return null;
-    const raw = location.pathname.slice("/chat/".length).split("/")[0];
-    if (!raw) return null;
-    try {
-      return decodeURIComponent(raw);
-    } catch {
-      // 畸形百分号编码 ⇒ 用原样（宁可对不上，也不要整页崩）。
-      return raw;
-    }
-  }, [location.pathname]);
+  const currentChatId = useMemo(
+    () => readChatIdFromPathname(location.pathname),
+    [location.pathname],
+  );
 
   // ══════════════════════════════════════════════════════════════════
   // ★ [订正 30 · 2026-11-15] 「别的会话有后台任务回报」⇒ 给用户一个提示

@@ -271,7 +271,28 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
    *     · `openInNewTab(url)`  —— **另开**一个新标签 (长按菜单「在新标签中打开」)
    */
   const navigateCurrent = (url: string) => {
-    if (!active) return;
+    // ★ [2026-12-08] 没有 tab（用户把最后一个也关掉了）⇒ 就地新建一个并导航。
+    //   旧实现直接 return ⇒ 零 tab 时地址栏「输网址没反应」，用户会以为坏了。
+    if (!active) {
+      const id = uid();
+      setTabs([
+        {
+          id,
+          title: hostFromUrl(url),
+          url,
+          loading: true,
+          failed: false,
+          progress: 0,
+          canGoBack: false,
+          canGoForward: false,
+        },
+      ]);
+      setActiveTabId(id);
+      setActiveExternalId(null);
+      window.gacode?.setBrowserActiveTab?.(null);
+      recordHistory(url);
+      return;
+    }
     // 同一个地址 ⇒ 刷新当前页 (否则「再输一遍同样的网址」毫无反应)。
     if (active.url === url) {
       try {
@@ -383,25 +404,10 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
   };
 
   const closeTab = (id: string) => {
-    if (tabs.length <= 1) {
-      // ★ [批 G19] 关掉最后一个标签 ⇒ 补一个**空白**标签 (跟「新建标签」同款),
-      //   不是直接弹主页 —— 空白是「还没打开任何网页」的状态, 用户想看主页可以点「主页」按钮。
-      const newTab: Tab = {
-        id: uid(),
-        title: "新标签",
-        url: "",
-        loading: false,
-        failed: false,
-        progress: 0,
-        canGoBack: false,
-        canGoForward: false,
-      };
-      setTabs([newTab]);
-      setActiveExternalId(null);
-      window.gacode?.setBrowserActiveTab?.(null);
-      setActiveTabId(newTab.id);
-      return;
-    }
+    // ★ [2026-12-08 用户反馈] **永远保留一个标签页**，最后一个不显示关闭按钮。
+    // 之前允许关到零个 ⇒ 用户反馈"为啥永远有一个新标签还关不掉"。
+    // 这里恢复最小一条限制，且最后一个标签隐藏关闭按钮（见下方 JSX）。
+    if (tabs.length <= 1) return;
     const idx = tabs.findIndex((t) => t.id === id);
     setTabs((cur) => cur.filter((t) => t.id !== id));
     if (activeTabId === id) {
@@ -737,17 +743,21 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
                 <span className="shrink-0 w-2 h-2 rounded-full bg-success" />
               )}
               <span className="truncate">{t.title || hostFromUrl(t.url)}</span>
-              <button
-                type="button"
-                aria-label="关闭标签"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTab(t.id);
-                }}
-                className="shrink-0 text-fg-muted hover:text-fg"
-              >
-                ×
-              </button>
+              {/* ★ [2026-12-08] 只有一个标签页时**不显示关闭按钮** —— 明确告诉用户
+                  「这个关不掉」，而不是点了没反应（旧版点了会立刻补一个新的，看起来像 bug）。 */}
+              {tabs.length > 1 ? (
+                <button
+                  type="button"
+                  aria-label="关闭标签"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTab(t.id);
+                  }}
+                  className="shrink-0 text-fg-muted hover:text-fg"
+                >
+                  ×
+                </button>
+              ) : null}
             </div>
           );
         })}
@@ -830,8 +840,23 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
             />
           </>
         ) : (
-          <div className="absolute inset-0 flex items-center justify-center text-fg-subtle text-sm">
-            没有 tab
+          // ★ [2026-12-08] 零 tab 是**合法状态**（用户关掉了最后一个）。
+          //   给一个可操作的引导，而不是一句「没有 tab」—— 地址栏和「+」都照常可用。
+          <div className="absolute inset-0 flex items-center justify-center bg-bg-base">
+            <div className="text-center space-y-3">
+              <div className="text-base text-fg">新标签页</div>
+              <p className="text-xs text-fg-subtle">
+                在上方地址栏输入网址，或点「+」新建标签
+              </p>
+              <button
+                type="button"
+                data-testid="browser-zero-state-new-tab"
+                onClick={newTab}
+                className="px-3 py-1.5 rounded-md border border-border text-xs text-fg hover:bg-bg-elevated transition-colors duration-150"
+              >
+                新建标签
+              </button>
+            </div>
           </div>
         )}
       </div>
