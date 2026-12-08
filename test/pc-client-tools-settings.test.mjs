@@ -155,11 +155,49 @@ test("⑥ 桥契约里必须有端侧执行那几件套", () => {
   }
 });
 
-test("⑦ 端侧执行页里，闸门排在「本机定时」**前面**（用户先看到闸门）", () => {
+/**
+ * ★ [T-341 MCP-3 · 2026-12-08 用户拍板] 原断言「页面上必须有 <LocalTasksCard」**已作废**。
+ *
+ *   用户原话：「定时任务我一直走 Cody 工具管（创建/暂停/删除都是），从不手动点那个卡片」
+ *   ⇒ 从「我的电脑」页移除该卡片，原位置换成 MCP 状态面板。
+ *
+ *   ⚠️ 移除的只是 **UI 展示**，功能不受影响 —— 调度器在**主进程**：
+ *     `electron/client-tools/ipc.ts` → `localTasks.start()`，
+ *     实现是 `localTasks.ts` 的 `LocalTaskScheduler`，与渲染层完全解耦。
+ *     `components/client-tools/LocalTasksCard.tsx` 文件**保留不删**（回退余地）。
+ *
+ *   ⇒ 现在这条测试改为守住「新约定」：
+ *     ① 页面上**不再**出现 `<LocalTasksCard`（防止有人手滑加回来，与用户决策冲突）
+ *     ② 页面上**必须有** `<McpStatusCard`（MCP 状态面板已接上）
+ *     ③ `<ClientToolsCard`（闸门）仍然排在最前（用户先看到它）
+ *     ④ `LocalTasksCard.tsx` 文件仍然存在（没被误删）
+ */
+test("⑦「我的电脑」页：闸门在最前、MCP 状态卡已接、定时任务卡已移除", () => {
   const page = repoSrc(PAGE);
-  const cardAt = page.indexOf("<ClientToolsCard");
-  const tasksAt = page.indexOf("<LocalTasksCard");
+  // ⚠️ 只比对**实际渲染用的 JSX 标签**，不看注释 ——
+  //    注释里会提到 `<LocalTasksCard />`（解释为什么移除），
+  //    用 indexOf 整文件搜会误判成「还在渲染」。
+  const jsxTags = page
+    .replace(/\/\*[\s\S]*?\*\//g, '') // 去块注释
+    .replace(/(^|[^:])\/\/[^\n]*/g, '$1'); // 去行注释
+
+  const cardAt = jsxTags.indexOf("<ClientToolsCard");
+  const mcpAt = jsxTags.indexOf("<McpStatusCard");
+  const tasksAt = jsxTags.indexOf("<LocalTasksCard");
+
   assert.ok(cardAt > 0, "独立页必须有 <ClientToolsCard");
-  assert.ok(tasksAt > 0, "独立页必须有 <LocalTasksCard");
-  assert.ok(cardAt < tasksAt, "端侧执行（闸门）要排在「本机定时」前面");
+  assert.equal(
+    tasksAt,
+    -1,
+    "<LocalTasksCard 已被用户拍板移除（T-341 MCP-3），不该再渲染",
+  );
+  assert.ok(mcpAt > 0, "MCP 状态面板必须接在这一页（T-341 MCP-3）");
+  assert.ok(cardAt < mcpAt, "端侧执行（闸门）要排在 MCP 状态面板前面");
+
+  // 卡片文件本身保留 —— 将来想挪到设置页随时能用，别被误删。
+  const cardFile = repoSrc("src/components/client-tools/LocalTasksCard.tsx");
+  assert.ok(
+    cardFile.includes("export function LocalTasksCard"),
+    "LocalTasksCard.tsx 文件必须保留（回退余地，不是删除）",
+  );
 });

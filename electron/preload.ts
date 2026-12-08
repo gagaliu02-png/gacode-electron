@@ -12,6 +12,7 @@ import type {
   GacodeBridge,
   LocalJobInfo,
   LocalTask,
+  McpStatusSnapshot,
   RunningClientTask,
 } from '../shared/types';
 
@@ -267,6 +268,10 @@ contextBridge.exposeInMainWorld('gacode', {
     runNow: (id: string): Promise<{ ok: boolean; error?: string | null }> =>
       ipcRenderer.invoke('gacode:local-tasks-run-now', id),
   },
+
+  // [T-341 · MCP-3] 「我的电脑」页的 MCP 服务状态面板（只读快照）。
+  getMcpStatus: (): Promise<McpStatusSnapshot> =>
+    ipcRenderer.invoke('gacode:mcp-status'),
 } satisfies GacodeBridge);
 
 console.log('[gacode-electron] preload loaded');

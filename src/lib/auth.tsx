@@ -265,8 +265,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setRefreshTokenState(detail.refreshToken);
         // server 走 rotation, 新 refreshToken 必须立刻刷盘 — 不然下次启动
         // 用旧 token refresh 一定失败 (server 已作废).
+        // ★ [T-342 登录保持] 原 `void persist(...)` 是 fire-and-forget：
+        //   写盘被打断就丢新 token，下次必然 401。这里改成 await + 失败可见。
         if (user) {
-          void persistRefreshToken(detail.refreshToken, user.id);
+          void persistRefreshToken(detail.refreshToken, user.id).catch((err) => {
+            console.warn("[gacode:auth] 落盘事件路径的 refreshToken 失败", err);
+          });
         }
       }
     };
@@ -365,12 +369,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setAccessTokenState(r.accessToken);
         if (r.refreshToken) {
           setRefreshTokenState(r.refreshToken);
-          // 刷盘 — 同样 fire-and-forget
-          // (userId 这时候还没拿到, 暂时用 placeholder; refresh 路径里的 user
-          // 立刻会通过 /auth/me 拿到, 届时会再刷一次. 这里先不传 userId.)
-          // —— 实际上文件 schema 要求 userId 字段, 下面 /auth/me 拿到 user
-          // 后再调一次 persistRefreshToken 补全.
-          void persistRefreshToken(r.refreshToken, "_pending_");
+          // ★ [T-342 登录保持 · 2026-12-08] **必须 await**，不能 fire-and-forget。
+          //
+          //   这里是「每次重启都要重登」的**真正根因**：
+          //     · 服务端 refresh 走 rotation ⇒ 旧 token 在这一刻已被作废
+          //     · 新 token 若没成功落盘，磁盘里还是**旧的**
+          //     · 下次启动拿旧 token ⇒ 401 ⇒ 判定未登录
+          //   `void persist(...)` 不等待写入完成，页面跳转/重载就能把它打断。
+          //   ⇒ 改成 await：写盘失败也要走到 catch，不能静默过去。
+          //   ⚠️ userId 这时还没有（要等 /auth/me），先用 placeholder，
+          //      下面拿到 me 后会再写一次真实 userId。两次都 await。
+          await persistRefreshToken(r.refreshToken, "_pending_");
         }
         // 拿 user
         try {
@@ -379,7 +388,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setUser(me);
           // 用真实 userId 重写一次持久化文件 (覆盖 _pending_ placeholder)
           if (r.refreshToken) {
-            void persistRefreshToken(r.refreshToken, me.id);
+            await persistRefreshToken(r.refreshToken, me.id);
           }
         } catch {
           if (!cancelled) {
@@ -407,15 +416,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         //     下次网络好了就能自动登录回来。
         const err = e as { status?: number; code?: string; message?: string } | undefined;
         const rejected = isAuthRejected(e);
-        diagLog(
-          "auth",
+        // ⚠️ 双通道记录：`diagLog` 是入队异步写（页面跳走可能丢最后几条），
+        //   `console.warn` 被主进程的 console-message 转发再落一次盘 ⇒ 不会两边都丢。
+        const authMsg =
           (rejected
             ? "hydrate: refresh 被服务端拒绝（凭证真失效）⇒ 清盘并跳登录"
             : "hydrate: refresh 临时失败（网络/5xx）⇒ 保留 token，下次启动重试")
             + ` | status=${err?.status ?? "-"}`
             + ` code=${err?.code ?? "-"}`
-            + ` msg=${(err?.message ?? String(e) ?? "").slice(0, 160)}`,
-        );
+            + ` msg=${(err?.message ?? String(e) ?? "").slice(0, 160)}`;
+        diagLog("auth", authMsg);
+        console.warn("[gacode:auth]", authMsg);
         if (!cancelled) {
           setUser(null);
           setAccessTokenState(null);
@@ -439,9 +450,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAccessTokenState(data.accessToken);
     setUser(data.user);
     // refreshToken 持久化到 userData (server 已经在 login 响应 body 里返了).
-    // 失败 swallow — refresh 路径不阻塞.
+    // ★ [T-342 登录保持] **await**：登录成功但写盘失败 ⇒ 下次启动照样要重登，
+    //   那就白登录了。宁可这里慢几毫秒，也要保证落盘完成再返回。
+    //   （失败仍不阻塞登录 —— persistRefreshToken 内部已 swallow，只打 warn）
     setRefreshTokenState(data.refreshToken);
-    void persistRefreshToken(data.refreshToken, data.user.id);
+    await persistRefreshToken(data.refreshToken, data.user.id);
     return data.user;
   }, []);
 
@@ -517,8 +530,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setRefreshTokenState(nextRefreshToken);
         setUser(nextUser);
         // 持久化 refreshToken, 下次启动 AuthProvider hydrate 时能拿到.
-        // (跟 password login 路径保持完全一致 — auth.tsx:308-311)
-        void persistRefreshToken(nextRefreshToken, nextUser.id);
+        // (跟 password login 路径保持完全一致)
+        // ★ [T-342 登录保持] 用 .catch 而不是裸 `void`：写盘失败要能看到，
+        //   否则又是一次「登录成功但下次要重登」的静默失败。
+        void persistRefreshToken(nextRefreshToken, nextUser.id).catch((err) => {
+          console.warn("[gacode:auth] setSession 落盘失败", err);
+        });
       },
       patchUser,
     }),

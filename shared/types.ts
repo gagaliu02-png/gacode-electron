@@ -343,6 +343,9 @@ export interface GacodeBridge {
     remove: (id: string) => Promise<{ ok: boolean }>;
     runNow: (id: string) => Promise<{ ok: boolean; error?: string | null }>;
   };
+
+  /** [T-341 · MCP-3] 四类 MCP 相关服务的聚合状态（每 10 秒轮询）。 */
+  getMcpStatus: () => Promise<McpStatusSnapshot>;
 }
 
 /** ★ [P6] 一条**正在本机跑**的端侧任务（多个会话的任务可以同时跑）。 */
@@ -453,6 +456,30 @@ export interface LocalJobInfo {
    *   老作业（起于本字段之前）没有 ⇒ `null` ⇒ 不算「本会话的活」。
    */
   sessionId?: string | null;
+}
+
+// ===========================================================================
+// [T-341 · MCP-3] 「MCP 服务状态」面板的类型（⛔ 纯展示数据，无 command/env/token）
+// ===========================================================================
+
+/** 一个本机 MCP provider 的脱敏运行状态。 */
+export interface ProviderRuntimeStatus {
+  providerId: string;
+  configured: boolean;
+  running: boolean;
+  pid: number | null;
+  lastUsedAt: number | null;
+  /** 已握手成功时该 provider 的工具数（不是白名单条数；null = 还没启动）。 */
+  toolCount: number | null;
+}
+
+/** 四类 MCP 相关服务的聚合快照。 */
+export interface McpStatusSnapshot {
+  providers: ProviderRuntimeStatus[];
+  claudeHook: { installed: boolean; port: number | null; running: boolean };
+  minimaxHook: { configured: boolean; running: boolean; detail?: string };
+  qmt: { available: boolean };
+  at: number;
 }
 
 /** 一条本机定时任务。 */
