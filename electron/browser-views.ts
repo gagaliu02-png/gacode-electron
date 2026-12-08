@@ -121,6 +121,21 @@ export function rectsEqual(a: DockRect | null, b: DockRect | null): boolean {
  */
 export const DEFAULT_SCOPE = 'drawer';
 
+/**
+ * ★ [T-338 Step6 · 2026-12-08 用户拍板] 浏览器 tab 的**持久化分区名**。
+ *
+ * `persist:` 前缀 = 落盘到 `userData/Partitions/gacode-browser/` ⇒ 跨进程重启保留。
+ * 用户在内置浏览器登录一次，登录态就一直在，不用重复登录。
+ *
+ * ⚠️ **全局一个，不按 scope 分**：登录态是「用户级」的，不是「会话级」的。
+ *    scope 管的是 tab 归属（哪个 session 开的、切 session 销毁谁），与 cookie 无关。
+ *    ⇒ 各 session 的 tab 互相隔离，但共享同一份登录态。
+ *
+ * ⚠️ 不传 partition（旧行为）= `defaultSession` ⇒ 浏览器与主窗口共用 session，
+ *    登录态会污染主窗口。这是本次修掉的既有隐患。
+ */
+export const BROWSER_PARTITION = 'persist:gacode-browser';
+
 /** 侧边栏面板的 scope：每个会话独立（`session:<chatId>`）。 */
 export function sessionScope(sessionId: string): string {
   return `session:${sessionId}`;

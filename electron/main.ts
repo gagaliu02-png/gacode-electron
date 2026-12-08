@@ -23,6 +23,7 @@ import { registerClientToolIpc, setClientToolWindow } from './client-tools/ipc';
 import { setBrowserTabPool, clearElementIndex, clearShotMeta } from './client-tools/browser';
 import {
   BrowserViewPool,
+  BROWSER_PARTITION,
   normalizeDockRect,
   normalizeScope,
   loadFailurePatch,
@@ -560,6 +561,29 @@ async function openBrowserTab(
   const tabId = `tab-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
   const view = new BrowserView({
     webPreferences: {
+      // ★ [T-338 Step6 · 2026-12-08 用户拍板] 独立持久化分区。
+      //
+      //   ## 为什么
+      //   之前**完全没传 partition** ⇒ 走 `defaultSession`，浏览器 tab 和主窗口共用
+      //   一个 session。这有两个问题：
+      //     ① 用户在浏览器里登录任何站点，cookie/localStorage 会污染主窗口的会话；
+      //     ② 反过来主窗口的状态也可能漏进内嵌页。
+      //
+      //   ## 为什么是 `persist:` 前缀
+      //   不带 `persist:` 的是**内存 session**，进程退出就没了。带 `persist:` 会落盘到
+      //   `userData/Partitions/gacode-browser/` ⇒ 用户登录一次，跨重启永久保留。
+      //   这正是「记住用户 cookie」的实现方式 —— 我们**不碰任何 cookie 数据**，
+      //   Chromium 自己写盘。比「从 Chrome 导入解密后的 cookie」安全得多。
+      //
+      //   ## 为什么全局一个、不按 scope 分
+      //   登录态是**用户级**的，不是会话级。scope 管的是 tab 归属（哪个 session 开的、
+      //   切 session 销毁谁），与 cookie 无关。
+      //   ⇒ session A 侧边栏 / session B 侧边栏 / 抽屉，三者 tab 互相隔离，
+      //     但**共享同一份登录态**：在小红书登录一次，三个地方都是登录状态。
+      //
+      //   ⚠️ 登录方式不限（账号密码 / 验证码 / 扫码都行），不做成「只支持扫码」。
+      //   ⚠️ 这是所有站点的通用能力，不是小红书专用。
+      partition: BROWSER_PARTITION,
       // BrowserView 内嵌页沙箱化
       contextIsolation: true,
       nodeIntegration: false,
