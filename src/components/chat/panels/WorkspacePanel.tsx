@@ -17,8 +17,7 @@
  *
  * `todos` 来自 **`lib/session-todo-store.ts`**（按 session 隔离的 todo 账本），由
  * 流式消费层（`ChatDetail.handleStreamChunk` 的 `todo_updated` 分支）写入。
- * ⚠️ 服务端 `gaclaw` 暂时**不产出**这个事件 ⇒ 正常情况是空数组 ⇒ 面板显示空态；
- *   想肉眼验收列表渲染，改动本文件的 `DEV_MOCK_TODOS`（默认空数组）即可。
+ * 服务端 `gaclaw` 已提供 `todowrite` 工具；没收到过事件 ⇒ 稳定空数组 ⇒ 空态。
  *
  * ## 边界
  *
@@ -32,7 +31,6 @@
  *   双击回默认（`usePanelWidthDrag`）。
  */
 
-import { useEffect } from "react";
 import { CloseIcon } from "../../ui/Glyphs";
 import { Tabs } from "../../ui/Tabs";
 import {
@@ -47,48 +45,7 @@ import {
   useSessionPanels,
 } from "../../../lib/use-session-panels";
 import { useSessionTodos } from "../../../lib/use-session-todos";
-import {
-  getSessionTodos,
-  setTodos as setSessionTodos,
-} from "../../../lib/session-todo-store";
 import { TaskProgressList, type TodoItem } from "./TaskProgressList";
-
-/**
- * ★ **[开发态 mock 开关]** 服务端 `gaclaw` 还没接 `todowrite` / `todo_updated`
- * （2026-12-08 实测零命中）⇒ 生产环境**永远**收不到这份数据。
- *
- * 为了让「列表真的能画出来」可以**肉眼验收**，这里留一个手动开关：把下面的值
- * 改成那几条 mock（默认 `[]`），面板立刻显示列表 + 删除线效果。
- *
- * ⛔ 默认**必须**是空数组（不污染正常体验）；⛔ 别在运行时把它读出来用
- *   —— 这只是编译期的常量，改完重启 dev 生效。
- * 🗑️ **服务端接入 `todo_updated` 之后整块删掉**（含 `DEV_MOCK_TODOS` 与
- *   `applyDevMockTodos`）。
- */
-const DEV_MOCK_TODOS: TodoItem[] = [
-  // 想肉眼验收 ⇒ 把这几行后面的 `[]` 换成下面这个数组：
-  // [
-  //   { content: "梳理聊天流的事件通路", status: "completed", priority: "high" },
-  //   { content: "新建 todo store 并接通面板", status: "in_progress", priority: "high" },
-  //   { content: "补单元测试", status: "pending", priority: "medium" },
-  //   { content: "已被否决的方案", status: "cancelled", priority: "low" },
-  // ]
-];
-
-/**
- * 开发态把 mock 清单灌进 todo store（**默认不生效** —— `DEV_MOCK_TODOS` 是空数组）。
- *
- * ⚠️ 挂在 `useEffect` 里（而不是在渲染期直接调 store）—— 渲染期改外部 store 会
- *   触发 React 的「渲染中更新外部状态」警告，且 `useSyncExternalStore` 会立刻重渲染。
- * ⚠️ **只在 store 里还没有数据时**才灌（`getSessionTodos(sid)` 为空）—— 将来服务端
- *   真的发 `todo_updated` 了，这个 dev 开关也**不会**把真数据覆盖掉。
- * ⛔ 不许放进默认路径：`DEV_MOCK_TODOS` 为空 ⇒ 本函数是个什么都不做的空转。
- */
-function applyDevMockTodos(sessionId: string | null): void {
-  if (!sessionId || DEV_MOCK_TODOS.length === 0) return;
-  if (getSessionTodos(sessionId).length > 0) return;
-  setSessionTodos(sessionId, DEV_MOCK_TODOS);
-}
 
 export interface WorkspacePanelProps {
   /** 当前会话 id（来自 `useParams()`；没有 ⇒ 回落 store 里的全局兜底指针）。 */
@@ -103,11 +60,6 @@ export function WorkspacePanel({ sessionId }: WorkspacePanelProps) {
   // ★ 任务进度数据源 = **session 级 todo 账本**（`todo_updated` 事件驱动）。
   //   没收到过事件 ⇒ 稳定的空数组 ⇒ `TaskProgressList` 显示原空态。
   const todos = useSessionTodos(sid);
-
-  // ★ 开发态 mock（默认空数组 ⇒ 空转）。见 `DEV_MOCK_TODOS` 的注释。
-  useEffect(() => {
-    applyDevMockTodos(sid);
-  }, [sid]);
 
   // ⚠️ early return 必须放在**所有 hook 之后**（React #310，见 test/t299-react-hook-order.test.mjs）。
   if (!panel.isOpen) return null;
