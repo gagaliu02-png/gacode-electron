@@ -565,6 +565,331 @@ export const SCROLL_DIAGNOSE_SCRIPT = `(() => {
   return { winY, count: candidates.length, top: candidates.slice(0, 8) };
 })()`;
 
+// ===========================================================================
+// ★ [T-338] type 落地校验（landing check）
+//
+// 旧版发完 char 事件就报「已输入 N 个字符」—— 字到底进没进输入框**完全不知道**：
+//   · 目标 input 是 disabled / readonly        ⇒ 一个字都没进去，却报成功
+//   · 点击没聚焦成功（点在 label / 遮罩上）    ⇒ 字符发给了 body
+//   · 自定义输入组件（contenteditable/富文本） ⇒ value 读法不同
+//   · 输入法拦截                                ⇒ 字符被吞
+//
+// 现在：注入**前**在目标元素上打一条唯一标记 `data-gacode-probe` 并记下基线值；
+// 注入**后**按标记找回同一个元素（DOM 可能重排 ⇒ 坐标/引用都不可靠）读回值比对；
+// **无论成功失败都清掉标记**（读回脚本自己负责清，异常路径也照跑）。
+//
+// ⛔ 只做「值变了」这类硬判据，不做语义猜测（不猜用户是不是想替换而不是追加）。
+// ⛔ 模型参数不进 JS：坐标是已校验过的数字；文本只在端侧比对，绝不拼进脚本。
+// ===========================================================================
+
+/** 基线探针脚本里的固定标识（单测靠它分辨「基线」与「读回」）。 */
+const TYPE_PROBE_BEFORE_TAG = 'gacode:type-probe:before';
+/** 读回探针脚本里的固定标识。 */
+const TYPE_PROBE_AFTER_TAG = 'gacode:type-probe:after';
+
+/** 注入后等页面消化输入（React 受控组件 / 输入法上屏）再读回。 */
+const TYPE_VERIFY_DELAY_MS = 200;
+
+/** 基线探针（注入前）的返回形状。 */
+export interface TypeProbeBefore {
+  ok: boolean;
+  reason?: string;
+  editable?: boolean;
+  tag?: string;
+  disabled?: boolean;
+  readOnly?: boolean;
+  /** 注入前的值（contenteditable 读 textContent，input/textarea 读 value）。 */
+  before?: string;
+  /** 打在目标元素上的唯一标记；`null` = 打不上（极少见）⇒ 读回阶段按「未知标记」兜底清理。 */
+  marker?: string | null;
+}
+
+/** 读回探针（注入后）的返回形状。 */
+export interface TypeProbeAfter {
+  found?: boolean;
+  after?: string | null;
+  activeTag?: string;
+}
+
+/**
+ * ★ [T-338] 注入**前**的基线探针：目标是不是可输入元素 + 注入前的值 + 打唯一标记。
+ *
+ * ⚠️ 会往页面元素上写一条 `data-gacode-probe` 属性（必要的：DOM 会重排，
+ *    靠坐标/引用都找不回同一个元素）⇒ **注入后必须清掉**（见 `buildTypeProbeAfterScript`）。
+ *    清不掉也不影响页面功能（自定义 data 属性是安全的）。
+ */
+export function buildTypeProbeBeforeScript(x: number, y: number): string {
+  const px = Number.isFinite(x) ? Math.round(x) : 0;
+  const py = Number.isFinite(y) ? Math.round(y) : 0;
+  return `(() => {
+  /* ${TYPE_PROBE_BEFORE_TAG} —— T-338 type 落地校验：记录基线 + 打唯一标记 */
+  var px = ${px}, py = ${py};
+  var SEL = 'input, textarea, [contenteditable=""], [contenteditable="true"]';
+  var isEditable = function (n) {
+    return !!n && (n.tagName === 'INPUT' || n.tagName === 'TEXTAREA' || n.isContentEditable === true);
+  };
+  var clearProbes = function (root) {
+    try {
+      var stale = root.querySelectorAll('[data-gacode-probe]');
+      for (var i = 0; i < stale.length; i++) {
+        try { stale[i].removeAttribute('data-gacode-probe'); } catch (e) {}
+      }
+    } catch (e) {}
+  };
+  // 上一轮万一没清干净（页面在读回之前崩了）⇒ 先把残留标记扫掉
+  clearProbes(document);
+
+  var el = null;
+  try { el = document.elementFromPoint(px, py); } catch (e) { el = null; }
+  if (!el) return { ok: false, reason: 'point-not-found' };
+  // shadow DOM：命中的是 host ⇒ 往里再取一层真正被点到的元素
+  try {
+    var sr = el.shadowRoot;
+    if (sr && typeof sr.elementFromPoint === 'function') {
+      var innerHit = sr.elementFromPoint(px, py);
+      if (innerHit) el = innerHit;
+    }
+  } catch (e) {}
+
+  var target = el;
+  if (!isEditable(target)) {
+    try { target = el.closest(SEL) || el; } catch (e) { target = el; }
+  }
+  if (!isEditable(target)) {
+    // 命中的是包在外面的壳（label / 自定义组件容器）⇒ 里面**只有唯一一个**可输入元素才认
+    try {
+      var inner = el.querySelectorAll(SEL);
+      if (inner && inner.length === 1) target = inner[0];
+    } catch (e) {}
+  }
+
+  var readValue = function (n) {
+    if (!n) return '';
+    if (n.isContentEditable === true) return n.textContent || '';
+    return (typeof n.value === 'string') ? n.value : '';
+  };
+  return {
+    ok: true,
+    editable: isEditable(target),
+    tag: target.tagName ? String(target.tagName).toLowerCase() : '',
+    disabled: !!target.disabled,
+    readOnly: !!target.readOnly,
+    before: readValue(target),
+    marker: (function () {
+      var m = '__gacode_type_probe_' + Math.random().toString(36).slice(2, 10);
+      try { target.setAttribute('data-gacode-probe', m); } catch (e) { return null; }
+      return m;
+    })(),
+  };
+})()`;
+}
+
+/**
+ * ★ [T-338] 注入**后**的读回探针：按标记找回元素 → 读值 → **清掉标记**。
+ *
+ * ⚠️ 清理是「无条件」的：命中的那个先清，再把页面上所有残留的 `[data-gacode-probe]` 扫掉；
+ *    浅层找不到标记时还会往 shadow DOM 里深扫一遍。marker 传空串 = 只做清理。
+ */
+export function buildTypeProbeAfterScript(marker: string): string {
+  return `(() => {
+  /* ${TYPE_PROBE_AFTER_TAG} —— T-338 type 落地校验：读回值 + 清标记 */
+  var m = ${JSON.stringify(marker || '')};
+  var findMarked = function (root) {
+    var hit = null;
+    try { hit = root.querySelector('[data-gacode-probe="' + m + '"]'); } catch (e) { hit = null; }
+    if (hit || !m) return hit;
+    // 标记可能落在 shadow DOM 里 ⇒ 浅层找不到才逐个 shadowRoot 再找（贵路，只在异常时走）
+    var all = [];
+    try { all = root.querySelectorAll('*'); } catch (e) { all = []; }
+    for (var i = 0; i < all.length && !hit; i++) {
+      var sr = all[i].shadowRoot;
+      if (sr) hit = findMarked(sr);
+    }
+    return hit;
+  };
+  var clearProbes = function (root) {
+    try {
+      var stale = root.querySelectorAll('[data-gacode-probe]');
+      for (var i = 0; i < stale.length; i++) {
+        try { stale[i].removeAttribute('data-gacode-probe'); } catch (e) {}
+      }
+    } catch (e) {}
+  };
+  var clearProbesDeep = function (root) {
+    clearProbes(root);
+    var all = [];
+    try { all = root.querySelectorAll('*'); } catch (e) { all = []; }
+    for (var i = 0; i < all.length; i++) {
+      var sr = all[i].shadowRoot;
+      if (sr) clearProbesDeep(sr);
+    }
+  };
+  var el = m ? findMarked(document) : null;
+  var readValue = function (n) {
+    if (!n) return null;
+    if (n.isContentEditable === true) return n.textContent || '';
+    return (typeof n.value === 'string') ? n.value : '';
+  };
+  var after = readValue(el);
+  // ★ 清标记（无论成功失败）：先清命中的这个，再把页面上残留的一起扫掉
+  try { if (el) el.removeAttribute('data-gacode-probe'); } catch (e) {}
+  clearProbes(document);
+  if (!el) clearProbesDeep(document);
+  var ae = null;
+  try { ae = document.activeElement; } catch (e) { ae = null; }
+  return { found: !!el, after: after, activeTag: ae && ae.tagName ? String(ae.tagName).toLowerCase() : '' };
+})()`;
+}
+
+/** 输入文本是否真的落进了读回的值里（只做硬判据，不做语义猜测）。 */
+function typedTextLanded(after: string, text: string): boolean {
+  if (!text) return true;
+  if (after.includes(text)) return true;
+  // 掩码 / 格式化输入框会把 "13800138000" 变成 "138 0013 8000" ⇒ 退一步按「顺序子序列」比：
+  // 输入的每个字符按原顺序都能在读回值里找到（仍然只判「字进没进」，不猜语义）。
+  let i = 0;
+  for (let j = 0; j < after.length && i < text.length; j += 1) {
+    if (after[j] === text[i]) i += 1;
+  }
+  return i === text.length;
+}
+
+/**
+ * ★ [T-338] type 分支：先点聚焦 → 逐字符注入 → **读回校验真的落地了**。
+ *
+ * 判定顺序（⛔ 只做「值变了」这类硬判据）：
+ *   ① 注入前预检：disabled / readonly / 根本不是可输入元素 ⇒ **一个字都不注入**，如实报错；
+ *   ② 注入后读回：`after === before` ⇒ 没落地；`after` 变了但不含输入文本 ⇒ 内容异常；
+ *   ③ 读不回目标元素（DOM 重排）或探针不可用 ⇒ 不误报，按「未校验」如实回报。
+ */
+async function typeWithLandingCheck(
+  p: BrowserTabPool,
+  tabId: string,
+  x: number,
+  y: number,
+  text: string,
+  posTag: string | undefined,
+): Promise<ClientToolResult> {
+  const target = { type: 'element', x, y, tag: posTag };
+  const ok = (extra: Record<string, unknown>): ClientToolResult => ({
+    status: 'ok',
+    exitCode: 0,
+    stdout: JSON.stringify({
+      tool: 'pc_browser_act', action: 'type', tabId, chars: text.length, target, ...extra,
+    }),
+  });
+  const fail = (error: string): ClientToolResult => ({ status: 'error', error });
+
+  const inject = () => {
+    p.input!(tabId, { type: 'mouseMove', x, y });
+    p.input!(tabId, { type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+    p.input!(tabId, { type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+    // 逐个字符注入（trusted 字符事件）—— 中文/符号按 char 事件
+    for (const ch of text) {
+      p.input!(tabId, { type: 'char', keyCode: ch, key: ch });
+    }
+  };
+
+  // 没有字符可注入 ⇒ 没有「落地」可验；保持旧行为（只点击聚焦），如实标注未校验
+  if (!text) {
+    inject();
+    return ok({
+      verified: false,
+      verifyNote: 'text 为空，未注入任何字符',
+      message: '没有可输入的文本（text 为空）—— 只做了点击聚焦',
+    });
+  }
+
+  // ① 基线探针（注入前）
+  let rawBefore: unknown = null;
+  try {
+    rawBefore = await p.evalInTab!(tabId, buildTypeProbeBeforeScript(x, y));
+  } catch { rawBefore = null; /* 页面可能正在导航 */ }
+  const probe = rawBefore && typeof rawBefore === 'object' ? (rawBefore as TypeProbeBefore) : null;
+
+  // 探针明确回报「该坐标上没有任何元素」⇒ 一个字都不注入（也没有标记要清）
+  if (probe && probe.ok === false) {
+    return fail(`目标位置 (${x},${y}) 上没有可输入元素（${probe.reason || 'point-not-found'}）—— 可能点偏了或页面已变化，先 pc_browser_snapshot 确认`);
+  }
+
+  const usable = !!probe && probe.ok === true;
+  const marker = usable && typeof probe!.marker === 'string' ? probe!.marker : '';
+
+  /** 读回脚本 —— 它同时负责清掉 `data-gacode-probe`；抛错/没结果就再试一次。 */
+  const readBack = async (): Promise<TypeProbeAfter | null> => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const r = await p.evalInTab!(tabId, buildTypeProbeAfterScript(marker));
+        if (r && typeof r === 'object') return r as TypeProbeAfter;
+      } catch { /* 页面可能正在导航，再试一次 */ }
+    }
+    return null;
+  };
+
+  // 探针不可用（evalInTab 抛错 / 页面没给回结果）⇒ 退回旧行为，但如实标注「未校验」
+  if (!usable) {
+    inject();
+    await readBack(); // 兜底清残留标记（marker 未知 ⇒ 脚本会清光页面上所有探针属性）
+    return ok({
+      verified: false,
+      verifyNote: '基线探针不可用（页面未返回结果），未做落地校验',
+      message: `已输入 ${text.length} 个字符（⚠️ 未能校验是否真的落进输入框 —— 请 pc_browser_snapshot 确认）`,
+    });
+  }
+
+  // ② 注入前预检：不可输入 ⇒ 一个字都不注入（先清标记再报错）
+  if (probe!.disabled === true) {
+    await readBack();
+    return fail('目标输入框是禁用状态（disabled），无法输入 —— 需要先满足页面的前置条件');
+  }
+  if (probe!.readOnly === true) {
+    await readBack();
+    return fail('目标输入框是只读（readonly），无法输入');
+  }
+  if (probe!.editable !== true) {
+    await readBack();
+    return fail(`目标位置不是可输入元素（命中的是 <${probe!.tag || posTag || 'unknown'}>）—— 可能点偏了，先 pc_browser_snapshot 确认`);
+  }
+  const beforeValue = typeof probe!.before === 'string' ? probe!.before : '';
+
+  // ③ 注入 + 读回（finally ⇒ 注入抛错也照样跑读回脚本清标记）
+  let after: TypeProbeAfter | null = null;
+  try {
+    inject();
+    await new Promise((r) => setTimeout(r, TYPE_VERIFY_DELAY_MS));
+  } finally {
+    after = await readBack();
+  }
+
+  // ④ 判定（只做「值变了」这类硬判据，不做语义猜测）
+  if (!after || after.found !== true || typeof after.after !== 'string') {
+    // 元素找不回来了（DOM 重排/重渲染）或读回失败 ⇒ 判不了，不误报，按「未校验」回报
+    return ok({
+      verified: false,
+      verifyNote: '注入后没能按标记找回目标元素（DOM 可能已重排/重渲染），无法校验落地',
+      message: `已输入 ${text.length} 个字符（⚠️ 没能读回目标输入框的值校验落地 —— DOM 可能已重排，请 pc_browser_snapshot 确认）`,
+    });
+  }
+  const afterValue = after.after;
+  const activeTag = typeof after.activeTag === 'string' ? after.activeTag : '';
+
+  if (afterValue === beforeValue) {
+    return fail(`输入没有落地：注入 ${text.length} 个字符后，目标输入框的值没有变化（当前焦点在 <${activeTag}>）—— 可能没聚焦成功或有输入法拦截`);
+  }
+  if (!typedTextLanded(afterValue, text)) {
+    return fail(`输入内容异常：目标框当前值是「${afterValue.slice(0, 40)}」，与期望输入的「${text.slice(0, 20)}」不一致`);
+  }
+
+  const label = (s: string) => (s ? `「${s.length > 40 ? `${s.slice(0, 40)}…` : s}」` : '空');
+  return ok({
+    verified: true,
+    valueBefore: beforeValue,
+    valueAfter: afterValue,
+    activeTag,
+    message: `已输入 ${text.length} 个字符（目标框值已从${label(beforeValue)}变为${label(afterValue)}）`,
+  });
+}
+
 /** 注入脚本返回的原始形状。 */
 export interface RawSnapshot {
   title?: unknown;
@@ -1021,6 +1346,265 @@ export function isDangerousAction(targetText: string | null, action: string): st
 }
 
 /**
+ * ★ [T-338] click **命中校验**：注入前先跑一遍只读探针，确认「这一下真的点在目标上」。
+ *
+ * ## 为什么要有
+ *
+ * 旧实现发完 mouseMove/mouseDown/mouseUp 就 `return ok` —— 中间零 await、零校验。
+ * 坐标被遮罩层挡住、或元素已经不在那儿 ⇒ 模型**永远不知道**，以为点成功了继续往下走。
+ * （对照：`scroll` 分支早就是「执行 → 验证 → 失败报错」的闭环。）
+ *
+ * ## 三种失败
+ *
+ * | code | 判据 |
+ * |---|---|
+ * | `outside_viewport` | x/y 超出 `innerWidth`/`innerHeight`（**已有**校验，不在本文件新增） |
+ * | `covered` | 命中的元素不是期望目标（期望框/文字都不在命中元素的祖先链里） |
+ * | `unreachable` | `elementFromPoint` 返回 null，或命中元素 `pointer-events: none` |
+ *
+ * ## ⛔ 宁可漏报不要误报
+ *
+ * 判断不准就**放行**（只留 `unreachable`）：
+ * - 定位方式只有坐标（`@x,y` / `@shot:px,py`）⇒ 压根不知道"期望是谁" ⇒ 不判 `covered`；
+ * - 探针跑不起来 / 回传形状不对 / 命中点在读不到的 iframe 里 ⇒ 不判 `covered`，但如实标 `verified:false`。
+ */
+export interface ClickHitExpectation {
+  tag?: string;
+  text?: string;
+  /** 定位步骤拿到的目标框（viewport 坐标）；判定 `covered` 的**主要**依据。 */
+  rect?: { left: number; top: number; width: number; height: number } | null;
+}
+
+/** 探针在页面里跑完回传的形状（端侧只读它，⛔ 不改页面）。 */
+export interface ClickHitProbeResult {
+  ok?: boolean;
+  /** `unreachable` = 点不到；`probe_unavailable` / `probe_error` = 探针自己没跑成（⇒ 放行）。 */
+  code?: string;
+  detail?: string;
+  hit?: { tag?: string; id?: string; cls?: string; text?: string; role?: string; pointerEvents?: string };
+  /** true=点在目标里 / false=点的不是目标 / null=判断不了（⇒ 放行）。 */
+  matched?: boolean | null;
+  matchedBy?: string | null;
+  uncertain?: string | null;
+  chainDepth?: number;
+}
+
+export interface ClickHitVerdict {
+  /** null = 没问题，放行。 */
+  code: 'unreachable' | 'covered' | null;
+  /** 探针到底跑成没有（false = 没验证成 ⇒ 放行，但如实标注）。 */
+  verified: boolean;
+  reason?: string;
+  hit?: ClickHitProbeResult['hit'];
+  matchedBy?: string | null;
+}
+
+/** 只有这些定位方式带了「期望是谁」（tag + text + 框）⇒ 才判 `covered`。 */
+export const COVER_CHECK_VIAS = new Set(['text', 'element', 'css']);
+
+/**
+ * 生成 click 命中探针脚本（**只读**：只读 DOM / 样式，⛔ 不改 DOM、不发事件、不写标记）。
+ *
+ * 判定思路（宽松 ⇒ 尽量别误报）：
+ *   ① 几何（**权威**）：命中元素或它的某个祖先的框 ≈ 期望框（±4px）⇒ 这一下确实点在目标里；
+ *   ② 文本兜底：**只在整条链都拿不到框**时才用（命中元素或它前 3 层祖先的文字含期望文字；
+ *      ⛔ 不认 `body`/`html` —— 整页文字必然含目标文字，拿它当"命中"等于永远不报 covered）；
+ *   ③ 都不匹配才回 `matched:false` ⇒ 端侧报 `covered`。
+ *
+ * ⚠️ 已知漏报（有意的「宁可漏报不要误报」）：
+ *   · 遮罩层的框与目标框**完全相同**（罕见）⇒ 框比对分不出来 ⇒ 当命中放行；
+ *   · 命中点在**同源 iframe 内部**（读得到 DOM 但本探针不再往下钻）⇒ `uncertain` ⇒ 只判 unreachable。
+ */
+export function buildClickHitProbeScript(
+  x: number,
+  y: number,
+  expected: ClickHitExpectation | null,
+): string {
+  const px = Number.isFinite(x) ? Math.round(x) : 0;
+  const py = Number.isFinite(y) ? Math.round(y) : 0;
+  return `(() => {
+  /* gacode:click-hit-probe —— T-338 click 命中校验（只读，不改 DOM） */
+  var X = ${px}, Y = ${py};
+  var EXP = ${JSON.stringify(expected ?? null)};
+  try {
+    var norm = function (v) { return String(v == null ? '' : v).replace(/\\s+/g, ' ').trim(); };
+    // 与 INTERACTIVE_COLLECTOR_JS 的 __ownText 同源（定位步骤的 text 就是这么算出来的）
+    var own = function (el) {
+      var t = '';
+      try { t = el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || ''; } catch (e) {}
+      try {
+        var pes = ['::before', '::after'];
+        for (var i = 0; i < pes.length; i++) {
+          var c = getComputedStyle(el, pes[i]).content;
+          if (c && c !== 'none' && c !== 'normal') t = t + ' ' + c.replace(/^["']|["']$/g, '');
+        }
+      } catch (e) {}
+      return norm(t);
+    };
+    // 判定用「全集」：textContent / innerText / value / aria-label / placeholder / title / alt / 伪元素
+    var hay = function (el) {
+      var t = '';
+      try { t += ' ' + (el.textContent || ''); } catch (e) {}
+      try { t += ' ' + (el.innerText || ''); } catch (e) {}
+      try { t += ' ' + (el.value == null ? '' : el.value); } catch (e) {}
+      var keys = ['aria-label', 'placeholder', 'title', 'alt'];
+      for (var k = 0; k < keys.length; k++) {
+        try { t += ' ' + (el.getAttribute(keys[k]) || ''); } catch (e) {}
+      }
+      try {
+        var pes2 = ['::before', '::after'];
+        for (var j = 0; j < pes2.length; j++) {
+          var c2 = getComputedStyle(el, pes2[j]).content;
+          if (c2 && c2 !== 'none' && c2 !== 'normal') t += ' ' + c2.replace(/^["']|["']$/g, '');
+        }
+      } catch (e) {}
+      return norm(t);
+    };
+
+    if (typeof document.elementFromPoint !== 'function') {
+      return { ok: false, code: 'probe_unavailable', detail: '这个页面环境没有 document.elementFromPoint' };
+    }
+    var el = document.elementFromPoint(X, Y);
+    if (!el) {
+      return { ok: false, code: 'unreachable', detail: 'elementFromPoint 返回 null（坐标可能在视口外，或该处被特殊层占用）' };
+    }
+    // shadow DOM：document.elementFromPoint 只给 host ⇒ 往里取真正被点到的元素（坐标系相同）
+    var guard = 0;
+    while (el && el.shadowRoot && guard < 6) {
+      guard++;
+      var inner = null;
+      try { inner = el.shadowRoot.elementFromPoint(X, Y); } catch (e) { inner = null; }
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+
+    // 祖先链（跨 shadow host 边界，最多 10 层）
+    var chain = [];
+    var seen = [];
+    var n = el, depth = 0;
+    while (n && depth < 10) {
+      if (seen.indexOf(n) !== -1) break;
+      seen.push(n);
+      var rect = null;
+      try { var b = n.getBoundingClientRect(); rect = { left: b.left, top: b.top, width: b.width, height: b.height }; } catch (e) {}
+      var h = hay(n), o = own(n);
+      chain.push({
+        tag: String(n.tagName || '').toLowerCase(),
+        text: (o || h).slice(0, 60),
+        hay: h + ' ' + o,
+        rect: rect,
+      });
+      var next = null;
+      try { next = n.parentElement; } catch (e) { next = null; }
+      if (!next) {
+        try { var root = n.getRootNode ? n.getRootNode() : null; if (root && root.host) next = root.host; } catch (e) {}
+      }
+      n = next;
+      depth++;
+    }
+
+    var uncertain = '';
+    if (depth >= 10) uncertain = '祖先链超过 10 层仍未到顶';
+    var hitTag = chain.length ? chain[0].tag : '';
+    var hitRect = chain.length ? chain[0].rect : null;
+    var pe = '';
+    try { pe = getComputedStyle(el).pointerEvents || ''; } catch (e) {}
+
+    var expText = EXP && EXP.text ? norm(EXP.text) : '';
+    var expRect = EXP && EXP.rect ? EXP.rect : null;
+    var matched = null, matchedBy = null;
+
+    if (hitTag === 'iframe') {
+      // 命中的是 iframe：内部元素读不到（可能跨域）⇒ 期望框不在这个 iframe 里才敢报 covered
+      if (expRect && hitRect) {
+        var inside = expRect.left >= hitRect.left - 4 && expRect.top >= hitRect.top - 4 &&
+                     expRect.left + expRect.width <= hitRect.left + hitRect.width + 4 &&
+                     expRect.top + expRect.height <= hitRect.top + hitRect.height + 4;
+        if (!inside) matched = false;
+        else uncertain = '命中点是 iframe，内部元素读不到 ⇒ 只做 unreachable 判定';
+      } else {
+        uncertain = '命中点是 iframe，内部元素读不到 ⇒ 只做 unreachable 判定';
+      }
+    } else if (expRect || expText) {
+      matched = false;
+      var anyRect = false;
+      // ① 几何（**权威**）：命中元素或它的某个祖先的框 ≈ 期望框 ⇒ 这一下确实点在目标里
+      if (expRect) {
+        for (var i2 = 0; i2 < chain.length; i2++) {
+          var r2 = chain[i2].rect;
+          if (!r2) continue;
+          anyRect = true;
+          if (Math.abs(r2.left - expRect.left) <= 4 && Math.abs(r2.top - expRect.top) <= 4 &&
+              Math.abs(r2.width - expRect.width) <= 4 && Math.abs(r2.height - expRect.height) <= 4) {
+            matched = true; matchedBy = i2 === 0 ? 'rect-self' : 'rect-ancestor'; break;
+          }
+        }
+      }
+      // ② 文本兜底：**只在整条链都拿不到框**时才用。
+      //    ⛔ 有框时绝不用文字判命中 —— 遮罩层自己就常写着目标文字（「请先登录」vs 目标「登录」），
+      //      拿文字当"命中"会把最典型的遮挡场景漏掉；body/html 整页容器更是必然含目标文字。
+      if (!matched && expText && !anyRect) {
+        for (var i3 = 0; i3 < chain.length && i3 < 3; i3++) {
+          var t3 = chain[i3].tag;
+          if (t3 === 'body' || t3 === 'html') break;
+          if (chain[i3].hay.indexOf(expText) !== -1) { matched = true; matchedBy = i3 === 0 ? 'text-self' : 'text-ancestor'; break; }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      hit: {
+        tag: hitTag,
+        id: el.id || '',
+        cls: (typeof el.className === 'string' ? el.className : '').slice(0, 80),
+        text: chain.length ? chain[0].text : '',
+        role: (el.getAttribute && el.getAttribute('role')) || '',
+        pointerEvents: pe,
+      },
+      matched: matched,
+      matchedBy: matchedBy,
+      uncertain: uncertain || null,
+      chainDepth: chain.length,
+    };
+  } catch (e) {
+    return { ok: false, code: 'probe_error', detail: String((e && e.message) || e) };
+  }
+})()`;
+}
+
+/**
+ * 把探针回传判成「放行 / unreachable / covered」（纯函数，可单测）。
+ *
+ * ⚠️ 只有 `matched === false`（严格 false）才报 `covered`；`null`/`undefined` 一律放行。
+ */
+export function judgeClickHit(
+  raw: unknown,
+  opts: { via?: string; expected?: ClickHitExpectation | null },
+): ClickHitVerdict {
+  if (!raw || typeof raw !== 'object') return { code: null, verified: false, reason: 'probe-unparseable' };
+  const p = raw as ClickHitProbeResult;
+  if (p.ok !== true) {
+    if (p.code === 'unreachable') {
+      return { code: 'unreachable', verified: true, reason: p.detail || 'elementFromPoint 返回 null' };
+    }
+    // 探针自己没跑成（老环境 / 页面正在导航）⇒ 放行，但如实标注未校验
+    return { code: null, verified: false, reason: p.code || 'probe-failed' };
+  }
+  if (!p.hit || typeof p.hit !== 'object') return { code: null, verified: false, reason: 'probe-no-hit' };
+  if (String(p.hit.pointerEvents || '').toLowerCase() === 'none') {
+    return { code: 'unreachable', verified: true, reason: '命中元素的 pointer-events 是 none（点不到）', hit: p.hit };
+  }
+  // 只有坐标的定位方式（@x,y / @shot:px,py）⇒ 不知道"期望是谁" ⇒ ⛔ 不判 covered
+  if (!opts.via || !COVER_CHECK_VIAS.has(opts.via)) {
+    return { code: null, verified: true, reason: 'only-unreachable', hit: p.hit };
+  }
+  if (p.uncertain) return { code: null, verified: true, reason: p.uncertain, hit: p.hit };
+  if (p.matched === false) return { code: 'covered', verified: true, hit: p.hit };
+  return { code: null, verified: true, hit: p.hit, matchedBy: p.matchedBy ?? null };
+}
+
+/**
  * M2 主函数：在活 tab 上做一次点击（trusted）或输入（trusted）。
  *
  * `target` 支持四种写法：
@@ -1032,6 +1616,8 @@ export function isDangerousAction(targetText: string | null, action: string): st
  * ⚠️ 点击**绝对**走 `pool.input`（`webContents.sendInputEvent`）⇒ trusted 事件。
  * ⚠️ 危险动作（命中 `isDangerousAction`）⇒ 端侧直接拒（L3 兜底）。
  * ⚠️ 任何定位方式拿到的坐标，注入前都统一过**视口边界校验**，屏幕外的绝不点。
+ * ★ [T-338] click 注入**前**还要过一遍**命中校验**（`buildClickHitProbeScript` + `judgeClickHit`）：
+ *   点空了（unreachable）/ 被遮罩挡住（covered）⇒ 如实报错，不假装点成功。
  */
 /**
  * [T-060] 浏览器**回退**：固定脚本 history.back()（模型参数不进 JS）。
@@ -1263,6 +1849,8 @@ export async function pcBrowserAct(
     let pos: {
       found: boolean; x?: number; y?: number; vw?: number; vh?: number;
       reason?: string; tag?: string; text?: string; via?: string;
+      /** ★ [T-338] 目标框（viewport 坐标）—— click 命中校验判 `covered` 的主要依据。 */
+      rect?: { left: number; top: number; width: number; height: number };
     } = { found: false, reason: '缺 target' };
 
     if (targetStr.startsWith('text:')) {
@@ -1298,6 +1886,7 @@ export async function pcBrowserAct(
         return {
           found: true, x: best.x, y: best.y, vw: innerWidth, vh: innerHeight,
           tag: best.tag, text: best.text.slice(0, 40), via: 'text', matches: top.length,
+          rect: { left: best.left, top: best.top, width: best.width, height: best.height },
         };
       })()`;
       pos = (await pool.evalInTab(tabId, script)) as typeof pos;
@@ -1338,6 +1927,7 @@ export async function pcBrowserAct(
         return {
           found: true, x: el.x, y: el.y, vw: innerWidth, vh: innerHeight,
           tag: el.tag, text: el.text.slice(0, 40), via: 'element',
+          rect: { left: el.left, top: el.top, width: el.width, height: el.height },
         };
       })()`;
       pos = (await pool.evalInTab(tabId, script)) as typeof pos;
@@ -1359,6 +1949,7 @@ export async function pcBrowserAct(
             found: true, x, y, vw: innerWidth, vh: innerHeight,
             tag: el.tagName.toLowerCase(), text: (el.innerText || '').slice(0, 40), via: 'css',
             inView: x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight,
+            rect: { left: r.left, top: r.top, width: r.width, height: r.height },
           };
         } catch (e) { return { found: false, reason: 'querySelector 异常', vw: innerWidth, vh: innerHeight }; }
       })()`;
@@ -1392,6 +1983,36 @@ export async function pcBrowserAct(
 
     // ── 注入 trusted 事件 ────────────────────────────────────────────────
     if (action === 'click') {
+      // ★ [T-338] 注入**前**先跑命中探针 —— 点空了必须报错，不能静默成功。
+      const expectation: ClickHitExpectation | null = pos.via && COVER_CHECK_VIAS.has(pos.via)
+        ? { tag: pos.tag, text: pos.text, rect: pos.rect ?? null }
+        : null;
+      let verdict: ClickHitVerdict = { code: null, verified: false, reason: 'probe-skipped' };
+      let probeRan = false;
+      let probeRaw: unknown = null;
+      try {
+        probeRaw = await pool.evalInTab(tabId, buildClickHitProbeScript(x, y, expectation));
+        probeRan = true;
+      } catch (e) {
+        // 探针跑不起来（页面正在导航等）⇒ 不阻断点击，但如实标注「未校验」
+        verdict = { code: null, verified: false, reason: `probe-threw: ${(e as Error).message}` };
+      }
+      if (probeRan) verdict = judgeClickHit(probeRaw, { via: pos.via, expected: expectation });
+
+      if (verdict.code === 'unreachable') {
+        return {
+          status: 'error',
+          error: `点击落空（unreachable）：坐标 (${x},${y}) 上没有可点元素 —— ${verdict.reason || 'elementFromPoint 返回 null'}。目标可能已被移走、页面正在跳转，或该处被特殊层占用；先 pc_browser_snapshot 确认页面当前状态，再重新定位。`,
+        };
+      }
+      if (verdict.code === 'covered') {
+        const hit = verdict.hit || {};
+        return {
+          status: 'error',
+          error: `点击被遮挡（covered）：坐标 (${x},${y}) 命中的是 <${hit.tag || '?'}>「${hit.text || ''}」，不是目标 <${pos.tag || '?'}>「${pos.text || ''}」—— 可能有弹窗/遮罩层挡着，先 pc_browser_snapshot 看是否有需要关闭的遮罩`,
+        };
+      }
+
       pool.input(tabId, { type: 'mouseMove', x, y });
       pool.input(tabId, { type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
       pool.input(tabId, { type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
@@ -1403,32 +2024,23 @@ export async function pcBrowserAct(
           action: 'click',
           tabId,
           target: { type: pos.via || 'element', x, y, tag: pos.tag, text: pos.text, ...(pos.via === 'text' ? { matches: (pos as { matches?: number }).matches } : {}) },
+          // ★ [T-338] 命中校验结果（如实回报；verified:false = 探针没跑成，点击未校验）
+          hit: {
+            verified: verdict.verified,
+            tag: verdict.hit?.tag ?? null,
+            text: verdict.hit?.text ?? null,
+            matchedBy: verdict.matchedBy ?? null,
+            ...(verdict.verified ? {} : { note: verdict.reason ?? 'probe-unavailable' }),
+          },
           message: `已点击 ${pos.tag}（${x},${y}）`,
         }),
       };
     }
 
-    // type：聚焦后按键。先点击聚焦，再发 keyDown/keyUp。
+    // type：先点击聚焦，再逐字符注入 —— ★ [T-338] 注入后**读回校验真的落地了**
+    //   （实现见 typeWithLandingCheck；⛔ 文本不拼进 JS，只在端侧比对）
     const text = typeof args.text === 'string' ? args.text : '';
-    pool.input(tabId, { type: 'mouseMove', x, y });
-    pool.input(tabId, { type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
-    pool.input(tabId, { type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
-    // 逐个字符注入（trusted 字符事件）—— 中文/符号按 char 事件
-    for (const ch of text) {
-      pool.input(tabId, { type: 'char', keyCode: ch, key: ch });
-    }
-    return {
-      status: 'ok',
-      exitCode: 0,
-      stdout: JSON.stringify({
-        tool: 'pc_browser_act',
-        action: 'type',
-        tabId,
-        chars: text.length,
-        target: { type: 'element', x, y, tag: pos.tag },
-        message: `已输入 ${text.length} 个字符`,
-      }),
-    };
+    return await typeWithLandingCheck(pool, tabId, x, y, text, pos.tag);
   } catch (e) {
     return { status: 'error', error: `操作页面失败: ${(e as Error).message}` };
   }
