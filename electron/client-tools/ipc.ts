@@ -25,6 +25,8 @@ import { deviceClient, getDeviceId, deviceCapabilities, peerJobManager, refreshA
 import { ccResultCollector } from './ccResultCollector';
 // ★ [2026-11-17 · T-020 · S3] Claude Code hook 桥（显式安装，不自动装）
 import * as claudeHook from './claudeCodeHookService.ts';
+// [T-341] 面板用：installedHookPort() 需要 settings 路径与 marker（只读，不暴露 token）。
+import { claudeSettingsFile, HOOK_MARKER } from './claudeCodeHookInstall.ts';
 // [P7 · 2026-11-12] 本机定时任务（gaga 拍板：只在 Gacode 打开时跑，不写 Windows 计划任务）。
 import { localTasks } from './localTasks';
 // ★ [2026-11-13 · 订正 27 · B6] 后台作业：巡检（跑完 ⇒ 回传服务端）+ 界面接线。
@@ -45,6 +47,77 @@ import {
 } from './gate';
 import type { GateState } from './gate';
 import type { ClientToolAuditEntry, ClientToolRequest, ClientToolResult } from './types';
+
+// ★ [T-341 · MCP-3] 「MCP 服务状态」面板：聚合本机四类服务的只读快照。
+import { listProviderStatus } from './mcpProviders.ts';
+import type { ProviderRuntimeStatus } from './mcpProviders.ts';
+import { mcodeStatus } from './mcodeBridge.ts';
+import { qmtAvailable } from './qmtBridge.ts';
+
+/** 四类 MCP 相关服务的聚合状态（⛔ 只含白名单字段，无 command/env/token）。 */
+export interface McpStatusSnapshot {
+  providers: ProviderRuntimeStatus[];
+  claudeHook: { installed: boolean; port: number | null; running: boolean };
+  minimaxHook: { configured: boolean; running: boolean; detail?: string };
+  qmt: { available: boolean };
+  /** 采集时间戳（epoch ms），UI 显示「刚刚更新」用。 */
+  at: number;
+}
+
+/** 从已装 hook 的 URL 里取端口（与 claudeCodeHookService.installedEndpoint() 同口径，但不暴露 token）。 */
+function installedHookPort(): number | null {
+  try {
+    const raw = require('fs').readFileSync(claudeSettingsFile(), 'utf8');
+    const settings = JSON.parse(raw);
+    const entries = settings && settings.hooks && settings.hooks.PermissionRequest;
+    if (!Array.isArray(entries)) return null;
+    for (const e of entries) {
+      for (const h of Array.isArray(e?.hooks) ? e.hooks : []) {
+        const url = h && typeof h.url === 'string' ? h.url : '';
+        if (!url.includes(HOOK_MARKER)) continue;
+        const u = new URL(url);
+        const port = Number(u.port);
+        if (port > 0) return port;
+      }
+    }
+  } catch (_) { /* 没装 / 解析失败 ⇒ null */ }
+  return null;
+}
+
+/** 采集一次聚合快照（纯读；不 spawn 子进程、不探活网络）。 */
+export function collectMcpStatus(): McpStatusSnapshot {
+  const hook = claudeHook.status();
+  const hookPort = hook.installedInSettings ? installedHookPort() : null;
+  const mcode = mcodeStatus();
+  return {
+    providers: listProviderStatus(),
+    claudeHook: {
+      installed: hook.installedInSettings,
+      // 桥没起但装过 hook ⇒ 从 settings 里的 URL 读回端口（上次运行用的固定端口）。
+      port: hook.running && _hookBridgePort() ? _hookBridgePort() : hookPort,
+      running: hook.running,
+    },
+    // 有 token = 配好了；当前进程有 mcode worker 派单执行过才算「运行中」——
+    // 本模块不持有 worker 状态，保守报 configured && false 由 UI 显示「已配置」。
+    minimaxHook: {
+      configured: mcode.configured,
+      running: false,
+      detail: mcode.configured ? '已配置 MCode bridge' : '未配置 admin token',
+    },
+    qmt: { available: qmtAvailable() },
+    at: Date.now(),
+  };
+}
+
+/** 桥在跑时从 status().url 取端口（它是本地 hook URL；只取 port，token 不进返回体）。 */
+function _hookBridgePort(): number | null {
+  try {
+    const url = claudeHook.status().url;
+    if (!url) return null;
+    const port = Number(new URL(url).port);
+    return port > 0 ? port : null;
+  } catch (_) { return null; }
+}
 
 export interface ClientToolStatus {
   deviceId: string;
@@ -143,6 +216,9 @@ export function registerClientToolIpc(): void {
   ipcMain.handle('gacode:client-tool-capabilities', async (): Promise<string> => {
     return deviceCapabilities();
   });
+
+  // —— [T-341 · MCP-3] MCP 服务状态面板（纯读快照，不启动任何服务）——
+  ipcMain.handle('gacode:mcp-status', async (): Promise<McpStatusSnapshot> => collectMcpStatus());
 
   // —— 状态（设备通道 + 闸门）——
   ipcMain.handle('gacode:client-tool-status', async () => {

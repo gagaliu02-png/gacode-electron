@@ -152,6 +152,22 @@ export function readMcodeAdminToken(deps: McodeBridgeDeps = {}): string | null {
   return null;
 }
 
+/**
+ * [T-341 · MCP-3] 状态面板用：本机 MiniMax Code bridge 是否可用。
+ *
+ * ⚠️ 只判「配置在不在」（token 文件 / 环境变量），**不做 HTTP 探测** ——
+ *    `getMcpStatus()` 每 10 秒轮询一次，不能每次都打桥；token 也绝不外泄。
+ *    真正的「运行中」= 有 token 且有 worker（由 `/workers` 在调用时才会用到）。
+ * 配置来源与 `resolveConfig()` 完全一致（见 `readMcodeAdminToken`）。
+ */
+export function mcodeStatus(deps: McodeBridgeDeps = {}): {
+  configured: boolean;
+  hasToken: boolean;
+} {
+  const token = readMcodeAdminToken(deps);
+  return { configured: !!token, hasToken: !!token };
+}
+
 function resolveConfig(deps: McodeBridgeDeps): ResolvedBridgeConfig {
   const base = normalizeBase(deps.baseUrl ?? process.env.MCODE_BRIDGE_BASE);
   const token = readMcodeAdminToken(deps);
