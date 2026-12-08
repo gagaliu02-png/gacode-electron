@@ -282,6 +282,17 @@ export function AppShell({ children }: { children: ReactNode }) {
    *   ⚠️ 不在 chat 页（比如 HOME）时没有 session 可挂 ⇒ 保留旧行为跳 `/browser`。
    *   ⚠️ 只在窗口真的在前台时才动作 —— 窗口在后台/最小化时不强抢屏幕。
    */
+  // ⚠️ [2026-12-08 第二次修复] 订阅 effect 的依赖是 `[]`（只接一次监听）⇒ 闭包捕获的是
+  //   **挂载那一刻**的 `location`。AppShell 由 `Protected` 包在最外层、**整个进程只挂载一次**，
+  //   挂载时通常是 HOME（pathname=`/`）⇒ 之后导航进 `/chat/xxx` 时闭包里仍是 `/`
+  //   ⇒ `readChatIdFromPathname` 恒返回 null ⇒ 走兜底 `navigate("/browser")`
+  //   ⇒ **表现为「Cody 开浏览器仍旧开全窗浏览器」**（第一次修复只解决了 TDZ，没解决快照）。
+  //   ⇒ 用 ref 拿**最新** pathname（与下方 `viewingChatIdRef` / `chatsRef` 同款写法）。
+  const pathnameRef = useRef(location.pathname);
+  pathnameRef.current = location.pathname;
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
+
   useEffect(() => {
     const dispose = startBrowserTabBridge();
     const onAgentTabOpened = () => {
@@ -290,17 +301,15 @@ export function AppShell({ children }: { children: ReactNode }) {
         .then((focused) => {
           if (!focused) return;
           // ★ 当前正在看某个会话 ⇒ 就地打开侧边栏 browser tab，ChatDetail 保持可见。
-          //   ⚠️ [2026-12-08 修复] **不能引用 `currentChatId`** —— 它定义在本文件更靠下的
-          //      387 行，而本 effect 闭包在挂载时就捕获了作用域 ⇒ 运行期访问会抛
-          //      ReferenceError（被下面 `.catch` 吞掉）⇒ 表现为「Cody 开浏览器什么都没发生 /
-          //      仍旧跳到旧入口」。这里直接从 pathname 现算（与 currentChatId 同口径，含 decode）。
-          const chatId = readChatIdFromPathname(location.pathname);
+          //   ⚠️ 读 `pathnameRef.current` 而**不是**闭包里的 `location`（见上面的说明）。
+          const pathname = pathnameRef.current;
+          const chatId = readChatIdFromPathname(pathname);
           if (chatId) {
             openSessionPanelTab(chatId, "sidebar", "browser");
             return;
           }
           // 兜底：非 chat 页没有 session 上下文，沿用旧路由让 agent 的 tab 可见。
-          if (location.pathname !== "/browser") navigate("/browser");
+          if (pathname !== "/browser") navigateRef.current("/browser");
         })
         .catch(() => undefined);
     };
@@ -309,9 +318,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       window.removeEventListener(AGENT_TAB_OPENED_EVENT, onAgentTabOpened);
       dispose();
     };
-    // ⚠️ 只在挂载时接一次。闭包里的 `location` 是挂载那一刻的值 —— 兜底跳转只需要
-    //   判断「当前不在 /browser」，用旧值可接受；chatId 则**现从 pathname 算**，
-    //   不依赖闭包快照（见上面的 readChatIdFromPathname）。
+    // ⚠️ 只在挂载时接一次（不把 navigate 放进依赖 ⇒ 避免反复退订重订）。
+    //   所有随时间变化的值都走 ref，闭包本身不持有快照。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
