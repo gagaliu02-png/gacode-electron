@@ -72,7 +72,9 @@ import {
 // ★ [2026-11-17 · T-027-d0ck] 浏览器 tab 的全局桥（agent 开了什么 ⇒ 用户看得见）。
 import {
   AGENT_TAB_OPENED_EVENT,
+  sessionBrowserScope,
   startBrowserTabBridge,
+  type AgentTabOpenedDetail,
 } from "../../lib/browser-tabs";
 // ★ [T-335-pc · 2026-12-08] 浏览器已迁进 session 内的侧边栏面板 ⇒ agent 开 tab 时
 //   不再跳 `/browser` 路由（那会把 ChatDetail 顶掉），改为就地打开侧边栏 browser tab。
@@ -295,7 +297,12 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const dispose = startBrowserTabBridge();
-    const onAgentTabOpened = () => {
+    const onAgentTabOpened = (ev: Event) => {
+      // ★ [T-339-pc] 事件里带 `scope`（这个 tab 属于哪个作用域）。
+      //   拿不到时按 `'drawer'` 算（见 `startBrowserTabBridge` 的归一）⇒ 对不上任何会话
+      //   scope ⇒ 当前会话不抢屏。⚠️ 所以本端与主进程的 scope 契约是**成对**的：
+      //   老主进程不发 scope ⇒ 会话内 agent 开浏览器不会自动弹出面板。
+      const scope = (ev as CustomEvent<AgentTabOpenedDetail | undefined>).detail?.scope;
       void window.gacode
         ?.isWindowFocused?.()
         .then((focused) => {
@@ -305,6 +312,10 @@ export function AppShell({ children }: { children: ReactNode }) {
           const pathname = pathnameRef.current;
           const chatId = readChatIdFromPathname(pathname);
           if (chatId) {
+            // ★ [T-339-pc] agent 在**别的 session** 开的 tab 不该抢当前会话的屏 ——
+            //   只在对得上「用户正在看的这个会话」时才打开面板；否则用户切过去
+            //   自然会看到（tab 在主进程池里按 scope 活着）。
+            if (scope && scope !== sessionBrowserScope(chatId)) return;
             openSessionPanelTab(chatId, "sidebar", "browser");
             return;
           }

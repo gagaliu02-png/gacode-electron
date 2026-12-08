@@ -44,6 +44,7 @@ import {
   type PanelId,
   type SessionPanelState,
 } from "./session-panel-store";
+import { syncBrowserScopeForSession } from "./browser-tabs";
 
 export interface SessionPanelsView {
   /** 实际生效的 session id（调用方没传 ⇒ 回落全局 `activeSessionId`；都没有 ⇒ null）。 */
@@ -71,6 +72,26 @@ export function useSessionPanels(sessionId: string | null): SessionPanelsView {
   // 「当前在看哪个 session」的全局读数。
   useEffect(() => {
     setActiveSession(sessionId);
+  }, [sessionId]);
+
+  /**
+   * ★ [T-339-pc · 2026-12-08 用户拍板] **切 session ⇒ 销毁上一个 session 的浏览器作用域**。
+   *
+   * 生命周期规则（两句话，别写反）：
+   *   - 侧边栏面板**关闭** ⇒ tab **保留**（`BrowserPane` 把清单存进 scope 账本，
+   *     重开面板恢复原网页）；
+   *   - **切到别的 session** ⇒ 销毁**旧 session** 的 scope（主进程销毁 BrowserView +
+   *     渲染层账本清空）⇒ 切回来是空白，而不是把上一条会话挂掉的页面捡回来。
+   *
+   * ⚠️ 「上一次是哪个会话」记在**模块级**（`syncBrowserScopeForSession` 里），不是
+   *   effect 里的 ref —— `ChatDetail` 会卸载重挂载（去 `/browser` 抽屉再回来），
+   *   组件内的 ref 会跟着归零 ⇒ 就比不出「换了会话」了。
+   * ⚠️ 这个 hook 有多个消费方（两个面板 + 入口按钮 + ChatDetail），各挂一次 effect
+   *   也没关系 —— `syncBrowserScopeForSession` 幂等（同一个 sessionId 连续调不动手）。
+   * ⚠️ 卸载时**不处理**（「面板关闭保留」那条规则）。
+   */
+  useEffect(() => {
+    syncBrowserScopeForSession(sessionId);
   }, [sessionId]);
 
   // 窗口 resize ⇒ 把账本里的宽度重新 clamp 一遍（面板不许把聊天列挤没）。

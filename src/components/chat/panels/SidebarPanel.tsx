@@ -25,6 +25,10 @@ import { CloseIcon } from "../../ui/Glyphs";
 import { Tabs } from "../../ui/Tabs";
 import { BrowserPane } from "../../browser/BrowserPane";
 import {
+  DEFAULT_BROWSER_SCOPE,
+  sessionBrowserScope,
+} from "../../../lib/browser-tabs";
+import {
   PANEL_TABS,
   closePanel,
   openTab,
@@ -59,6 +63,20 @@ export function SidebarPanel({ sessionId }: SidebarPanelProps) {
   const panel = state.sidebar;
   const width = panelWidths.sidebar;
   const { dragging, handleProps } = usePanelWidthDrag("sidebar", width);
+
+  /**
+   * ★ [T-339-pc] 浏览器的作用域 = **当前会话**（`session:<chatId>`）。
+   *
+   * 每个会话一份独立的 tab 账 ⇒ A 会话开的网页不会出现在 B 会话的面板里。
+   * 没有会话 id（异常态）⇒ 退回抽屉作用域（至少不会串到别处）。
+   *
+   * ⚠️ **面板关闭不销毁** tab（用户拍板：关面板保留、切 session 销毁）——
+   *   本组件不调 `destroyBrowserScope`；`BrowserPane` 卸载时会把自己的 tab 清单
+   *   存进 scope 账本（`setBrowserPaneTabs`），重开面板据此**恢复原网页**。
+   *   「切 session 销毁」在 `lib/use-session-panels.ts` 里统一处理（chatId 变了 ⇒
+   *   销毁**旧** session 的 scope），组件这里不用管。
+   */
+  const browserScope = sid ? sessionBrowserScope(sid) : DEFAULT_BROWSER_SCOPE;
 
   // ⚠️ early return 必须放在**所有 hook 之后**（React #310，见 test/t299-react-hook-order.test.mjs）。
   if (!panel.isOpen) return null;
@@ -130,12 +148,13 @@ export function SidebarPanel({ sessionId }: SidebarPanelProps) {
         ].join(" ")}
       >
         {/* ★ T-335-pc: 浏览器常驻挂载（display:none 而非卸载）⇒ 切到 files 再切回来
-            不丢 tabs/urlInput/history/bookmarks。`isVisible` 控制停靠矩形的上报与清理。 */}
+            不丢 tabs/urlInput/history/bookmarks。`isVisible` 控制停靠矩形的上报与清理。
+            ★ T-339-pc: `scope` = 当前会话 ⇒ 每个会话一份独立的浏览器 tab 账。 */}
         <div
           className="flex-1 min-h-0"
           style={{ display: activeTab === "browser" ? undefined : "none" }}
         >
-          <BrowserPane isVisible={activeTab === "browser"} />
+          <BrowserPane isVisible={activeTab === "browser"} scope={browserScope} />
         </div>
         {activeTab === "files" ? <FilesTabPlaceholder /> : null}
       </div>

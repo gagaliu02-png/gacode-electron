@@ -27,9 +27,17 @@ import {
 } from "../../lib/bookmarks";
 import { createLibraryItem, summarizeLink } from "../../lib/api";
 import {
+  closeBrowserTab as closeExternalTab,
   computeDockRect,
   consumePendingSelectId,
+  focusBrowserTab,
+  getBrowserPaneTabs,
   getBrowserTabsSnapshot,
+  hydrateBrowserTabs,
+  normalizeBrowserScope,
+  reportBrowserRect as reportBrowserRectToHost,
+  setBrowserActiveTab,
+  setBrowserPaneTabs,
   subscribeBrowserTabs,
 } from "../../lib/browser-tabs";
 import type { BookmarkEntry } from "../../../shared/types";
@@ -92,30 +100,79 @@ function uid(): string {
   return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
+/** 一个新开的「首页」标签（`restorePaneTabState` 与初始 state 共用）。 */
+function createHomeTab(): Tab {
+  return {
+    id: uid(),
+    title: "首页",
+    url: HOME_URL,
+    loading: false,
+    failed: false,
+    progress: 0,
+    canGoBack: false,
+    canGoForward: false,
+  };
+}
+
+/**
+ * ★ [T-339-pc] 取该 **scope** 上次的 tab 清单重建 state（关面板再开恢复原网页）。
+ *
+ * 没存过（新 scope / 刚被 `clearScope` 清掉）⇒ 一个全新的「首页」标签。
+ * ⚠️ 重建只带 url/title —— webview 会**重新加载**该页（滚动位置 / 后退栈不保留，
+ *   这是 `<webview>` 卸载即销毁的天然代价）。
+ */
+function restorePaneTabState(scope: string): { tabs: Tab[]; activeId: string } {
+  const saved = getBrowserPaneTabs(scope);
+  const savedTabs = (saved?.tabs ?? []).filter((t) => !!t && !!t.id);
+  if (savedTabs.length === 0) {
+    const home = createHomeTab();
+    return { tabs: [home], activeId: home.id };
+  }
+  const tabs: Tab[] = savedTabs.map((t) => ({
+    id: t.id,
+    title: t.title || hostFromUrl(t.url),
+    url: t.url,
+    loading: false,
+    failed: false,
+    progress: 0,
+    canGoBack: false,
+    canGoForward: false,
+  }));
+  const activeId =
+    saved && saved.activeId && tabs.some((t) => t.id === saved.activeId)
+      ? saved.activeId
+      : tabs[0].id;
+  return { tabs, activeId };
+}
+
 export interface BrowserPaneProps {
   /**
    * 当前面板 tab 是否可见（默认 true = 旧 `/browser` 路由行为）。
    * false ⇒ 清掉 BrowserView 停靠（reportBrowserRect(null)），且不再上报矩形。
    */
   isVisible?: boolean;
+  /**
+   * ★ [T-339-pc] 作用域 —— 决定「跟谁共用一份 tab 账 + 主进程 BrowserView 池」。
+   *
+   *   `"session:<chatId>"`  侧边栏面板（每个会话独立）
+   *   `"drawer"`            `/browser` 路由（抽屉）—— **默认值**
+   *
+   * 两个浏览器视图各自不同的 scope ⇒ 用户在抽屉看到的 tab 不会串到会话面板里。
+   * scope 变化（切 session）⇒ 组件内 tabs/activeTabId/history 全部重置。
+   */
+  scope?: string;
 }
 
-export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
-  const [tabs, setTabs] = useState<Tab[]>([
-    {
-      id: uid(),
-      title: "首页",
-      url: HOME_URL,
-      loading: false,
-      failed: false,
-      progress: 0,
-      canGoBack: false,
-      canGoForward: false,
-    },
-  ]);
-  const [activeTabId, setActiveTabId] = useState<string>(() =>
-    tabs[0]?.id ?? "",
-  );
+export function BrowserPane({ isVisible = true, scope: scopeProp }: BrowserPaneProps) {
+  // 空串 / 未传 ⇒ 默认 scope（`drawer`）。
+  const scope = normalizeBrowserScope(scopeProp);
+  // ⚠️ 初始 state 只在**首次挂载**取一次（用 ref 懒初始化，而不是每次渲染都读账本）：
+  //   关面板再开 ⇒ 组件重挂载 ⇒ 这里就能拿回上次存下的页面（恢复原网页）。
+  const initialRef = useRef<{ tabs: Tab[]; activeId: string } | null>(null);
+  if (initialRef.current === null) initialRef.current = restorePaneTabState(scope);
+  const initial = initialRef.current;
+  const [tabs, setTabs] = useState<Tab[]>(initial.tabs);
+  const [activeTabId, setActiveTabId] = useState<string>(initial.activeId);
   const [urlInput, setUrlInput] = useState("");
   const [history, setHistory] = useState<Array<{ url: string; openedAt: number }>>([]);
 
@@ -143,9 +200,21 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
 
   // ★ [2026-11-17 · T-027-d0ck] agent 开的 BrowserView tab（主进程池里活着的那批）。
   //   它们**不在** React state 里 ⇒ 用模块级 store（跨路由存活）。
+  //   ★ [T-339-pc] 只订**本 scope** 的账 ⇒ 抽屉与会话面板互不串台。
+  //   ⚠️ subscribe / getSnapshot 必须按 scope 记忆化：每次渲染新建闭包会让
+  //      `useSyncExternalStore` 反复退订重订（性能 + 可能漏事件）。
+  const subscribeScoped = useCallback(
+    (cb: () => void) => subscribeBrowserTabs(scope, cb),
+    [scope],
+  );
+  const getScopedSnapshot = useCallback(
+    () => getBrowserTabsSnapshot(scope),
+    [scope],
+  );
   const external = useSyncExternalStore(
-    subscribeBrowserTabs,
-    getBrowserTabsSnapshot,
+    subscribeScoped,
+    getScopedSnapshot,
+    getScopedSnapshot,
   );
   const [activeExternalId, setActiveExternalId] = useState<string | null>(null);
   /** 当前显示的是不是 agent 的那个 tab（是 ⇒ 用户的 webview 让位）。 */
@@ -168,18 +237,20 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
       y: window.scrollY,
     });
     if (!rect) return;   // 尺寸非正 ⇒ 不报（主进程会沿用上一个合法矩形）
-    window.gacode?.reportBrowserRect?.(rect);
-  }, [isVisible]);
+    // ★ [T-339-pc] 带 scope 上报 ⇒ 主进程只把**这个 scope** 的 BrowserView 停到这里。
+    reportBrowserRectToHost(rect, scope);
+  }, [isVisible, scope]);
 
   /**
    * ★ [T-335-pc] 停靠矩形生命周期：
    *   - isVisible=true  ⇒ 上报 + 挂 ResizeObserver / resize / scroll（拖面板宽度时 RO 触发重报）
    *   - isVisible=false ⇒ 立即 reportBrowserRect(null) 停掉 BrowserView，不挂监听
    *   - cleanup（切走 / 面板关闭 / 组件卸载）⇒ 同样报 null，防止残留盖住聊天页
+   * ★ [T-339-pc] 一律带 scope（只影响本作用域的 BrowserView，别把抽屉的也停了）。
    */
   useEffect(() => {
     if (!isVisible) {
-      window.gacode?.reportBrowserRect?.(null);
+      reportBrowserRectToHost(null, scope);
       return;
     }
     reportDockRect();
@@ -190,7 +261,7 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
       return () => {
         window.removeEventListener("resize", reportDockRect);
         window.removeEventListener("scroll", reportDockRect, true);
-        window.gacode?.reportBrowserRect?.(null);
+        reportBrowserRectToHost(null, scope);
       };
     }
     const ro = new ResizeObserver(() => reportDockRect());
@@ -201,31 +272,109 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
       ro.disconnect();
       window.removeEventListener("resize", reportDockRect);
       window.removeEventListener("scroll", reportDockRect, true);
-      window.gacode?.reportBrowserRect?.(null);
+      reportBrowserRectToHost(null, scope);
     };
-  }, [isVisible, reportDockRect]);
+  }, [isVisible, reportDockRect, scope]);
 
   /**
    * ★ [2026-11-17 · T-027-d0ck] 切到 agent 的 tab / 切回自己的 tab。
    *
    * - 切到 agent tab ⇒ 告诉主进程「把它停靠 + 置顶 + 聚焦」（trusted 输入才打得中）
    * - 切回自己的 webview ⇒ 告诉主进程「把 agent 的 view 停泊（移出可视区但**不缩尺寸**）」
+   *
+   * ★ [T-339-pc] `setBrowserActiveTab` 一律带 scope —— 不带 scope 时主进程 `parkAll()`
+   *   会把别的会话 / 抽屉的 BrowserView 一起停掉。
    */
-  const selectExternalTab = useCallback((tabId: string) => {
-    setActiveExternalId(tabId);
-    window.gacode?.setBrowserActiveTab?.(tabId);
-    window.gacode?.focusBrowserTab?.(tabId);
-  }, []);
+  const selectExternalTab = useCallback(
+    (tabId: string) => {
+      setActiveExternalId(tabId);
+      setBrowserActiveTab(tabId, scope);
+      focusBrowserTab(tabId);
+    },
+    [scope],
+  );
 
-  const selectUserTab = useCallback((tabId: string) => {
-    setActiveExternalId(null);
-    setActiveTabId(tabId);
-    // ⚠️ 先报 active 再改 React state（少一帧闪）
-    window.gacode?.setBrowserActiveTab?.(null);
-  }, []);
+  const selectUserTab = useCallback(
+    (tabId: string) => {
+      setActiveExternalId(null);
+      setActiveTabId(tabId);
+      // ⚠️ 先报 active 再改 React state（少一帧闪）
+      setBrowserActiveTab(null, scope);
+    },
+    [scope],
+  );
 
   // ★ [批 G19] 快捷网址 = 收藏夹前 5 条 (原来写死 3 个, 两个已失效)。
   const quickLinks = useMemo(() => bookmarks.slice(0, QUICK_LINKS_LIMIT), [bookmarks]);
+
+  // ==========================================================================
+  // ★ [T-339-pc] scope 生命周期
+  //
+  // 两个诉求（用户 2026-12-08 拍板）：
+  //   1. **切 session ⇒ 侧边栏浏览器空白**（每个 session 独立，不串上一条会话的页面）
+  //   2. **关面板再开 ⇒ 恢复原网页**（面板关闭不销毁 tab）
+  //
+  // ⇒ 账本按 scope 分表（`lib/browser-tabs.ts`）：
+  //    · 关面板 = 组件卸载，但 scope 没变 ⇒ 重挂载时 `restorePaneTabState(scope)` 拿回原网页
+  //    · 切 session = scope 变了 ⇒ 这里把组件内 state 全部重置成空白
+  // ==========================================================================
+
+  /** 上一帧的 scope（判断「是不是刚切了作用域」）。 */
+  const prevScopeRef = useRef(scope);
+  /**
+   * 当前 `tabs` state **属于哪个 scope**。
+   * ⚠️ 切 scope 的那一帧，`tabs` 里还是旧 scope 的页面 —— 靠它挡住「把旧页写进新 scope」。
+   */
+  const tabsScopeRef = useRef(scope);
+
+  /**
+   * ① 把**属于当前 scope** 的 tab 清单存进账本（关面板再开据此恢复原网页）。
+   *
+   * ⚠️ 必须声明在下面「scope 变化重置」effect **之前**：切 scope 的提交里本 effect
+   *   先跑，此时 `tabsScopeRef` 还是旧 scope ⇒ 这次写入被跳过；重置 effect 把
+   *   `tabsScopeRef` 改成新 scope 并换掉 state ⇒ 下一次渲染才写新 scope 的账。
+   */
+  useEffect(() => {
+    if (tabsScopeRef.current !== scope) return;
+    setBrowserPaneTabs(scope, {
+      tabs: tabs.map((t) => ({ id: t.id, title: t.title, url: t.url })),
+      activeId: activeTabId,
+    });
+  }, [scope, tabs, activeTabId]);
+
+  /**
+   * ② scope 变化（= 切 session / 抽屉与会话面板互换）⇒ 清空组件内 state。
+   *
+   * 要清的是「跟某条会话绑定的东西」：tabs（页面列表）、activeTabId、
+   * activeExternalId（主进程 agent tab 的选中态）、history、地址栏输入。
+   * 收藏夹是**全局偏好**（用户自己的书签），不清。
+   */
+  useEffect(() => {
+    if (prevScopeRef.current === scope) return;
+    prevScopeRef.current = scope;
+    const next = restorePaneTabState(scope);
+    // 顺序要紧：先认领 scope，再换 state（否则持久化 effect 会写到旧 scope 名下）。
+    tabsScopeRef.current = scope;
+    setTabs(next.tabs);
+    setActiveTabId(next.activeId);
+    setActiveExternalId(null);
+    setUrlInput("");
+    setHistory([]);
+  }, [scope]);
+
+  /** ③ 挂载时 / 换 scope 时跟主进程对一次账（池里还活着的 agent tab 拉回来）。 */
+  useEffect(() => {
+    void hydrateBrowserTabs(scope);
+  }, [scope]);
+
+  /**
+   * ④ 挂载 / 换 scope 时把该 scope 的外部 tab 全部**停泊**
+   * （新的浏览器视图默认显示用户自己的 webview，不抢 agent 的 view）。
+   * ⚠️ 带 scope ⇒ 只停泊本作用域，不误伤别的会话 / 抽屉。
+   */
+  useEffect(() => {
+    setBrowserActiveTab(null, scope);
+  }, [scope]);
 
   useEffect(() => {
     setUrlInput(active?.url ?? "");
@@ -289,7 +438,7 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
       ]);
       setActiveTabId(id);
       setActiveExternalId(null);
-      window.gacode?.setBrowserActiveTab?.(null);
+      setBrowserActiveTab(null, scope);
       recordHistory(url);
       return;
     }
@@ -343,7 +492,7 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
     ]);
     // ★ [T-027] 回到用户自己的 tab ⇒ agent 的 view 停泊（让位）
     setActiveExternalId(null);
-    window.gacode?.setBrowserActiveTab?.(null);
+    setBrowserActiveTab(null, scope);
     setActiveTabId(id);
     recordHistory(url);
   };
@@ -413,7 +562,7 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
     if (activeTabId === id) {
       const next = tabs[Math.max(0, idx - 1)] ?? tabs[1];
       setActiveExternalId(null);
-      window.gacode?.setBrowserActiveTab?.(null);
+      setBrowserActiveTab(null, scope);
       setActiveTabId(next?.id ?? "");
     }
   };
@@ -434,7 +583,7 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
     };
     setTabs((cur) => [...cur, tab]);
     setActiveExternalId(null);
-    window.gacode?.setBrowserActiveTab?.(null);
+    setBrowserActiveTab(null, scope);
     setActiveTabId(id);
     setUrlInput("");
   };
@@ -704,15 +853,17 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
    *
    * ⚠️ 只认「**等着被选中**」那一个（store 里的 pendingSelectId）——
    *    不能"看见 agent tab 就抢"：用户主动回来看历史 tab 时不该被劫持。
+   * ★ [T-339-pc] 只消费**本 scope** 的 pendingSelectId ⇒ 抽屉里 agent 开的 tab
+   *    不会把会话面板里的视图抢过去。
    */
   useEffect(() => {
-    const pending = consumePendingSelectId();
+    const pending = consumePendingSelectId(scope);
     if (!pending) return;
     if (!external.tabs.some((t) => t.id === pending)) return;
     setActiveExternalId(pending);
-    window.gacode?.setBrowserActiveTab?.(pending);
-    window.gacode?.focusBrowserTab?.(pending);
-  }, [external.tabs]);
+    setBrowserActiveTab(pending, scope);
+    focusBrowserTab(pending);
+  }, [external.tabs, scope]);
 
   return (
     <div className="min-h-full flex flex-col">
@@ -789,7 +940,8 @@ export function BrowserPane({ isVisible = true }: BrowserPaneProps) {
                 aria-label="关闭标签"
                 onClick={(e) => {
                   e.stopPropagation();
-                  window.gacode?.closeBrowserTab?.(t.id);
+                  // ★ [T-339-pc] 带 scope 关（渲染层账本也一起销账；主进程 tabId 全局唯一）。
+                  closeExternalTab(t.id, scope);
                   setActiveExternalId((cur) => (cur === t.id ? null : cur));
                 }}
                 className="shrink-0 text-fg-muted hover:text-fg"

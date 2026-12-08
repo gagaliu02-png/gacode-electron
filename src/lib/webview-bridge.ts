@@ -16,11 +16,25 @@
  */
 
 import type { BrowserTabClosedEvent } from "@shared/types";
+import { DEFAULT_BROWSER_SCOPE, normalizeBrowserScope } from "./browser-tabs";
 
-export async function openExternalTab(url: string): Promise<string | null> {
+/**
+ * ★ [T-339-pc] `scope` 可省略（默认 `drawer`）—— 主进程按 scope 分池，
+ * 抽屉（`/browser`）与会话侧边栏面板（`session:<chatId>`）各管各的 tab。
+ */
+export async function openExternalTab(
+  url: string,
+  scope: string = DEFAULT_BROWSER_SCOPE,
+): Promise<string | null> {
   if (!window.gacode?.openBrowserTab) return null;
   try {
-    const { tabId } = await window.gacode.openBrowserTab(url);
+    // ⚠️ preload 正在并行改成「可选 scope 参数」⇒ 这里走带可选参数的本地声明，
+    //   老 preload 会忽略多出来的那个参数（退化到 drawer 单例）。
+    const open = window.gacode.openBrowserTab as (
+      url: string,
+      scope?: string,
+    ) => Promise<{ tabId: string; title: string }>;
+    const { tabId } = await open(url, normalizeBrowserScope(scope));
     return tabId;
   } catch (err) {
     console.warn(`[webview-bridge] openExternalTab failed: ${url}`, err);
