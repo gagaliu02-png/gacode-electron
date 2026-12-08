@@ -346,6 +346,28 @@ export interface GacodeBridge {
 
   /** [T-341 · MCP-3] 四类 MCP 相关服务的聚合状态（每 10 秒轮询）。 */
   getMcpStatus: () => Promise<McpStatusSnapshot>;
+
+  /**
+   * [T-341 · MCP 快插安装] 三步流程：install → probe → commit。
+   * ⛔ command/args/env/cwd 只来自用户在本机表单里填的内容，服务端不下发可执行字段。
+   */
+  mcpInstall: (args: {
+    providerId: string;
+    command: string;
+    args?: string[];
+    env?: Record<string, string>;
+    cwd?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  mcpInstallProbe: (providerId: string) => Promise<{
+    ok: boolean;
+    tools: Array<{ name: string; description?: string }>;
+    error?: string;
+  }>;
+  mcpInstallCommit: (args: {
+    providerId: string;
+    toolAllowlist: string[];
+  }) => Promise<{ ok: boolean; error?: string }>;
+  mcpUninstall: (providerId: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 /** ★ [P6] 一条**正在本机跑**的端侧任务（多个会话的任务可以同时跑）。 */

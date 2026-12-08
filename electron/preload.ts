@@ -272,6 +272,29 @@ contextBridge.exposeInMainWorld('gacode', {
   // [T-341 · MCP-3] 「我的电脑」页的 MCP 服务状态面板（只读快照）。
   getMcpStatus: (): Promise<McpStatusSnapshot> =>
     ipcRenderer.invoke('gacode:mcp-status'),
+
+  // ★ [T-341 · MCP 快插安装] 三步流程：install（登记）→ probe（列工具）→ commit（勾选后写盘）。
+  //   ⛔ command/args/env 只从这里（用户在本机表单填的）送到主进程，服务端不下发可执行字段。
+  mcpInstall: (args: {
+    providerId: string;
+    command: string;
+    args?: string[];
+    env?: Record<string, string>;
+    cwd?: string;
+  }): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('gacode:mcp-install', args),
+  mcpInstallProbe: (providerId: string): Promise<{
+    ok: boolean;
+    tools: Array<{ name: string; description?: string }>;
+    error?: string;
+  }> => ipcRenderer.invoke('gacode:mcp-install-probe', providerId),
+  mcpInstallCommit: (args: {
+    providerId: string;
+    toolAllowlist: string[];
+  }): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('gacode:mcp-install-commit', args),
+  mcpUninstall: (providerId: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('gacode:mcp-uninstall', providerId),
 } satisfies GacodeBridge);
 
 console.log('[gacode-electron] preload loaded');

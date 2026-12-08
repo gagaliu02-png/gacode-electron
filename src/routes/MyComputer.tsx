@@ -33,6 +33,7 @@
  */
 
 import { ClientToolsCard } from "../components/client-tools/ClientToolsCard";
+import { McpInstallCard } from "../components/client-tools/McpInstallCard";
 import { McpStatusCard } from "../components/client-tools/McpStatusCard";
 // ⛔ [T-341 MCP-3] 不再渲染定时任务卡片（用户 2026-12-08 拍板）。
 //    import 一并移除 —— 留着会触发 lint 的 unused-import。
@@ -44,6 +45,7 @@ export function MyComputer() {
       <div className="max-w-2xl mx-auto">
         <ClientToolsCard />
         <McpStatusCard />
+        <McpInstallCard />
       </div>
     </div>
   );

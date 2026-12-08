@@ -49,7 +49,14 @@ import type { GateState } from './gate';
 import type { ClientToolAuditEntry, ClientToolRequest, ClientToolResult } from './types';
 
 // ★ [T-341 · MCP-3] 「MCP 服务状态」面板：聚合本机四类服务的只读快照。
-import { listProviderStatus } from './mcpProviders.ts';
+import {
+  listProviderStatus,
+  listProviderTools,
+  upsertProvider,
+  removeProvider,
+  isValidProviderId,
+  readProviders,
+} from './mcpProviders.ts';
 import type { ProviderRuntimeStatus } from './mcpProviders.ts';
 import { mcodeStatus } from './mcodeBridge.ts';
 import { qmtAvailable } from './qmtBridge.ts';
@@ -219,6 +226,98 @@ export function registerClientToolIpc(): void {
 
   // —— [T-341 · MCP-3] MCP 服务状态面板（纯读快照，不启动任何服务）——
   ipcMain.handle('gacode:mcp-status', async (): Promise<McpStatusSnapshot> => collectMcpStatus());
+
+  // ★ [T-341 · MCP 快插安装] 三步流程：probe → 用户勾选 → commit（写盘）。
+  //   ⛔ 安全边界：command/args/env/cwd 只来自渲染层（用户在本机表单里填的）——
+  //      服务端永远不下发可执行字段，这四个 handler 不接收任何服务端来源的数据。
+  //   ⛔ 所有 handler 都 try/catch，失败返回 {ok:false, error}，绝不抛到渲染层。
+  ipcMain.handle(
+    'gacode:mcp-install',
+    async (
+      _e,
+      input: {
+        providerId?: string;
+        command?: string;
+        args?: string[];
+        env?: Record<string, string>;
+        cwd?: string;
+      },
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const providerId = String(input?.providerId || '');
+        if (!isValidProviderId(providerId)) return { ok: false, error: 'providerId 只能包含小写字母、数字、下划线、连字符（1-64 位）' };
+        const command = typeof input?.command === 'string' ? input.command.trim() : '';
+        if (!command) return { ok: false, error: 'command 不能为空' };
+        // ★ 落盘（toolAllowlist=[]，fail-closed），不探测工具 —— 探测是下一步 probe 的事。
+        //   用户可以在 probe 失败后删除这条配置，不会留下「能执行但没白名单」的隐患。
+        upsertProvider(providerId, {
+          command,
+          args: Array.isArray(input?.args) ? input.args.filter((a): a is string => typeof a === 'string') : [],
+          env: input?.env && typeof input.env === 'object' ? input.env : {},
+          cwd: typeof input?.cwd === 'string' && input.cwd ? input.cwd : undefined,
+          toolAllowlist: [], // fail-closed：不勾选任何工具
+        });
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, error: (e as Error).message };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'gacode:mcp-install-probe',
+    async (_e, providerId: unknown): Promise<{ ok: boolean; tools: Array<{ name: string; description?: string }>; error?: string }> => {
+      try {
+        const id = String(providerId || '');
+        if (!isValidProviderId(id)) return { ok: false, tools: [], error: '非法 providerId' };
+        const tools = await listProviderTools(id);
+        return {
+          ok: true,
+          tools: tools.map((t) => ({ name: t.name, ...(t.description ? { description: t.description } : {}) })),
+        };
+      } catch (e) {
+        return { ok: false, tools: [], error: (e as Error).message };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'gacode:mcp-install-commit',
+    async (
+      _e,
+      input: { providerId?: string; toolAllowlist?: string[] },
+    ): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const providerId = String(input?.providerId || '');
+        if (!isValidProviderId(providerId)) return { ok: false, error: '非法 providerId' };
+        const allow = Array.isArray(input?.toolAllowlist)
+          ? input.toolAllowlist.filter((t): t is string => typeof t === 'string')
+          : [];
+        const providers = readProviders();
+        const existing = providers[providerId];
+        if (!existing) return { ok: false, error: '请先探测工具（配置未落盘）' };
+        // ★ 只在已有配置上补白名单 —— 不重新接收 command/args/env（服务端无从注入）。
+        upsertProvider(providerId, { ...existing, toolAllowlist: allow });
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, error: (e as Error).message };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    'gacode:mcp-uninstall',
+    async (_e, providerId: unknown): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const id = String(providerId || '');
+        if (!isValidProviderId(id)) return { ok: false, error: '非法 providerId' };
+        removeProvider(id);
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, error: (e as Error).message };
+      }
+    },
+  );
 
   // —— 状态（设备通道 + 闸门）——
   ipcMain.handle('gacode:client-tool-status', async () => {

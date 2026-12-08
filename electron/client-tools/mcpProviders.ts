@@ -49,7 +49,7 @@ export interface McpProviderConfig {
   cwd?: string;
   /** 显式关闭后即使服务端派单也拒绝（默认 true）。 */
   enabled?: boolean;
-  /** 允许暴露给服务端的工具名白名单；缺省 = 全部允许。 */
+  /** 允许暴露给服务端的工具名白名单；缺省 = 全部允许（但快插安装默认写 []，fail-closed）。 */
   toolAllowlist?: string[];
 }
 
@@ -87,6 +87,95 @@ export function mcpConfigDir(): string {
 
 export function mcpProvidersFile(): string {
   return path.join(mcpConfigDir(), 'mcp-providers.json');
+}
+
+/**
+ * providerId 合法性（防路径穿越 / JSON 注入 / shell 拼接）。
+ * 只允许 `[a-z0-9_-]{1,64}` —— 与本机文件名/日志/白名单键都无关但必须可预测。
+ */
+export function isValidProviderId(id: string): boolean {
+  return typeof id === 'string' && /^[a-z0-9_-]{1,64}$/.test(id);
+}
+
+/**
+ * 原子写 provider 配置文件（tmp + rename，保持权限）。
+ * ⚠️ 只在**确认文件存在且是合法 JSON** 时才写 —— 写坏的文件绝不能覆盖成"成功"。
+ */
+function writeProvidersFile(parsed: ProvidersFileStrict): void {
+  const file = mcpProvidersFile();
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+interface ProvidersFileStrict {
+  providers: Record<string, McpProviderConfig>;
+}
+
+/** 读原始配置（供增删改用）—— 文件坏了**如实抛**，不降级为空表假装成功。 */
+function readProvidersStrict(): ProvidersFileStrict {
+  const raw = fs.readFileSync(mcpProvidersFile(), 'utf8');
+  const parsed = JSON.parse(raw) as ProvidersFile;
+  if (!parsed || typeof parsed !== 'object') throw new Error('配置文件不是 JSON 对象');
+  if (!parsed.providers || typeof parsed.providers !== 'object') {
+    throw new Error('配置文件缺少 providers 对象（拒绝覆盖，避免误删用户配置）');
+  }
+  return { providers: parsed.providers as Record<string, McpProviderConfig> };
+}
+
+/**
+ * 安装 / 更新一个 provider（写本机配置，**不启动子进程**）。
+ *
+ * ⚠️ command/args/env 只来自调用方（用户在本机表单里填的），
+ *    ⛔ 绝不接受服务端下发的可执行字段 —— 那是调用方的责任，本函数只写盘。
+ * ⚠️ `toolAllowlist` 缺省 = `[]`（fail-closed：不勾选任何工具 ⇒ 服务端一个都调不到）。
+ */
+export function upsertProvider(providerId: string, config: McpProviderConfig): void {
+  if (!isValidProviderId(providerId)) throw new Error(`非法 providerId: ${providerId}`);
+  if (!config || typeof config.command !== 'string' || !config.command.trim()) {
+    throw new Error('command 不能为空');
+  }
+  const parsed = readProvidersStrict();
+  const clean: McpProviderConfig = {
+    command: config.command,
+    ...(Array.isArray(config.args) ? { args: config.args.filter((a) => typeof a === 'string') } : {}),
+    ...(config.env && typeof config.env === 'object' ? { env: { ...config.env } } : {}),
+    ...(typeof config.cwd === 'string' && config.cwd ? { cwd: config.cwd } : {}),
+    enabled: config.enabled !== false,
+    // ★ fail-closed：缺省 = 不放行任何工具；必须由用户显式勾选。
+    toolAllowlist: Array.isArray(config.toolAllowlist)
+      ? config.toolAllowlist.filter((t) => typeof t === 'string')
+      : [],
+  };
+  parsed.providers = { ...(parsed.providers || {}), [providerId]: clean };
+  writeProvidersFile(parsed);
+}
+
+/**
+ * 删除一个 provider（写本机配置）。
+ * ⚠️ 同时 kill 掉它的常驻子进程 —— 否则用户删了配置，进程还在后台活着。
+ * 子进程先停，再写盘（即便写盘失败也不会留下孤儿进程）。
+ */
+export function removeProvider(providerId: string): void {
+  if (!isValidProviderId(providerId)) throw new Error(`非法 providerId: ${providerId}`);
+  const parsed = readProvidersStrict();
+  if (!Object.prototype.hasOwnProperty.call(parsed.providers, providerId)) {
+    throw new Error(`本机未配置 provider: ${providerId}`);
+  }
+  // —— 先停子进程 ——
+  const rp = _running.get(providerId);
+  if (rp) {
+    _running.delete(providerId);
+    for (const p of rp.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error(`provider ${providerId} 已被卸载`));
+    }
+    rp.pending.clear();
+    try { rp.child.kill(); } catch (_) { /* ignore */ }
+  }
+  // —— 再写盘 ——
+  delete parsed.providers[providerId];
+  writeProvidersFile(parsed);
 }
 
 /**
