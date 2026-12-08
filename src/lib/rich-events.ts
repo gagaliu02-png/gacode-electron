@@ -7,7 +7,7 @@
  * ---------------------------------------------------------------------------
  *   1. **判别联合** (契约 §2 / L-4 / L-11 / 任务书 W-8)
  *      `RichEventBase` 从「`type: string` + 开放索引签名」收窄成
- *      **21 个活 type + 5 个 tool_done subtype + 9 个 reserved 死类型** 的判别联合。
+ *      **23 个活 type + 5 个 tool_done subtype + 9 个 reserved 死类型** 的判别联合。
  *      未知 `type` 在**编译期**就报错 (契约 §14.4 W7 断言)。
  *      ⚠️ 其中 3 个 (think / planify_start / planify_done) 按契约 L-2
  *        **只建模、不渲染** —— 归一层把它们当「未知事件」跳过 (见 L2_UNKNOWN_RICH_EVENT_TYPES)。
@@ -42,12 +42,18 @@ export type ToolDoneSubtype =
   | "doc_summary";
 
 /**
- * 22 个**活**的独立 `type`。
+ * 23 个**活**的独立 `type`。
  *
  * ⚠️ 契约 §2.1 那张表有 20 行, 但 `image` 有 3 个产出点、`result` 有 2 个
  *   ⇒ 去重后 §2.1 是 **17 个**; 再加 §2.2 补的 3 个 ⇒ **20 个**;
  *   再加**契约订正 21** 补的 `compaction` ⇒ **21 个**;
- *   再加**契约附录 订正 24** 补的 `client_tool_request` ⇒ **22 个**。
+ *   再加**契约附录 订正 24** 补的 `client_tool_request` ⇒ **22 个**;
+ *   再加 `todo_updated` (任务进度) ⇒ **23 个**。
+ *
+ * ⚠️ `todo_updated` (2026-12-08 · T-335-pc · 第 23 个活类型) 是**端侧先行**:
+ *   服务端 `gaclaw` 目前**没有** `todowrite` 工具、**不会**产出这个事件
+ *   (2026-12-08 在 `gaclaw/src` 全仓零命中) ⇒ 端侧先把**通路**打通并用 mock 验收,
+ *   等三端契约正式补订正 + 服务端接入后**无需再改类型层**。服务端一行代码都没动。
  *
  * ⚠️ 末尾 3 个 (think / planify_start / planify_done) 按契约 **L-2** 只建模、
  *   **不渲染** —— 归一层当「未知事件」跳过。
@@ -83,6 +89,8 @@ export type LiveRichEventType =
   | "compaction"
   // 订正 24 —— 端侧执行派单 (2026-11-12 新增 · 第 22 个活类型)
   | "client_tool_request"
+  // 任务进度 (2026-12-08 · T-335-pc 端侧先行 · 第 23 个活类型 · 服务端尚未接入)
+  | "todo_updated"
   // §2.2 —— 草案漏掉的 3 个活类型 (L-2: 必须按「未知事件」处理)
   | "think"
   | "planify_start"
@@ -377,6 +385,99 @@ export interface RichCompaction {
 }
 
 /**
+ * 任务进度 (2026-12-08 · T-335-pc · 第 23 个活类型 · **端侧先行**)。
+ *
+ * ## 语义（对齐 MiniMax Code 的 `todowrite` → `todo_updated`）
+ *
+ *   LLM 在长任务里维护一份**待办清单**：做完一项就把那项标 `completed`
+ *   ⇒ 端侧每次收到**整份**清单（全量覆盖，**不是**增量）⇒ 工作区面板的
+ *   「任务进度」tab 重绘 ⇒ 用户看到「做完一项划掉一项」。
+ *
+ * ## ⚠️ 服务端**还没接入**（以 2026-12-08 实际代码为准）
+ *
+ *   `gaclaw/src` 全仓**零命中** `todowrite` ⇒ 生产**不会**产出这个事件。
+ *   端侧先把类型 / 归一层 / store / 面板通路打通（可用 mock 驱动肉眼验收），
+ *   等三端契约补订正 + 服务端接入后**无需再改端侧类型层**。
+ *   ⛔ 本阶段**不碰**服务端、不加真实工具、不改后端协议。
+ *
+ * ## 字段
+ *
+ *   · 没有 `id` —— 任务清单不是工具调用，没有 tool_use_id（同 `compaction`）；
+ *   · `todos` **恒为数组**（归一层保证：缺失 / 非数组 ⇒ `[]`）—— 渲染层不必判空指针；
+ *   · 单项里认不出来的 `status` / `priority` 在归一层就被夹回合法值
+ *     （`pending` / `low`），端侧渲染层仍保留自己的兜底（双保险）。
+ */
+export interface RichTodoUpdated {
+  type: "todo_updated";
+  /** **整份**清单（全量覆盖语义，不是增量）。缺失 / 非数组 ⇒ `[]`。 */
+  todos: TodoItem[];
+  ts: number | null;
+}
+
+/** 待办项的状态。 */
+export type TodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
+
+/** 待办项的优先级。 */
+export type TodoPriority = "low" | "medium" | "high";
+
+/**
+ * 一条待办。
+ *
+ * ⚠️ 这个类型定义在**契约模型文件**里（而不是 `components/chat/panels/TaskProgressList.tsx`）
+ *   —— 因为 `RichTodoUpdated` 是它的一部分，而本文件是三端共用的模型（⛔ 不许
+ *   import 任何端侧组件 / React）。渲染组件反过来从这里取（单向依赖，无环）。
+ */
+export interface TodoItem {
+  content: string;
+  status: TodoStatus;
+  priority: TodoPriority;
+}
+
+/** 四种合法状态（归一层按它夹非法值）。 */
+export const TODO_STATUSES: readonly TodoStatus[] = [
+  "pending",
+  "in_progress",
+  "completed",
+  "cancelled",
+];
+
+/** 三种合法优先级（归一层按它夹非法值）。 */
+export const TODO_PRIORITIES: readonly TodoPriority[] = ["low", "medium", "high"];
+
+const TODO_STATUS_SET = new Set<string>(TODO_STATUSES);
+const TODO_PRIORITY_SET = new Set<string>(TODO_PRIORITIES);
+
+/**
+ * 把一次 `todo_updated` 的**原始载荷**归一成 `TodoItem[]`。
+ *
+ * 容错（与契约 L-9「单条坏不牵连全批」同口径，但这里坏的是**一项**）：
+ *   - 非数组 / 缺失 ⇒ `[]`（渲染层因此永远拿到数组）；
+ *   - 单项不是对象 / 没有非空 `content` ⇒ **丢掉这一项**（没有正文的待办没法显示）；
+ *   - `status` / `priority` 认不出来 ⇒ 夹回 `pending` / `low`（⛔ 不许让 UI 拿到
+ *     undefined —— 这是 `TaskProgressList` 里那套兜底的**上游**保险）。
+ */
+export function normalizeTodoItems(raw: unknown): TodoItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TodoItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const content = typeof rec.content === "string" ? rec.content : "";
+    if (!content.trim()) continue;
+    const status =
+      typeof rec.status === "string" && TODO_STATUS_SET.has(rec.status)
+        ? (rec.status as TodoStatus)
+        : "pending";
+    const priority =
+      typeof rec.priority === "string" && TODO_PRIORITY_SET.has(rec.priority)
+        ? (rec.priority as TodoPriority)
+        : "low";
+    out.push({ content, status, priority });
+  }
+  return out;
+}
+
+/**
  * compaction 的一行提示文案 —— **三端同款** (契约**订正 21**)。
  *
  * ⛔ 各端**不许**各写一份 (同语义 ⇒ 同文案)。
@@ -521,6 +622,7 @@ export type RichEventBase =
   | RichReport
   | RichCompaction
   | RichClientToolRequest
+  | RichTodoUpdated
   | RichThink
   | RichPlanifyStart
   | RichPlanifyDone
@@ -562,7 +664,7 @@ export interface ChatPhase {
 // 类型名单 (运行时判据)
 // =========================================================================
 
-/** 22 个活 type 的集合. */
+/** 23 个活 type 的集合. */
 export const LIVE_RICH_EVENT_TYPES: readonly LiveRichEventType[] = [
   "tool_start",
   "tool_done",
@@ -583,6 +685,7 @@ export const LIVE_RICH_EVENT_TYPES: readonly LiveRichEventType[] = [
   "report",
   "compaction",
   "client_tool_request",
+  "todo_updated",
   "think",
   "planify_start",
   "planify_done",
@@ -748,6 +851,9 @@ const FIELD_SPECS: Record<LiveRichEventType, readonly string[]> = {
     "session_id",
   ],
   think: ["id", "corr", "reasoning", "ts"],
+  // ⚠️ `todo_updated` 也没有 `id`（同 compaction）—— 任务清单不是工具调用。
+  //   `todos` 在 `normalizeRichEvent` 里单独归一成 `TodoItem[]`（见那个函数）。
+  todo_updated: ["todos", "ts"],
   planify_start: ["id", "corr", "task", "maxSteps", "ts"],
   planify_done: ["id", "corr", "steps", "ts"],
 };
@@ -819,6 +925,13 @@ export function normalizeRichEvent(raw: unknown): RichEventNormalizeResult {
   if (liveType === "tool_done") {
     const sub = out.subtype;
     out.subtype = typeof sub === "string" && SUBTYPE_SET.has(sub) ? sub : null;
+  }
+  // ★ `todo_updated` 的 `todos` 收窄成 `TodoItem[]`（缺失 / 非数组 ⇒ `[]`）
+  //   —— 渲染层因此**永远**拿到数组，不需要判 null（但组件自己仍留着兜底，双保险）。
+  //   ⚠️ 这一项**不需要** L-8 的 null 补洞：`[]` 才是「没有待办」的正确表达，
+  //     null 会让 `TaskProgressList` 的 `!todos` 分支和 `todos.length` 两套判据并存。
+  if (liveType === "todo_updated") {
+    out.todos = normalizeTodoItems(obj.todos);
   }
   // ★ 审批事件的 `pending_id` 有两个别名 (契约 §11.3 W7 / 任务书 W-11):
   //   snake `pending_id` 与 camel `pendingId` 都要认 —— 生产 gaclaw 发的是

@@ -339,6 +339,10 @@ import { SidebarPanel } from "../components/chat/panels/SidebarPanel";
 // ★ [T-335-pc · 回归修复 2026-12-08] 根节点要给「开着的面板」让出右侧宽度
 //   ⇒ 这里需要读面板账本（第一阶段那句「本文件不需要为此加任何 hook」已作废）。
 import { useSessionPanels } from "../lib/use-session-panels";
+// ★ [T-335-pc · 第三阶段 2026-12-08] **任务进度**（`todo_updated` 富事件）落账 ——
+//   按 session 隔离，工作区面板的「任务进度」tab 订阅它。
+//   ⚠️ 服务端 `gaclaw` 暂时不产出这个事件（没有 `todowrite` 工具）⇒ 平时不会有写入。
+import { setTodos as setSessionTodos } from "../lib/session-todo-store";
 // ★ [T-040 · 2026-11-18] **消息的客户端身份**（ULID）—— 随请求发给服务端 ⇒ 服务端幂等去重.
 import { generateClientMsgId } from "../lib/client-msg-id";
 import type { CallTreeNode } from "../components/chat/CallTreeCard";
@@ -2830,6 +2834,25 @@ export function ChatDetail() {
           // ★ 只收**那一条** (契约 L-32a / L-32b / 任务书 P-12) —— 兄弟 pending
           //   必须并存。认不出是哪一条 ⇒ 不删 (宁多留一张卡, 不可错删兄弟)。
           if (ev.pending_id) removePendingApproval(ev.pending_id);
+          return;
+        }
+        // ★ [T-335-pc · 第三阶段 · 2026-12-08] **任务进度** (`todo_updated`) ⇒
+        //   session 级 todo 账本 ⇒ 工作区面板「任务进度」tab。
+        //
+        //   为什么在这里（而不是某个更早/更晚的层）：
+        //     · 这里已经是**三条流路的汇合点** —— 发起流 (`onTurnChunk`) / 只读接入
+        //       (`entry.onFrame`) / 常驻订阅 (`handleStreamChunkRef`) **全部**走到
+        //       `handleStreamChunk` ⇒ 只挂一处就三路通吃（契约 L-57 同款口径）；
+        //     · 事件已经过归一层（`normalizeChatChunk`）⇒ `ev.todos` 必是
+        //       `TodoItem[]`（归一里的 `normalizeTodoItems` 兜过底）。
+        //
+        //   ⛔ **不进 `richEvents` / `phases`** ⇒ 直接 return：
+        //     它是**状态**不是**一条消息**（同 approval_* 的口径）。放进去的话
+        //     ① 每条气泡都会挂一张「todo_updated · {...}」原始 JSON 卡
+        //       (`RichEventBubble` 的 default 分支)；
+        //     ② 状态会跟着消息滚动，而它属于**会话**（面板关着重开也要在）。
+        if (type === "todo_updated") {
+          setSessionTodos(chatId, ev.todos);
           return;
         }
         ensureRow();

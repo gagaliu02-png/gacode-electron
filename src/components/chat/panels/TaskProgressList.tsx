@@ -1,25 +1,25 @@
 /**
- * components/chat/panels/TaskProgressList.tsx —— **任务进度（只读）**（T-335-pc · 第一阶段）
+ * components/chat/panels/TaskProgressList.tsx —— **任务进度（只读）**（T-335-pc）
  *
- * ## 这一阶段做什么 / 不做什么
+ * ## 数据从哪来（第三阶段 · 2026-12-08 已接通路）
  *
- * ✅ 只做「能渲染 `todos: {content, status, priority}[]` 的只读列表」，四种状态
- *    （pending / in_progress / completed / cancelled）各有自己的视觉。
- * ❌ **不接数据**：不调后端、不加 IPC、不发明工具协议 —— MiniMax 那套是
- *    `todowrite` 工具 + `todo_updated` SystemEvent + 刷新时从历史恢复，
- *    这些留到后续阶段（届时本组件的 `todos` prop 由面板容器从 session 事件里喂）。
+ * `todos` 由面板容器（`WorkspacePanel`）从 **`lib/session-todo-store.ts`** 喂
+ * ⇒ store 由流式消费层的 `todo_updated` 富事件驱动（`ChatDetail.handleStreamChunk`）。
+ * ⚠️ 服务端 `gaclaw` **暂时还不产出**这个事件（没有 `todowrite` 工具）
+ *   ⇒ 正常情况下 `todos` 仍是空数组，本组件显示空态。
+ *   ⚠️ **空数组是当前常态**，空态必须能看，不能白屏。
  *
- * ⚠️ `todos` 为空数组是**第一阶段的常态**（数据源还没接）⇒ 空态必须能看，不能白屏。
+ * ## 类型从哪来
+ *
+ * `TodoItem` / `TodoStatus` / `TodoPriority` 的**唯一定义**在 `lib/rich-events.ts`
+ * （`RichTodoUpdated` 是契约模型的一部分，那边不能反过来 import 组件）。
+ * 本文件只 **re-export** 一次，保持既有 import 路径不变（`./TaskProgressList`
+ * 仍能拿到 `TodoItem`）⇒ 没有循环依赖：`rich-events.ts` ← 本文件（单向）。
  */
 
-export type TodoStatus = "pending" | "in_progress" | "completed" | "cancelled";
-export type TodoPriority = "low" | "medium" | "high";
+import type { TodoItem } from "../../../lib/rich-events";
 
-export interface TodoItem {
-  content: string;
-  status: TodoStatus;
-  priority: TodoPriority;
-}
+export type { TodoItem, TodoPriority, TodoStatus } from "../../../lib/rich-events";
 
 interface StatusMeta {
   label: string;
@@ -73,7 +73,7 @@ export function TaskProgressList({ todos }: TaskProgressListProps) {
       >
         <p className="text-sm text-fg-muted">暂无任务进度</p>
         <p className="mt-1 text-xs text-fg-subtle">
-          任务进度数据尚未接入（第一阶段占位）
+          本会话还没有任务清单（模型开始拆任务后会显示在这里）
         </p>
       </div>
     );

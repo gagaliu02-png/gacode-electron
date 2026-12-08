@@ -1,6 +1,6 @@
 // [2026-11-12 · P1] `client_tool_request` (端侧执行派单) 事件的端侧契约 —— PC 侧
 //
-// 背景 (契约附录 **订正 24** · 第 22 个活类型):
+// 背景 (契约附录 **订正 24** · 第 23 个活类型):
 //   gaclaw 判定模型要调 `pc_*` 工具时, 下发一条 `client_tool_request` 富事件
 //   ⇒ 走既有的 `events[]` 帧 ⇒ 统一 API 把它扇出到**设备通道** (订正 25)
 //   ⇒ 由**用户自己的电脑**执行, 结果按 `pending_id` 回传 (D3)。
@@ -10,7 +10,7 @@
 //     · GC-P1-3  一批里夹一条 ⇒ 同批其余事件**照常**归一 (老端降级安全)
 //     · L-24a    裁决身份 = `pending_id`, **绝不**回退到 `id`
 //     · GC-P1-1  渲染层必须有 `client_tool_request` 分支 (事件到了要看得见)
-//     · 三端同款  PC 与 web 的 `src/lib/rich-events.ts` md5 逐字节相同
+//     · web 端已废弃 (2026-12-08), 不再维护跨仓一致性
 //
 //   ⚠️ P1 阶段 PC 端**只渲染、不执行** —— 执行器 / 闸门在 P3 / P4。
 //
@@ -19,7 +19,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -38,19 +37,13 @@ import {
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const REPO = join(HERE, "..");
 const repoSrc = (p) => readFileSync(join(REPO, p), "utf8");
-const md5 = (p) => createHash("md5").update(readFileSync(p)).digest("hex");
-
-// 对端仓 (web) —— 临时 worktree 里用 RC_PEER_REPO 指定 (跟 GC-G3-12 同一套路)
-const PEER_REPO = process.env.RC_PEER_REPO
-  ? process.env.RC_PEER_REPO
-  : join(REPO, "..", "gacode-web");
 
 // ===========================================================================
 // GC-P1-1 · 归一层
 // ===========================================================================
 
-test("GC-P1-1 client_tool_request 在**活**类型名单里 (第 22 个)", () => {
-  assert.equal(LIVE_RICH_EVENT_TYPES.length, 22, "活类型名单必须是 22 个");
+test("GC-P1-1 client_tool_request 在**活**类型名单里 (共 23 个)", () => {
+  assert.equal(LIVE_RICH_EVENT_TYPES.length, 23, "活类型名单必须是 23 个");
   assert.ok(
     LIVE_RICH_EVENT_TYPES.includes("client_tool_request"),
     "活类型名单少了 client_tool_request",
@@ -145,8 +138,11 @@ test("GC-P1-1 PC 的渲染层必须有 client_tool_request 分支", () => {
   );
 });
 
+// web 端已废弃 (2026-12-08), 不再维护跨仓一致性
+// (PC 与 web 的 rich-events.ts 不再要求逐字节相同)
+
 // ===========================================================================
-// 文案 (三端同款)
+// 文案
 // ===========================================================================
 
 test("参数摘要只取**关键参数**, 不倒整坨 args", () => {
@@ -186,15 +182,3 @@ test("摘要超长 ⇒ 截断 (不许把卡片撑爆)", () => {
   assert.ok(s.endsWith("…"));
 });
 
-// ===========================================================================
-// 三端同款 —— PC 与 web 的模型文件逐字节相同
-// ===========================================================================
-
-test("PC 与 web 的 src/lib/rich-events.ts 逐字节相同 (三端同款 ⇒ 只写一份)", () => {
-  const peer = join(PEER_REPO, "src", "lib", "rich-events.ts");
-  assert.equal(
-    md5(join(REPO, "src", "lib", "rich-events.ts")),
-    md5(peer),
-    `PC 与 web 的 rich-events.ts 不一致 (对端仓: ${peer})`,
-  );
-});
