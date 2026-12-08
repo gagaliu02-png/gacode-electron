@@ -915,8 +915,18 @@ function registerBrowserTabIpc(): void {
     //   ⛔ [T-340-pc 已实测] 这里**不再**强制激活 / 置顶 / 抢焦点。
     //      2026-12-08 真机探针：把 view 停泊到 x=-1100（用户看不见）后，
     //      `capturePage()` 照样出图（900×600 矩形 ⇒ 1800×1200 物理像素）。
-    //      没有 `<webview>` guest 的那条 Electron 限制（我们用的是 `BrowserView`）。
-    //      ⇒ 之前那套"强制激活"唯一的效果是把用户窗口顶到前台，对截图毫无帮助。
+    // ★ [T-343-pc · 2026-12-08] **0×0 时才拉前台**（T-340 结论的边界修正）。
+    //
+    //   ## 两个场景必须分开（T-340 实测只覆盖了前者，外推到后者才出了这个 bug）
+    //     · 窗口**在前台**、tab 停泊（x=-1100）⇒ `capturePage()` 正常出 1800×1200
+    //       ⇒ 这时抢焦点是**多余**的（T-340 结论，仍然成立）
+    //     · 窗口**最小化 / 不在前台** ⇒ 渲染层不上报矩形 ⇒ `capturePage()` 拿到 0×0
+    //       ⇒ 这时不拉窗口就永远截不到（用户实测：手动拉前台才恢复）
+    //
+    //   ## 做法
+    //   先照常截；**只有拿到 0×0** 才 `bringToFront()`（restore + show + focus）
+    //   等渲染层重新上报矩形，再重试。⇒ 正常停泊场景**不打扰用户**，
+    //   最小化场景**自动恢复**，无需用户手动干预。
     capture: async (tabId) => {
       const entry = browserPool.get(tabId);
       if (!entry || entry.view.webContents.isDestroyed()) {
@@ -925,15 +935,47 @@ function registerBrowserTabIpc(): void {
       const wc = entry.view.webContents;
       let img = await wc.capturePage();
       let size = img.getSize();
+
       if (!size.width || !size.height) {
-        // 尺寸为 0 的真正原因是**渲染层还没上报矩形 / 矩形还没落位**（不是"不可见"），
-        // 等一帧让 setBounds 生效后再试一次。
+        // ① 先等一帧（矩形刚落位的常见情形）
         await new Promise((r) => setTimeout(r, 120));
         img = await wc.capturePage();
         size = img.getSize();
       }
+
       if (!size.width || !size.height) {
-        // 两次都空 ⇒ 如实回空图（端侧据此报错，不假装截到了）
+        // ② 仍 0×0 ⇒ 窗口很可能最小化 / 不在前台 ⇒ 拉前台让渲染层恢复上报。
+        //    ⚠️ 这是 T-340 删掉的那套逻辑的**精确边界版**：不再无条件抢焦点，
+        //       只在截图真的失败时才救一次。
+        let brought = false;
+        try {
+          if (!mainWindow || mainWindow.isDestroyed()) {
+            brought = false;
+          } else {
+            // ⚠️ 不能直接调 `browserTabPool.bringToFront()` —— 那个对象正在
+            //    `setBrowserTabPool({...})` 里定义，自引用会拿到未初始化的变量。
+            //    ⇒ 复制 bringToFront 的实现（restore + show + focus）。
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            mainWindow.show();
+            mainWindow.focus();
+            // 同 bringToFront：重放各 scope 矩形，让 BrowserView 立刻恢复落位
+            if (!mainWindow.isDestroyed()) relayoutBrowserTabs(mainWindow);
+            brought = true;
+          }
+        } catch (e) {
+          console.warn('[capture] bringToFront failed:', (e as Error).message);
+        }
+        console.log(`[gacode-electron] capture 0×0 → bringToFront=${brought}, tab=${tabId}`);
+        if (brought) {
+          // 给渲染层时间重新上报矩形（ResizeObserver → reportBrowserRect → setBounds）
+          await new Promise((r) => setTimeout(r, 300));
+          img = await wc.capturePage();
+          size = img.getSize();
+        }
+      }
+
+      if (!size.width || !size.height) {
+        // 三次都空 ⇒ 如实回空图（端侧据此报可操作错误，不假装截到了）
         return { png: Buffer.alloc(0), width: 0, height: 0 };
       }
       return { png: img.toPNG(), width: size.width, height: size.height };
@@ -948,12 +990,18 @@ function registerBrowserTabIpc(): void {
     // ★ [T-340-pc] 可选 `scope`（agent 的兜底选 tab 要按自己 scope 读，否则串台）
     activeTabId: (scope?: string) => browserPool.getActiveTabId(scope),
     // ★ [T-060] 浏览器截图/操作前：把最小化的 Gacode 主窗口拉到前台
+    // ★ [T-343-pc · 2026-12-08] 补 `relayoutBrowserTabs()`：
+    //   用户实测 `front` 之后 shot 仍是 0×0，根因是**只恢复窗口、没让 BrowserView 重新落位**
+    //   （渲染层在最小化期间不上报矩形，池里 contentRect 可能是 null/旧值）。
+    //   这里主动按各 scope 已上报的矩形重放一次 setBounds，让 BrowserView 恢复可视。
     bringToFront: () => {
       if (!mainWindow || mainWindow.isDestroyed()) return false;
       try {
         if (mainWindow.isMinimized()) mainWindow.restore();
         mainWindow.show();
         mainWindow.focus();
+        // 窗口恢复后重放矩形（不依赖渲染层再发一次 reportBrowserRect）
+        relayoutBrowserTabs(mainWindow);
         return true;
       } catch { return false; }
     },

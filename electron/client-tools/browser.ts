@@ -3138,12 +3138,14 @@ export async function pcBrowserShot(
     const imageW = Number(shot?.width) || 0;
     const imageH = Number(shot?.height) || 0;
     if (!shot?.png?.length || !imageW || !imageH) {
-      // ⛔ 两次都空 ⇒ 真的截不到（如实报错，不假装截到了）
-      // ⚠️ [T-340-pc] 措辞不再说「不可见」—— 实测停泊（用户看不见）也能截到；
-      //    真正常见原因是渲染层还没上报矩形 / 矩形尺寸为 0 ⇒ 重试一次通常就好。
+      // ★ [T-343-pc · 2026-12-08] 三次都空（含自动 bringToFront 重试）⇒ 如实报错。
+      //   ⚠️ 旧文案建议「用 pc_browser_focus 重试」是**错的** —— focus 只 dock + 置顶
+      //      BrowserView，不 restore/show 最小化的主窗口，救不了 0×0（用户实测确认）。
       return {
         status: 'error',
-        error: '截不到图：这个标签页的渲染区尺寸为 0（矩形还没上报 / 页面还没落位）。稍后重试；仍失败的话用 pc_browser_focus 让渲染层重新报一次矩形再试。',
+        error: '截不到图：这个标签页的渲染区尺寸持续为 0。主进程已自动尝试把 Gacode 窗口拉到前台仍失败。'
+          + '请检查窗口是否被最小化 / 隐藏，或手动把 Gacode 窗口拉到前台后重试；'
+          + 'pc_browser_focus 不解决此问题（它只切 tab，不恢复窗口）。',
       };
     }
 
