@@ -56,8 +56,29 @@ export interface BrowserTabEntry {
   origin?: 'agent' | 'renderer';
   /** ★ [2026-11-17 · T-027-d0ck] 发起这个 tab 的会话 ⇒ 解决跨会话串台。 */
   sessionId?: string | null;
+  /**
+   * ★ [T-339] 所属作用域（`session:<chatId>` / `drawer`）。
+   *
+   * ⚠️ 缺省（`undefined`）⇒ 视为**通配**（老假池 / 单测注入的条目没有这个字段）
+   *    ⇒ 保持 T-339 之前的复用行为；主进程真实条目一定会带上 scope。
+   */
+  scope?: string;
   /** 最近一次使用时间（兜底选 tab 时的次级依据）。 */
   lastUsedAt?: number;
+}
+
+/** ★ [T-339] 默认 scope —— `/browser` 抽屉（不传 scope 时的落点）。 */
+export const DEFAULT_BROWSER_SCOPE = 'drawer';
+
+/**
+ * ★ [T-339] 从端侧上下文算出该用哪个 scope。
+ *
+ * - 有 `sessionId` ⇒ `session:<id>`（侧边栏面板，每个会话独立）；
+ * - 没有 ⇒ `'drawer'`（`/browser` 抽屉，行为跟 T-339 之前一致）。
+ */
+export function browserScopeFor(ctx?: BrowserToolContext | null): string {
+  const sid = ctx?.sessionId;
+  return sid ? `session:${sid}` : DEFAULT_BROWSER_SCOPE;
 }
 
 export interface BrowserTabPool {
@@ -66,10 +87,11 @@ export interface BrowserTabPool {
    *
    * ★ [2026-11-17 · T-027-d0ck] `opts.origin` / `opts.sessionId` 用来把
    *   **agent 开的 tab** 标上归属 ⇒ 别的会话不会误读。
+   * ★ [T-339] `opts.scope` 决定这个 tab 落在哪个作用域（默认 `'drawer'`）。
    */
   open(
     url: string,
-    opts?: { origin?: 'agent' | 'renderer'; sessionId?: string | null },
+    opts?: { origin?: 'agent' | 'renderer'; sessionId?: string | null; scope?: string },
   ): Promise<{ tabId: string; title: string }>;
   /** 列出当前活着的 tab（按 url 找复用目标）。 */
   entries(): Iterable<[string, BrowserTabEntry]>;
@@ -82,7 +104,10 @@ export interface BrowserTabPool {
   focus?(tabId: string): boolean;
   /**
    * ★ [2026-11-17 · T-027-d0ck] agent **写操作**前调用（停靠 + 置顶 + 聚焦）。
-   *   ⛔ trusted 输入必须先聚焦，否则事件发给后台 view ⇒ 点不中。
+   *
+   * ⛔ [T-340-pc 已实测] **端侧工具不再调用它**：停泊（负坐标 = 用户看不见）状态下
+   *    `sendInputEvent` / `capturePage()` 都正常工作 ⇒ 写前抢焦点唯一效果是
+   *    把用户的窗口顶到前台。保留成员只为兼容老实现。
    */
   activate?(tabId: string): boolean;
   /**
@@ -95,12 +120,17 @@ export interface BrowserTabPool {
    *
    * ⚠️ 返回的 `width/height` 是**物理像素**（= CSS px × devicePixelRatio）
    *    ⇒ 换算 viewport 坐标要除以 `scale`。
-   * ⚠️ 视图不可见（被停泊 / 用户不在浏览器页）⇒ 抓到的是**空图**
-   *    ⇒ 端侧据此如实报错，不假装截到了。
+   * ⚠️ [T-340-pc 已实测] **被停泊（负坐标）不影响截图** —— `capturePage()` 照样出图。
+   *    只有矩形还没上报 / 尺寸为 0 时才会返回空图 ⇒ 端侧据此如实报错，不假装截到了。
    */
   capture?(tabId: string): Promise<{ png: Buffer; width: number; height: number }>;
-  /** ★ [2026-11-17 · T-027-d0ck] 当前 active 的 tab（渲染层切 tab 时更新）。 */
-  activeTabId?(): string | null;
+  /**
+   * ★ [2026-11-17 · T-027-d0ck] 当前 active 的 tab（渲染层切 tab 时更新）。
+   *
+   * ★ [T-340-pc] 可选 `scope`（不传 ⇒ `'drawer'`）—— active 按 scope 分表
+   *   ⇒ 端侧选 tab 时必须读**自己会话那个 scope**，否则跨会话串台。
+   */
+  activeTabId?(scope?: string): string | null;
   /** ★ [T-060] 把 Gacode 主窗口从最小化拉到前台（截图/操作前）。 */
   bringToFront?(): boolean;
   /** ★ [T-060] 把 Gacode 主窗口最小化（工具用完后的收尾）。 */
@@ -162,6 +192,22 @@ export function hasBrowserTabPool(): boolean {
   return pool !== null;
 }
 
+/**
+ * ★ [T-340-pc] 读**本次调用所属 scope** 的 active tab。
+ *
+ * 池里的 active 已按 scope 分表 ⇒ 必须传自己那个 scope 去读；
+ * 不传会落到 `'drawer'` ⇒ A 会话把抽屉里的 tab 当成"当前页"去操作（串台）。
+ *
+ * ⚠️ 读失败一律当没有（不抛 —— 选 tab 的兜底链还有本会话 / 最近创建两级）。
+ */
+function activeTabIdInScope(ctx?: BrowserToolContext): string | null {
+  try {
+    return pool?.activeTabId?.(browserScopeFor(ctx)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 // ===========================================================================
 // 纯逻辑：URL 校验（可单测，不依赖 electron）
 // ===========================================================================
@@ -209,11 +255,16 @@ export function findLiveTabId(
 /**
  * ★ [2026-11-17 · T-027-d0ck] 挑一个**可以复用**的同 url tab。
  *
- * 优先级（避免跨会话串台）：
+ * ★ [T-339] **先按 scope 过滤，再按归属排优先级**：
+ *   - 条目没带 `scope`（老池 / 单测假条目）⇒ 视为通配（保持旧行为）；
+ *   - 条目带了 `scope` 但跟本次的不同 ⇒ **一律不复用**（`session:S1` 不复用抽屉的，
+ *     抽屉也不复用任何 session 的 —— 这正是 T-339 要消灭的串台）。
+ *
+ * 同 scope 内的优先级：
  * 1. **本会话**开的 tab（`origin:'agent'` 且 `sessionId` 相同）—— 最贴切；
  * 2. **用户自己**的 tab（`origin:'renderer'`）—— 共用池的本意：用户开着的那页，
  *    agent 直接用（PM 拍板"共用、可接管"）；
- * 3. 其它会话开的 tab —— 兜底（共享池的现实：同一页没必要开第二个）。
+ * 3. 同 scope 里别的会话开的 tab —— 兜底（同一页没必要开第二个）。
  */
 export function findReusableTabId(
   entries: Iterable<[string, BrowserTabEntry]> | null,
@@ -221,6 +272,7 @@ export function findReusableTabId(
   ctx?: BrowserToolContext,
 ): string | null {
   if (!entries) return null;
+  const wantScope = browserScopeFor(ctx);
   const sameSession: string[] = [];
   const userOwned: string[] = [];
   const others: string[] = [];
@@ -228,6 +280,8 @@ export function findReusableTabId(
     if (entry.url !== url) continue;
     // tab 被关掉 ⇒ webContents 已销毁 ⇒ 不算活 tab（让 open 自己重建）。
     if (!entry.view || entry.view.webContents.isDestroyed()) continue;
+    // ★ [T-339] 跨 scope 一律不复用（`scope === undefined` ⇒ 老池，当通配）。
+    if (entry.scope !== undefined && entry.scope !== wantScope) continue;
     if (entry.origin === 'renderer') {
       userOwned.push(tabId);
     } else if (ctx?.sessionId && entry.sessionId === ctx.sessionId) {
@@ -279,9 +333,13 @@ export async function pcBrowserOpen(
     if (reused) {
       let title = '';
       try { title = pool.titleOf?.(reused) || ''; } catch { /* tab 刚好销毁 ⇒ 空标题 */ }
-      // ★ [2026-11-17 · T-027-d0ck] 复用也要让**用户看得见** ——
-      //   以前复用后直接 return，用户毫无感知（tab 在后台，不在眼前）。
-      try { pool.focus?.(reused); } catch { /* 聚焦失败不影响复用结果 */ }
+      // ⛔ [T-340-pc · 2026-12-08] 删除 `pool.focus(reused)`。
+      //   旧注释（T-027）说「复用也要让用户看得见，否则用户毫无感知」—— 现在这个目的
+      //   由**另一条路**达成了：主进程发 `gacode:browser-tab-opened` ⇒ AppShell 收到后
+      //   就地打开该 session 的侧边栏 browser 面板。**不需要再抢焦点**。
+      //   而 `focus()` 会 `setTopBrowserView + webContents.focus()` ⇒ 当 agent 在
+      //   **用户没盯着**的那个 session 里复用一个 tab 时，会把用户的窗口硬生生顶到前台
+      //   （正是 T-340 要消灭的现象）。实测已证明：抢焦点对后续输入/截图**毫无帮助**。
       return {
         status: 'ok',
         exitCode: 0,
@@ -293,6 +351,8 @@ export async function pcBrowserOpen(
     const opened = await pool.open(url, {
       origin: 'agent',
       sessionId: ctx?.sessionId ?? null,
+      // ★ [T-339] 落在**本会话**的 scope 里（侧边栏面板）；没有会话 ⇒ 抽屉。
+      scope: browserScopeFor(ctx),
     });
     return {
       status: 'ok',
@@ -713,7 +773,7 @@ export async function pcBrowserSnapshot(
   const tabId = resolveLiveTab(pool.entries(), {
     tabId: typeof args.tabId === 'string' ? args.tabId : null,
     url: typeof args.url === 'string' ? args.url : null,
-  }, { sessionId: ctx?.sessionId ?? null, activeTabId: pool.activeTabId?.() ?? null });
+  }, { sessionId: ctx?.sessionId ?? null, activeTabId: activeTabIdInScope(ctx) });
   if (!tabId) {
     return {
       status: 'error',
@@ -825,11 +885,13 @@ export async function pcBrowserBack(
   const tabId = resolveLiveTab(pool.entries(), {
     tabId: typeof args.tabId === 'string' ? args.tabId : null,
     url: typeof args.url === 'string' ? args.url : null,
-  }, { sessionId: ctx?.sessionId ?? null, activeTabId: pool.activeTabId?.() ?? null });
+  }, { sessionId: ctx?.sessionId ?? null, activeTabId: activeTabIdInScope(ctx) });
   if (!tabId) {
     return { status: 'error', error: '没有可回退的浏览器页面（tab 可能已被关掉）—— 请先 pc_browser_open 打开一个页面' };
   }
-  try { pool.activate?.(tabId); } catch { /* ignore */ }
+  // ⛔ [T-340-pc 已实测] 删除写前 activate：停泊（负坐标 = 用户看不见）状态下
+  //    `sendInputEvent` 照样能打中页面（探针验证 keys=["b"]），CDP 键盘同样可用（["a"]）。
+  //    旧注释「必须顶层可见才点得中」是**错的** —— 那套 activate 唯一效果是抢用户焦点。
   try {
     const info = await pool.evalInTab(tabId, BACK_SCRIPT) as { url?: string; title?: string };
     return {
@@ -861,7 +923,7 @@ export async function pcBrowserAct(
   const tabId = resolveLiveTab(pool.entries(), {
     tabId: typeof args.tabId === 'string' ? args.tabId : null,
     url: typeof args.url === 'string' ? args.url : null,
-  }, { sessionId: ctx?.sessionId ?? null, activeTabId: pool.activeTabId?.() ?? null });
+  }, { sessionId: ctx?.sessionId ?? null, activeTabId: activeTabIdInScope(ctx) });
   if (!tabId) {
     return {
       status: 'error',
@@ -869,10 +931,9 @@ export async function pcBrowserAct(
     };
   }
 
-  // ★ [2026-11-17 · T-027-d0ck] 写操作前**激活**那个 tab ——
-  //   trusted 输入（sendInputEvent）必须发给**顶层可见**的 view，
-  //   否则事件打到后台 view ⇒ 点不中。
-  try { pool.activate?.(tabId); } catch { /* 激活失败不致命 ⇒ 继续注入 */ }
+  // ⛔ [T-340-pc 已实测] 删除写前 activate：停泊（负坐标 = 用户看不见）状态下
+  //    `sendInputEvent` 照样能打中页面（探针验证 keys=["b"]），CDP 键盘同样可用（["a"]）。
+  //    旧注释「必须顶层可见才点得中」是**错的** —— 那套 activate 唯一效果是抢用户焦点。
 
   // M2 + [2026-11-17] press：click / type 之外再加**白名单按键**（Escape 关弹窗 / PageDown 翻页）。
   //   ⚠️ 只放行下表的键 —— 模型不能借 press 发任意组合键（地址栏 / 系统热键 / 刷新都不给）。
@@ -1204,7 +1265,7 @@ export async function pcBrowserClose(
   const tabId = resolveLiveTab(pool.entries(), {
     tabId: wantedTabId,
     url: wantedUrl,
-  }, { sessionId: ctx?.sessionId ?? null, activeTabId: pool.activeTabId?.() ?? null });
+  }, { sessionId: ctx?.sessionId ?? null, activeTabId: activeTabIdInScope(ctx) });
   if (!tabId) {
     return {
       status: 'error',
@@ -1251,7 +1312,7 @@ export async function pcBrowserFocus(
   const tabId = resolveLiveTab(pool.entries(), {
     tabId: typeof args.tabId === 'string' ? args.tabId : null,
     url: typeof args.url === 'string' ? args.url : null,
-  }, { sessionId: ctx?.sessionId ?? null, activeTabId: pool.activeTabId?.() ?? null });
+  }, { sessionId: ctx?.sessionId ?? null, activeTabId: activeTabIdInScope(ctx) });
   if (!tabId) {
     return {
       status: 'error',
@@ -1355,7 +1416,7 @@ export async function pcBrowserShot(
   const tabId = resolveLiveTab(pool.entries(), {
     tabId: typeof args.tabId === 'string' ? args.tabId : null,
     url: typeof args.url === 'string' ? args.url : null,
-  }, { sessionId: ctx?.sessionId ?? null, activeTabId: pool.activeTabId?.() ?? null });
+  }, { sessionId: ctx?.sessionId ?? null, activeTabId: activeTabIdInScope(ctx) });
   if (!tabId) {
     return {
       status: 'error',
@@ -1373,20 +1434,17 @@ export async function pcBrowserShot(
     const sx = Number(info?.sx) || 0;
     const sy = Number(info?.sy) || 0;
 
-    // ★ [T-054] 截图前先主动 focus（不依赖用户先在 UI 上切到那个 tab）——
-    //   Cody 实测：pc_browser_focus 返回成功，但紧接着 pc_browser_shot 仍报
-    //   「标签页不可见」⇒ 根因是 capturePage() 对未真正绘制的 BrowserView
-    //   返回空图；这里靠 activate + 主进程 capture 内部的等帧/重试来兜住。
-    try {
-      const activated = pool.activate?.(tabId);
-      if (activated !== true) pool.focus?.(tabId);
-    } catch { /* ignore */ }
+    // ⛔ [T-340-pc 已实测] 删掉截图前的 activate / focus：
+    //    停泊（负坐标 = 用户看不见）状态下 `capturePage()` 照样出图
+    //    （真机探针：900×600 矩形 ⇒ 1800×1200 物理像素）。
+    //    旧注释「capturePage() 对未真正绘制的 BrowserView 返回空图」是**错的** ——
+    //    真正返回 0×0 的原因是矩形还没上报/尺寸为 0，主进程 capture 内部会等一帧重试。
+    //    ⇒ 那套 activate + focus 唯一效果是把用户的窗口顶到前台。
 
     // ② 截**视口**（capturePage 抓的就是 webContents 的可视区）
     let shot = await pool.capture(tabId);
     if (!shot?.png?.length || !shot?.width || !shot?.height) {
-      // ★ [T-054] 第一次可能还没画完首帧 ⇒ 再 focus 一次 + 重试一次
-      try { pool.focus?.(tabId); } catch { /* ignore */ }
+      // ★ [T-054] 第一次可能还没画完首帧 ⇒ 等一帧再试一次（⛔ 不再 focus —— 抢焦点无用）
       await new Promise((r) => setTimeout(r, 120));
       shot = await pool.capture(tabId);
     }
@@ -1394,9 +1452,11 @@ export async function pcBrowserShot(
     const imageH = Number(shot?.height) || 0;
     if (!shot?.png?.length || !imageW || !imageH) {
       // ⛔ 两次都空 ⇒ 真的截不到（如实报错，不假装截到了）
+      // ⚠️ [T-340-pc] 措辞不再说「不可见」—— 实测停泊（用户看不见）也能截到；
+      //    真正常见原因是渲染层还没上报矩形 / 矩形尺寸为 0 ⇒ 重试一次通常就好。
       return {
         status: 'error',
-        error: '截不到图：当前这个标签页不可见（用户可能不在浏览器页）。先用 pc_browser_focus 切回它再试。',
+        error: '截不到图：这个标签页的渲染区尺寸为 0（矩形还没上报 / 页面还没落位）。稍后重试；仍失败的话用 pc_browser_focus 让渲染层重新报一次矩形再试。',
       };
     }
 

@@ -21,7 +21,12 @@ import { registerClientToolIpc, setClientToolWindow } from './client-tools/ipc';
 // [2026-11-15 · 订正 31 · M0] 浏览器端侧工具 —— 把**现有** tab 池注给执行器
 //   （用户和 agent 共用同一个池；不另起窗口、不另建池）。
 import { setBrowserTabPool, clearElementIndex, clearShotMeta } from './client-tools/browser';
-import { BrowserViewPool, normalizeDockRect, type TabOrigin } from './browser-views';
+import {
+  BrowserViewPool,
+  normalizeDockRect,
+  normalizeScope,
+  type TabOrigin,
+} from './browser-views';
 import { executeClientTool } from './client-tools/executor';
 // [2026-11-18 · T-038 方案 A] 执行器实例锁（锁键 = 最终 userData ⇒ dev/release 互斥）
 import {
@@ -452,10 +457,13 @@ function registerBrowserCacheIpc(): void {
  *
  * 返回值多加一个 `title` —— ⚠️ **向后兼容**：渲染层 / preload 只读 `tabId`，
  * 多一个字段不影响任何现有调用方。agent 侧需要 title 回报给模型。
+ *
+ * ★ [T-339] `opts.scope` = 作用域隔离（`session:<chatId>` 侧边栏 / `drawer` 抽屉）。
+ *   **不传 ⇒ `'drawer'`**（老调用方 / `/browser` 路由行为不变）。
  */
 async function openBrowserTab(
   target: string,
-  opts?: { origin?: TabOrigin; sessionId?: string | null },
+  opts?: { origin?: TabOrigin; sessionId?: string | null; scope?: string },
 ): Promise<{ tabId: string; title: string }> {
   if (!mainWindow || mainWindow.isDestroyed()) {
     throw new Error('mainWindow not ready');
@@ -477,16 +485,19 @@ async function openBrowserTab(
     console.warn(`[gacode-electron] BrowserView loadURL failed: ${target}`, err);
   }
   const origin: TabOrigin = opts?.origin ?? 'renderer';
+  // ★ [T-339] 不传 scope ⇒ `'drawer'`（向后兼容）
+  const scope = normalizeScope(opts?.scope);
   browserPool.add(tabId, view, {
     url: target,
     origin,
     sessionId: opts?.sessionId ?? null,
+    scope,
   });
   // ★ [2026-11-17 · T-027-d0ck] 停靠到**渲染层上报的内容区矩形**
-  //   （还没上报过 ⇒ 池里兜底成整个内容区 ⇒ 至少不是 0×0）。
+  //   （该 scope 还没上报过 ⇒ 池里只停泊，绝不兜底成整个窗口）。
   browserPool.dock(tabId);
   console.log(
-    `[gacode-electron] BrowserView opened: tabId=${tabId} url=${target} origin=${origin}`,
+    `[gacode-electron] BrowserView opened: tabId=${tabId} url=${target} origin=${origin} scope=${scope}`,
   );
   // tab 内 content 销毁时反向通知渲染层 (窗口关闭 / 外链 replace 等)
   // ★ 从池里摘掉这一条 ⇒ agent 下次按 url 找不到活 tab ⇒ 自己再开一个
@@ -507,7 +518,8 @@ async function openBrowserTab(
       clearShotMeta(tabId);
     }
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('gacode:browser-tab-closed', { tabId });
+      // ★ [T-339] 事件带 scope ⇒ 渲染层按 scope 分账
+      mainWindow.webContents.send('gacode:browser-tab-closed', { tabId, scope });
     }
   });
   let title = '';
@@ -524,6 +536,7 @@ async function openBrowserTab(
       url: target,
       title,
       origin,
+      scope, // ★ [T-339]
     });
   }
   return { tabId, title };
@@ -531,10 +544,14 @@ async function openBrowserTab(
 
 function registerBrowserTabIpc(): void {
   // 开一个新 tab → 返 { tabId, title }
+  // ★ [T-339] 增 `scope?`（不传 ⇒ `'drawer'`，向后兼容）
   ipcMain.handle(
     'gacode:open-browser-tab',
-    async (_event, args: { url: string }): Promise<{ tabId: string; title: string }> =>
-      openBrowserTab(args?.url || 'about:blank'),
+    async (
+      _event,
+      args: { url: string; scope?: string },
+    ): Promise<{ tabId: string; title: string }> =>
+      openBrowserTab(args?.url || 'about:blank', { scope: args?.scope }),
   );
 
   ipcMain.on(
@@ -542,6 +559,7 @@ function registerBrowserTabIpc(): void {
     (_event, args: { tabId: string }) => {
       const tab = browserPool.get(args?.tabId);
       if (!tab) return;
+      const scope = tab.scope; // ★ [T-339] 关闭事件也要带 scope
       // ★ 走池的唯一出口（removeBrowserView + destroy + 摘条目）
       browserPool.destroy(args.tabId);
       // ★ M1：手动关 tab 也作废编号表（destroyed 回调可能来不及带 tabId）
@@ -557,10 +575,11 @@ function registerBrowserTabIpc(): void {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('gacode:browser-tab-closed', {
           tabId: args.tabId,
+          scope, // ★ [T-339]
         });
       }
       console.log(
-        `[gacode-electron] BrowserView closed: tabId=${args.tabId}`,
+        `[gacode-electron] BrowserView closed: tabId=${args.tabId} scope=${scope}`,
       );
     },
   );
@@ -575,44 +594,95 @@ function registerBrowserTabIpc(): void {
 
   // ★ [2026-11-17 · T-027-d0ck] 渲染层上报「内容区矩形」。
   //   主进程对 React 侧栏（256px）/ tab 条 / 地址栏**完全无感知** ⇒ 只拿得到
-  //   裸窗口矩形 ⇒ 一开就盖满整个窗口。⇒ 由 `/browser` 页的内容区自己报。
+  //   裸窗口矩形 ⇒ 一开就盖满整个窗口。⇒ 由内容区自己报。
+  // ★ [T-339] 增 `scope?`（不传 ⇒ `'drawer'`）；矩形**按 scope 分表**存储。
   ipcMain.on(
     'gacode:report-browser-rect',
-    (_event, args: { rect: unknown }) => {
-      // ⛔ `rect = null` = 渲染层说「现在没有浏览器区」（用户离开了 `/browser` 页）
-      //   ⇒ 把 agent 的 view 停泊（移出可视区）⇒ 绝不盖住客户端其它页面。
+    (_event, args: { rect: unknown; scope?: string }) => {
+      const scope = normalizeScope(args?.scope);
+      // ⛔ `rect = null` = 渲染层说「这个 scope 现在没有浏览器区」
+      //   ⇒ 只把**该 scope** 的 view 停泊（移出可视区）⇒ 绝不盖住客户端其它页面。
+      //   ⛔ 不是 `parkAll()` —— 那会把别的会话 / 抽屉的浏览器也停掉（T-339 修的就是这个）。
       if (args?.rect === null || args?.rect === undefined) {
-        browserPool.setContentRect(null);
+        browserPool.setContentRect(null, scope);
         return;
       }
       const rect = normalizeDockRect(args?.rect);
-      // ⛔ 不合法 ⇒ 如实忽略（不猜默认值）—— 池会继续用上一个合法矩形。
+      // ⛔ 不合法 ⇒ 如实忽略（不猜默认值）—— 池会继续用该 scope 上一个合法矩形。
       if (!rect) {
         console.warn('[gacode-electron] report-browser-rect: 矩形不合法，已忽略');
         return;
       }
-      browserPool.setContentRect(rect);
+      browserPool.setContentRect(rect, scope);
     },
   );
 
   // ★ [2026-11-17 · T-027-d0ck] 渲染层问「现在有哪些 BrowserView tab」
-  //   （用户切走 `/browser` 再回来时对账用）。
+  //   （用户切走再回来时对账用）。
+  // ★ [T-339] 传 `scope` ⇒ 只返回该 scope；不传 ⇒ 全部（向后兼容）。
   ipcMain.handle(
     'gacode:list-browser-tabs',
-    () => browserPool.list(),
+    (_event, args?: { scope?: string }) => {
+      // ⚠️ 不传 args / 不传 scope ⇒ `list(undefined)` = 全部（老调用方行为不变）。
+      if (args === undefined || args === null || args.scope === undefined || args.scope === null) {
+        return browserPool.list();
+      }
+      return browserPool.list(args.scope);
+    },
+  );
+
+  // ★ [T-339] 只列某个 scope 的 tab（渲染层按 scope 分账用）。
+  ipcMain.handle(
+    'gacode:list-browser-tabs-by-scope',
+    (_event, args: { scope?: string }) => {
+      const scope = normalizeScope(args?.scope);
+      return browserPool.list(scope);
+    },
+  );
+
+  // ★ [T-339] 销毁某个 scope 下**全部** tab 并清掉该 scope 的矩形。
+  //   ⚠️ **幂等**：scope 不存在 / 没 tab ⇒ 静默返回 0。
+  //   ⚠️ 每销毁一个都发 `gacode:browser-tab-closed`（带 scope）⇒ 渲染层分账不乱。
+  ipcMain.on(
+    'gacode:destroy-browser-scope',
+    (_event, args: { scope?: string }) => {
+      const scope = normalizeScope(args?.scope);
+      // 先取快照（destroy 会改池里的 Map）
+      const doomed = browserPool.list(scope).map((t) => t.tabId);
+      for (const tabId of doomed) {
+        clearElementIndex(tabId);
+        clearShotMeta(tabId);
+      }
+      const destroyed = browserPool.destroyScope(scope);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        for (const tabId of doomed) {
+          mainWindow.webContents.send('gacode:browser-tab-closed', { tabId, scope });
+        }
+      }
+      console.log(
+        `[gacode-electron] BrowserView scope destroyed: scope=${scope} tabs=${destroyed}`,
+      );
+    },
   );
 
   // ★ [2026-11-17 · T-027-d0ck] 渲染层切 tab ⇒ 主进程知道谁是 active
   //   （agent 的兜底要读它 ⇒ 见 `browser.ts` 的 `resolveLiveTab`）。
   //   ⛔ `tabId = null` ⇒ 用户切回了自己的 `<webview>` tab ⇒ 把 agent 的 view
   //      **停泊**（移出可视区但**不缩尺寸**）⇒ 用户看得见自己的页面。
+  //   ★ [T-339] 可选 `scope` ⇒ 只停泊该 scope 的 view（不传 ⇒ 全部，老行为）。
   ipcMain.on(
     'gacode:set-browser-active-tab',
-    (_event, args: { tabId: string | null }) => {
+    (_event, args: { tabId: string | null; scope?: string }) => {
       const tabId = args?.tabId ?? null;
       if (!tabId) {
-        browserPool.parkAll();
-        browserPool.setActiveTab(null);
+        if (args?.scope === undefined || args?.scope === null) {
+          browserPool.parkAll();
+        } else {
+          browserPool.parkScope(args.scope);
+        }
+        // ★ [T-340-pc] active 也按 scope 清（不传 ⇒ `DEFAULT_SCOPE`）——
+        //   原来池级单值 ⇒ A 会话切走会把 B 会话的 active 一起清掉。
+        browserPool.setActiveTab(null, args?.scope ?? undefined);
         return;
       }
       browserPool.focus(tabId);
@@ -623,8 +693,11 @@ function registerBrowserTabIpc(): void {
   //   entries() 直接给池（不是快照）⇒ 用户关 tab 后池里自动少一条，
   //   agent 按 url 找不到 ⇒ 自己重建（共用、可接管、不另起窗口）。
   setBrowserTabPool({
-    open: (url: string, opts?: { origin?: TabOrigin; sessionId?: string | null }) =>
-      openBrowserTab(url, opts),
+    // ★ [T-339] 让 scope 透传到池（`pc_browser_open` 按会话算 scope）
+    open: (
+      url: string,
+      opts?: { origin?: TabOrigin; sessionId?: string | null; scope?: string },
+    ) => openBrowserTab(url, opts),
     entries: () => browserPool.entries(),
     titleOf: (tabId) => {
       const entry = browserPool.get(tabId);
@@ -632,44 +705,35 @@ function registerBrowserTabIpc(): void {
       try { return entry.view.webContents.getTitle() || ''; } catch { return ''; }
     },
     // ★ [2026-11-17 · T-027-d0ck] 复用分支也要让**用户看得见**（聚焦那个 tab）
+    //   ⚠️ [T-340-pc] 这条**保留**：`pc_browser_open` 明确要让用户看见刚复用的页面。
     focus: (tabId) => browserPool.focus(tabId),
     // ★ [2026-11-17 · T-027-d0ck] agent 写操作前调用（停靠 + 置顶 + 聚焦）
+    //   ⚠️ [T-340-pc] **端侧已不再调用它**（写前抢焦点 = 把用户窗口顶到前台）。
+    //      接线保留只为兼容老端侧实现；真实输入注入不需要它（实测见 `input` 注释）。
     activate: (tabId) => browserPool.activate(tabId),
     // ★ [T-054] 截**视口** ⇒ PNG（物理像素 = CSS px × devicePixelRatio）
-    //   ⚠️ 原实现直接 `capturePage()`：tab 被停泊（用户不在浏览器页）时
-    //      `focus()` 只置顶 + focus（渲染层矩形可能没报上来 ⇒ 没 dock），
-    //      页面没真正绘制 ⇒ capturePage() 返回 0×0 ⇒ pc_browser_shot 误报
-    //      「标签页不可见」，focus→retry 仍然失败（Cody 实测）。
-    //   ⇒ 截图前**强制激活**：dock（有矩形时）+ 置顶 + focus + 等两帧绘制。
-    //     即使渲染层没报矩形（dock 不了），`setTopBrowserView` + `webContents.focus`
-    //     也足以让 capturePage 拿到真实像素。
+    //   ⛔ [T-340-pc 已实测] 这里**不再**强制激活 / 置顶 / 抢焦点。
+    //      2026-12-08 真机探针：把 view 停泊到 x=-1100（用户看不见）后，
+    //      `capturePage()` 照样出图（900×600 矩形 ⇒ 1800×1200 物理像素）。
+    //      没有 `<webview>` guest 的那条 Electron 限制（我们用的是 `BrowserView`）。
+    //      ⇒ 之前那套"强制激活"唯一的效果是把用户窗口顶到前台，对截图毫无帮助。
     capture: async (tabId) => {
       const entry = browserPool.get(tabId);
       if (!entry || entry.view.webContents.isDestroyed()) {
         throw new Error(`tab ${tabId} 已关闭`);
       }
-      // ★ T-054：截图前强制激活（不依赖用户先在 UI 上点 tab）
-      try { browserPool.activate(tabId); } catch { /* ignore */ }
-      try {
-        if (!mainWindow?.isDestroyed()) mainWindow?.setTopBrowserView(entry.view);
-      } catch { /* ignore */ }
-      try { entry.view.webContents.focus?.(); } catch { /* ignore */ }
-      // 等两帧（rAF 通常 16ms/帧 ⇒ 32ms 足够页面把首帧画出来）
-      await new Promise((r) => setTimeout(r, 64));
-
-      const img = await entry.view.webContents.capturePage();
+      const wc = entry.view.webContents;
+      let img = await wc.capturePage();
       let size = img.getSize();
       if (!size.width || !size.height) {
-        // ★ T-054 兜底：先重新 dock + 再等一帧，再试一次（偶发的「刚 focus 还没完成首帧」）
-        try { browserPool.focus(tabId); } catch { /* ignore */ }
+        // 尺寸为 0 的真正原因是**渲染层还没上报矩形 / 矩形还没落位**（不是"不可见"），
+        // 等一帧让 setBounds 生效后再试一次。
         await new Promise((r) => setTimeout(r, 120));
-        const retry = await entry.view.webContents.capturePage();
-        size = retry.getSize();
-        if (size.width && size.height) {
-          return { png: retry.toPNG(), width: size.width, height: size.height };
-        }
+        img = await wc.capturePage();
+        size = img.getSize();
       }
       if (!size.width || !size.height) {
+        // 两次都空 ⇒ 如实回空图（端侧据此报错，不假装截到了）
         return { png: Buffer.alloc(0), width: 0, height: 0 };
       }
       return { png: img.toPNG(), width: size.width, height: size.height };
@@ -681,7 +745,8 @@ function registerBrowserTabIpc(): void {
       return ok;
     },
     // 当前 active 的 tab（渲染层切 tab 时更新）
-    activeTabId: () => browserPool.getActiveTabId(),
+    // ★ [T-340-pc] 可选 `scope`（agent 的兜底选 tab 要按自己 scope 读，否则串台）
+    activeTabId: (scope?: string) => browserPool.getActiveTabId(scope),
     // ★ [T-060] 浏览器截图/操作前：把最小化的 Gacode 主窗口拉到前台
     bringToFront: () => {
       if (!mainWindow || mainWindow.isDestroyed()) return false;
@@ -708,16 +773,17 @@ function registerBrowserTabIpc(): void {
     // ★ M2：注入真实输入事件（trusted —— `sendInputEvent`，跟真人操作同级）
     //   ⚠️ `BrowserInputEvent` 是白名单形状；`sendInputEvent` 接受 Electron 的
     //      InputEvent 联合 —— TS 判别不了自定义 union ⇒ 断言（字段已在 browser.ts 校验过）。
-    //   ⚠️ 必须先把它 setTopBrowserView + focus —— 否则 click 事件被发给后台的 view，丢不掉。
+    //   ⛔ [T-340-pc 已实测] **不置顶、不 focus**：停泊（负坐标 = 用户看不见）状态下
+    //      `sendInputEvent` 照样能打中页面（探针 keys=["b"]），CDP 键盘同样可用（["a"]）。
+    //      旧注释「必须先 setTopBrowserView + focus 否则点不中」是**错的** ——
+    //      那套置顶/抢焦点唯一效果是把用户的窗口顶到前台。
+    //   ⚠️ 这里也判断不出"哪个 scope 在用户眼前"（主进程只有各 scope 上报的矩形，
+    //      没有前台 scope 的概念）⇒ 老老实实直接删，不做半吊子的置顶。
+    //      用户显式要"回到我的页面"走 `pc_browser_focus` → `pool.focus()`（那条路保留置顶）。
     input: (tabId, ev) => {
       const entry = browserPool.get(tabId);
       if (!entry || entry.view.webContents.isDestroyed()) return;
       try {
-        // 点击/滚轮/按键盘前确保这个 view 是顶层可交互的（setTopBrowserView 不够 —— 还要 focus）
-        if (ev.type === 'mouseMove' || ev.type === 'mouseDown' || ev.type === 'mouseWheel') {
-          mainWindow?.setTopBrowserView(entry.view);
-          entry.view.webContents.focus();
-        }
         entry.view.webContents.sendInputEvent(ev as Parameters<typeof entry.view.webContents.sendInputEvent>[0]);
       } catch (e) {
         console.warn('[gacode-electron] sendInputEvent failed:', e && (e as Error).message);

@@ -125,7 +125,7 @@ test('SHOT-3 视图不可见（两次都空图）⇒ 如实报错，不假装截
   setBrowserTabPool(null);
 });
 
-test('SHOT-3b T-054：首次空图 + focus 后重试成功 ⇒ 正常回图（不再误报不可见）', async () => {
+test('SHOT-3b T-054：首次空图 + 重试成功 ⇒ 正常回图（不再误报不可见）', async () => {
   let attempt = 0;
   const calls = installPool({
     capture: () => {
@@ -137,7 +137,11 @@ test('SHOT-3b T-054：首次空图 + focus 后重试成功 ⇒ 正常回图（�
   const r = await pcBrowserShot({ tabId: 't1' }, { sessionId: 'S1' });
   assert.equal(r.status, 'ok', `不应误报不可见: ${r.error}`);
   assert.equal(calls.captured, 2);
-  assert.ok(calls.activated >= 1 && calls.focused >= 1, '截图前/重试时要主动激活');
+  // ★ [T-340-pc] 契约反转：截图前/重试时**不许**再抢焦点。
+  //   真机实测：停泊（负坐标）状态下 capturePage() 照样出图；
+  //   那套 activate + focus 唯一效果是把用户窗口顶到前台。
+  assert.equal(calls.activated, 0, '⛔ [T-340-pc] 截图前不许 activate（会抢用户焦点）');
+  assert.equal(calls.focused, 0, '⛔ [T-340-pc] 截图前/重试时不许 focus（抢焦点对截图无帮助）');
   assert.equal(r.artifacts.length, 1);
   fs.unlinkSync(r.artifacts[0].path);
   clearShotMeta('t1');

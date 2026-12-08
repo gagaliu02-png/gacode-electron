@@ -99,8 +99,12 @@ contextBridge.exposeInMainWorld('gacode', {
   },
 
   // 阶段 4: BrowserView 集合 (主进程持有 tab 池)
-  openBrowserTab: (url: string): Promise<{ tabId: string; title: string }> =>
-    ipcRenderer.invoke('gacode:open-browser-tab', { url }),
+  // ★ [T-339] 全部增可选 `scope` —— **不传 ⇒ `'drawer'`**（老调用方行为不变）。
+  openBrowserTab: (
+    url: string,
+    scope?: string,
+  ): Promise<{ tabId: string; title: string }> =>
+    ipcRenderer.invoke('gacode:open-browser-tab', { url, scope }),
   closeBrowserTab: (tabId: string): void => {
     ipcRenderer.send('gacode:close-browser-tab', { tabId });
   },
@@ -111,18 +115,30 @@ contextBridge.exposeInMainWorld('gacode', {
   // 阶段 4: BrowserView tab 关闭事件 (主进程 → 渲染层)
   // 给 webview-bridge.ts 做"主进程关掉 tab 时反向通知渲染"用
   // Browser.tsx 主要用 `<webview>` 标签管 tab, 这条监听备用
+  // ★ [T-339] 事件载荷带 `scope` ⇒ 渲染层按 scope 分账
   onBrowserTabClosed: (callback: (event: BrowserTabClosedEvent) => void): (() => void) =>
     listenMain<BrowserTabClosedEvent>('gacode:browser-tab-closed', (e) => callback(e)),
 
   // ★ [2026-11-17 · T-027-d0ck] 停靠契约 ——
-  //   BrowserView 停到 `/browser` 页的**内容区**里（不是盖满窗口）。
-  reportBrowserRect: (rect: BrowserDockRect | null): void => {
-    ipcRenderer.send('gacode:report-browser-rect', { rect });
+  //   BrowserView 停到内容区的**矩形**里（不是盖满窗口）。
+  // ★ [T-339] 矩形**按 scope 分表**：不传 scope ⇒ `'drawer'`。
+  reportBrowserRect: (rect: BrowserDockRect | null, scope?: string): void => {
+    ipcRenderer.send('gacode:report-browser-rect', { rect, scope });
   },
-  listBrowserTabs: (): Promise<BrowserTabSummary[]> =>
-    ipcRenderer.invoke('gacode:list-browser-tabs'),
-  setBrowserActiveTab: (tabId: string | null): void => {
-    ipcRenderer.send('gacode:set-browser-active-tab', { tabId });
+  /** ★ [T-339] 不传 scope ⇒ 全部（向后兼容）；传了 ⇒ 只返回该 scope。 */
+  listBrowserTabs: (scope?: string): Promise<BrowserTabSummary[]> =>
+    scope === undefined
+      ? ipcRenderer.invoke('gacode:list-browser-tabs')
+      : ipcRenderer.invoke('gacode:list-browser-tabs', { scope }),
+  /** ★ [T-339] 只列某个 scope 的 tab（显式通道，渲染层分账用）。 */
+  listBrowserTabsByScope: (scope: string): Promise<BrowserTabSummary[]> =>
+    ipcRenderer.invoke('gacode:list-browser-tabs-by-scope', { scope }),
+  /** ★ [T-339] 销毁某个 scope 下全部 tab（关面板 / 离开抽屉时清场，幂等）。 */
+  destroyBrowserScope: (scope: string): void => {
+    ipcRenderer.send('gacode:destroy-browser-scope', { scope });
+  },
+  setBrowserActiveTab: (tabId: string | null, scope?: string): void => {
+    ipcRenderer.send('gacode:set-browser-active-tab', { tabId, scope });
   },
   onBrowserTabOpened: (callback: (event: BrowserTabOpenedEvent) => void): (() => void) =>
     listenMain<BrowserTabOpenedEvent>('gacode:browser-tab-opened', (e) => callback(e)),

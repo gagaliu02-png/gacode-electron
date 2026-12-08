@@ -85,8 +85,13 @@ export interface GacodeBridge {
    * 渲染层 Browser.tsx 主要用 `<webview>` 渲染多个 tab, 这条 IPC 给"外层链接
    * (如 chat 里的 '在浏览器打开')" 留入口, 现阶段由 webview-bridge.ts 暴露。
    * ★ 2026-11-15: `title` 是给端侧工具 `pc_browser_open` 用的（渲染层可不读）。
+   * ★ [T-339] `scope` = 作用域隔离（`session:<chatId>` 侧边栏 / `drawer` 抽屉）；
+   *   **不传 ⇒ `'drawer'`**（老调用方行为不变）。
    */
-  openBrowserTab: (url: string) => Promise<{ tabId: string; title: string }>;
+  openBrowserTab: (
+    url: string,
+    scope?: string,
+  ) => Promise<{ tabId: string; title: string }>;
 
   /** 关掉一个 BrowserView tab; 未知 id 静默忽略。 */
   closeBrowserTab: (tabId: string) => void;
@@ -97,6 +102,7 @@ export interface GacodeBridge {
   /**
    * 监听 BrowserView 关闭事件 (主进程 → 渲染层)。
    * 给 webview-bridge.ts 做"主进程关掉 tab 时反向通知渲染"用。
+   * ★ [T-339] 载荷带 `scope` ⇒ 渲染层按 scope 分账。
    */
   onBrowserTabClosed: (callback: (event: BrowserTabClosedEvent) => void) => () => void;
 
@@ -104,19 +110,39 @@ export interface GacodeBridge {
   //
   // ★ 主进程对 React 侧栏 (256px) / tab 条 / 地址栏**完全无感知** ——
   //   只拿得到裸窗口矩形 ⇒ agent 的 BrowserView 一开就盖满整个窗口。
-  //   ⇒ 由 `/browser` 页的**内容区**自己上报矩形，主进程重放给 BrowserView。
+  //   ⇒ 由内容区自己上报矩形，主进程重放给 BrowserView。
+  //   ★ [T-339] 矩形**按 scope 分表**；`rect = null` **只停泊该 scope**。
 
   /**
-   * 上报「内容区矩形」—— BrowserView 就停到这个矩形里。
+   * 上报「内容区矩形」—— 该 scope 的 BrowserView 就停到这个矩形里。
    * ⚠️ 尺寸必须为正（否则主进程忽略这次上报，不猜默认值）。
+   * ⚠️ 不传 scope ⇒ `'drawer'`。
    */
-  reportBrowserRect: (rect: BrowserDockRect | null) => void;
+  reportBrowserRect: (rect: BrowserDockRect | null, scope?: string) => void;
 
-  /** 问主进程「现在有哪些 BrowserView tab」（用户切走路由再回来时对账）。 */
-  listBrowserTabs: () => Promise<BrowserTabSummary[]>;
+  /**
+   * 问主进程「现在有哪些 BrowserView tab」（用户切走路由再回来时对账）。
+   * ★ [T-339] 不传 scope ⇒ **全部**（向后兼容）；传了 ⇒ 只返回该 scope。
+   */
+  listBrowserTabs: (scope?: string) => Promise<BrowserTabSummary[]>;
 
-  /** 告诉主进程谁是当前 active 的 tab（agent 的兜底选 tab 要读它）。 */
-  setBrowserActiveTab: (tabId: string | null) => void;
+  /**
+   * ★ [T-339] 只列某个 scope 的 tab（渲染层按 scope 分账用）。
+   */
+  listBrowserTabsByScope: (scope: string) => Promise<BrowserTabSummary[]>;
+
+  /**
+   * ★ [T-339] 销毁某个 scope 下**全部** tab 并清掉该 scope 的停靠矩形。
+   * 幂等：scope 不存在 / 没 tab ⇒ 静默无操作。
+   */
+  destroyBrowserScope: (scope: string) => void;
+
+  /**
+   * 告诉主进程谁是当前 active 的 tab（agent 的兜底选 tab 要读它）。
+   * ★ [T-339] `tabId = null` 时可选 `scope` ⇒ **只停泊该 scope**；
+   *   不传 ⇒ 全部停泊（老行为）。
+   */
+  setBrowserActiveTab: (tabId: string | null, scope?: string) => void;
 
   /** 监听「主进程新开了一个 BrowserView tab」（agent 开的 ⇒ 用户看得见）。 */
   onBrowserTabOpened: (callback: (event: BrowserTabOpenedEvent) => void) => () => void;
@@ -519,6 +545,8 @@ export type GacodeMenuEvent = 'new-chat' | 'about';
 /** BrowserView 关闭事件载荷 (主进程 → 渲染层)。 */
 export interface BrowserTabClosedEvent {
   tabId: string;
+  /** ★ [T-339] 所属作用域（`session:<chatId>` / `drawer`）⇒ 渲染层按 scope 分账。 */
+  scope?: string;
 }
 
 /**
@@ -534,7 +562,11 @@ export interface BrowserDockRect {
   height: number;
 }
 
-/** ★ [2026-11-17 · T-027-d0ck] 主进程 BrowserView tab 的摘要（画 tab 条用）。 */
+/**
+ * ★ [2026-11-17 · T-027-d0ck] 主进程 BrowserView tab 的摘要（画 tab 条用）。
+ *
+ * ★ [T-339] 带 `scope` ⇒ 渲染层只画本 scope 的 tab。
+ */
 export interface BrowserTabSummary {
   tabId: string;
   url: string;
@@ -543,14 +575,21 @@ export interface BrowserTabSummary {
   origin: 'agent' | 'renderer';
   active: boolean;
   sessionId: string | null;
+  /** ★ [T-339] 所属作用域（`session:<chatId>` / `drawer`）。 */
+  scope?: string;
 }
 
-/** ★ [2026-11-17 · T-027-d0ck] 「主进程新开了一个 tab」事件载荷。 */
+/**
+ * ★ [2026-11-17 · T-027-d0ck] 「主进程新开了一个 tab」事件载荷。
+ *
+ * ★ [T-339] 带 `scope`（缺省 `'drawer'` 的语义由主进程保证，字段本身必填）。
+ */
 export interface BrowserTabOpenedEvent {
   tabId: string;
   url: string;
   title: string;
   origin: 'agent' | 'renderer';
+  scope: string;
 }
 
 /** Deep link 唤起 (主进程 → 渲染层)。 */
