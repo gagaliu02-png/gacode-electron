@@ -328,6 +328,14 @@ import { MoreIcon, PlusIcon } from "../components/ui/Glyphs";
 
 // 0.7.5 ChatDetail P1 增量 — 新组件
 import { ChatTopBanner } from "../components/chat/ChatTopBanner";
+// ★ [T-335-pc · 第一阶段] **会话内的两个并排面板容器**（工作区 / 侧边栏）。
+//   ⚠️ 面板只做「并排容器」——聊天区照常可见可滚动、消息流不受影响。
+//   状态按 session 隔离，账本在 `lib/session-panel-store.ts`（组件自己订阅，
+//   ⇒ 本文件不需要为此加任何 hook）。
+//   ⛔ `/browser` 旧路由第一阶段**保留不动**，浏览器还没迁进侧边栏面板。
+import { SessionPanelToggles } from "../components/chat/panels/SessionPanelToggles";
+import { WorkspacePanel } from "../components/chat/panels/WorkspacePanel";
+import { SidebarPanel } from "../components/chat/panels/SidebarPanel";
 // ★ [T-040 · 2026-11-18] **消息的客户端身份**（ULID）—— 随请求发给服务端 ⇒ 服务端幂等去重.
 import { generateClientMsgId } from "../lib/client-msg-id";
 import type { CallTreeNode } from "../components/chat/CallTreeCard";
@@ -5561,7 +5569,12 @@ export function ChatDetail() {
   //   把 item.id 累积到这里.
 
   return (
-    <div className="h-full flex flex-col bg-bg-base">
+    // ★ [T-335-pc · 第一阶段] 根节点从 `flex-col` 改成**横向** flex：
+    //   左边 = 聊天列（原根节点的全部子节点，只是多包一层壳），右边 = 两个面板容器。
+    //   ⚠️ 聊天列内部的 JSX **一字未改**，也**没有**跟着重排缩进 ——
+    //     让 diff 只剩「加一层壳 + 加两个面板」，方便逐行核对「消息流没被动过」。
+    <div className="h-full flex bg-bg-base">
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col">
       {/* 头部 — 阶段 8 chat-id-1: 重命名 + 完整 ⋮ 菜单
           对齐 web `Header.tsx:174` — h-14 sticky + border-b + bg-background
           ★ [2026-11-12] ModelChips (顶部 model 切换) **已删** ——
@@ -5570,6 +5583,9 @@ export function ChatDetail() {
         <div className="flex-1 truncate font-medium min-w-0" title={title}>
           {title}
         </div>
+        {/* ★ [T-335-pc · 第一阶段] 面板开合入口（工作区 / 侧边栏）。
+            组件自己订阅面板账本 ⇒ 这里只传 sessionId，不给 ChatDetail 加 hook。 */}
+        <SessionPanelToggles sessionId={chatId ?? null} />
         {/* ★ [2026-11-12 · gaga 拍板] 「+ 新建聊天」**不再直接建会话** ——
             改为跳 HOME 页; 只有在 HOME 里真的发出第一条消息时, 才建新会话
             (Home.handleSubmit → createChat → /chat/:id)。
@@ -5874,6 +5890,12 @@ export function ChatDetail() {
           />
         </ConfirmDialog>
       ) : null}
+      </div>
+
+      {/* ★ [T-335-pc · 第一阶段] 两个**并排**面板容器（不是抽屉、不盖聊天区）。
+          关闭时各自返回 null ⇒ 聊天列拿回全部宽度。状态按 session 隔离。 */}
+      <WorkspacePanel sessionId={chatId ?? null} />
+      <SidebarPanel sessionId={chatId ?? null} />
     </div>
   );
 
