@@ -1,23 +1,17 @@
 /**
- * components/chat/panels/SidebarPanel.tsx —— **侧边栏面板容器**（T-335-pc · 第一阶段）
+ * components/chat/panels/SidebarPanel.tsx —— **侧边栏面板容器**
  *
  * ## 定位
  *
  * 跟 `WorkspacePanel` 同款的**绝对定位浮层**（`absolute right-0 top-0 bottom-0` +
  * 内联宽度；**[回归修复 2026-12-08]** 曾是聊天列的 `shrink-0` 兄弟，**不要改回去**），
- * 第一阶段挂两个 tab：
+ * 挂两个 tab：
  *
- *   - `browser` —— **占位**。⛔ 这一阶段**没有**把 `routes/Browser.tsx` 搬进来：
- *     它靠 `reportDockRect()` 把内容区矩形上报给主进程、让 `BrowserView` 停靠在那块矩形里
- *     （见 `Browser.tsx:163` 的 `contentRef` + `electron/browser-views.ts` 的 `dock`），
- *     搬进来要连主进程停靠契约一起改 ⇒ 留给后续阶段。这里只放说明 + 一个跳旧 `/browser`
- *     路由的按钮（⛔ 旧路由第一阶段**保留不动**）。
- *     ⚠️ **[后续阶段必读 · 2026-12-07]** 面板宽度现在是**可拖拽**的（store 的 `panelWidths`）
- *     ⇒ 迁进来时主进程停靠矩形必须**跟着这个宽度走**：把 `reportDockRect` 挂到面板内容区
- *     （`sidebar-panel-body`）的 `ResizeObserver` 上（`Browser.tsx:185` 已经是这个套路），
- *     且**拖拽过程中**宽度每变 1px 就要重报一次，否则 BrowserView 会停在旧宽度里。
- *     `computeDockRect`（`lib/browser-tabs.ts:50`）本身不用改；主进程那边（`electron/`）
- *     本阶段**一个字都没动**。
+ *   - `browser` —— 渲染完整浏览器 UI（`components/browser/BrowserPane.tsx`，
+ *     T-335-pc 迁入）。`contentRef` 在面板内容区里 ⇒ BrowserView 停靠矩形
+ *     跟着面板宽度走（拖拽触发 ResizeObserver 重报）；切到别的 tab 时传
+ *     `isVisible={false}` ⇒ 立刻 `reportBrowserRect(null)` 停掉 BrowserView。
+ *     ⚠️ 用 `display:none` 而不是卸载 ⇒ tabs/urlInput/history/bookmarks 跨切换保留。
  *   - `files` —— **占位**（文件详情后续阶段再接）。
  *
  * ## 边界
@@ -27,9 +21,9 @@
  * 宽度 = store 的 `panelWidths.sidebar`（全局偏好，px），左边缘手柄可拖拽、双击回默认。
  */
 
-import { useNavigate } from "react-router-dom";
 import { CloseIcon } from "../../ui/Glyphs";
 import { Tabs } from "../../ui/Tabs";
+import { BrowserPane } from "../../browser/BrowserPane";
 import {
   PANEL_TABS,
   closePanel,
@@ -45,30 +39,6 @@ import {
 export interface SidebarPanelProps {
   /** 当前会话 id（来自 `useParams()`；没有 ⇒ 回落 store 里的全局兜底指针）。 */
   sessionId: string | null;
-}
-
-/** `browser` tab 的第一阶段占位（后续阶段把 BrowserView 停靠迁进来后替换）。 */
-function BrowserTabPlaceholder() {
-  const navigate = useNavigate();
-  return (
-    <div
-      data-testid="sidebar-browser-placeholder"
-      className="rounded-md border border-dashed border-border px-3 py-6 text-center"
-    >
-      <p className="text-sm text-fg-muted">浏览器（第一阶段占位）</p>
-      <p className="mt-1 text-xs text-fg-subtle">
-        浏览器视图尚未迁入面板，暂以独立页打开。
-      </p>
-      <button
-        type="button"
-        data-testid="sidebar-browser-open-legacy"
-        onClick={() => navigate("/browser")}
-        className="mt-3 px-3 py-1.5 rounded border border-border text-xs text-fg hover:bg-bg-elevated transition-colors duration-150"
-      >
-        打开独立浏览器页
-      </button>
-    </div>
-  );
 }
 
 /** `files` tab 的第一阶段占位（文件详情后续阶段再接）。 */
@@ -149,7 +119,11 @@ export function SidebarPanel({ sessionId }: SidebarPanelProps) {
         data-testid="sidebar-panel-body"
         className="flex-1 min-h-0 overflow-y-auto p-3"
       >
-        {activeTab === "browser" ? <BrowserTabPlaceholder /> : null}
+        {/* ★ T-335-pc: 浏览器常驻挂载（display:none 而非卸载）⇒ 切到 files 再切回来
+            不丢 tabs/urlInput/history/bookmarks。`isVisible` 控制停靠矩形的上报与清理。 */}
+        <div style={{ display: activeTab === "browser" ? undefined : "none" }}>
+          <BrowserPane isVisible={activeTab === "browser"} />
+        </div>
         {activeTab === "files" ? <FilesTabPlaceholder /> : null}
       </div>
     </aside>

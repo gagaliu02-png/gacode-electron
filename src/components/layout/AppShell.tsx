@@ -74,6 +74,9 @@ import {
   AGENT_TAB_OPENED_EVENT,
   startBrowserTabBridge,
 } from "../../lib/browser-tabs";
+// ★ [T-335-pc · 2026-12-08] 浏览器已迁进 session 内的侧边栏面板 ⇒ agent 开 tab 时
+//   不再跳 `/browser` 路由（那会把 ChatDetail 顶掉），改为就地打开侧边栏 browser tab。
+import { openTab as openSessionPanelTab } from "../../lib/session-panel-store";
 
 const SIDEBAR_WIDTH = "w-64";
 const RECENT_DEFAULT_LIMIT = 5;
@@ -254,8 +257,10 @@ export function AppShell({ children }: { children: ReactNode }) {
    *
    * - 接主进程的「tab 开/关」事件 ⇒ **不在 `/browser` 页也看得见** agent 开了什么
    *   （store 是模块级的 ⇒ 切走路由再回来对得上账）。
-   * - agent 开了 tab ⇒ **跳到 `/browser` 页**（PM 拍板「用户看得见 agent 开了什么」），
-   *   ⚠️ **只在窗口真的在前台时跳** —— 窗口在后台/最小化时不强抢屏幕。
+   * - agent 开了 tab ⇒ **[T-335-pc 起] 在当前 session 内打开侧边栏 browser 面板*
+   *   （⛔ 不再跳 `/browser` —— 那会把 ChatDetail 顶掉，正是本次优化要消除的痛点）。
+   *   ⚠️ 不在 chat 页（比如 HOME）时没有 session 可挂 ⇒ 保留旧行为跳 `/browser`。
+   *   ⚠️ 只在窗口真的在前台时才动作 —— 窗口在后台/最小化时不强抢屏幕。
    */
   useEffect(() => {
     const dispose = startBrowserTabBridge();
@@ -264,6 +269,14 @@ export function AppShell({ children }: { children: ReactNode }) {
         ?.isWindowFocused?.()
         .then((focused) => {
           if (!focused) return;
+          // ★ 当前正在看某个会话 ⇒ 就地打开侧边栏 browser tab，ChatDetail 保持可见。
+          //   `currentChatId` 由上面的 useMemo 从 pathname 解出（已 decode）。
+          const chatId = currentChatId;
+          if (chatId) {
+            openSessionPanelTab(chatId, "sidebar", "browser");
+            return;
+          }
+          // 兜底：非 chat 页没有 session 上下文，沿用旧路由让 agent 的 tab 可见。
           if (location.pathname !== "/browser") navigate("/browser");
         })
         .catch(() => undefined);
@@ -273,8 +286,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       window.removeEventListener(AGENT_TAB_OPENED_EVENT, onAgentTabOpened);
       dispose();
     };
-    // ⚠️ 只在挂载时接一次（location/navigate 用的是闭包里的旧值也没关系：
-    //    跳转只需要 "/browser" 这个常量路径）。
+    // ⚠️ 只在挂载时接一次（location/navigate/currentChatId 用闭包旧值也没关系：
+    //   兜底跳转只需要 "/browser" 常量；chat 页打开由 currentChatId 分支处理）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
