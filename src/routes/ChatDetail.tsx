@@ -328,14 +328,17 @@ import { MoreIcon, PlusIcon } from "../components/ui/Glyphs";
 
 // 0.7.5 ChatDetail P1 增量 — 新组件
 import { ChatTopBanner } from "../components/chat/ChatTopBanner";
-// ★ [T-335-pc · 第一阶段] **会话内的两个并排面板容器**（工作区 / 侧边栏）。
-//   ⚠️ 面板只做「并排容器」——聊天区照常可见可滚动、消息流不受影响。
-//   状态按 session 隔离，账本在 `lib/session-panel-store.ts`（组件自己订阅，
-//   ⇒ 本文件不需要为此加任何 hook）。
-//   ⛔ `/browser` 旧路由第一阶段**保留不动**，浏览器还没迁进侧边栏面板。
+// ★ [T-335-pc] **会话内的两个面板容器**（工作区 / 侧边栏）。
+//   ⚠️ 面板是**绝对定位贴右侧**的浮层（不是聊天列的 flex 兄弟）——
+//     聊天列的根节点结构因此保持官方 1.0.7 的原样，见下方「回归修复」注释。
+//   状态按 session 隔离，账本在 `lib/session-panel-store.ts`（面板组件自己订阅）。
+//   ⛔ `/browser` 旧路由**保留不动**，浏览器还没迁进侧边栏面板。
 import { SessionPanelToggles } from "../components/chat/panels/SessionPanelToggles";
 import { WorkspacePanel } from "../components/chat/panels/WorkspacePanel";
 import { SidebarPanel } from "../components/chat/panels/SidebarPanel";
+// ★ [T-335-pc · 回归修复 2026-12-08] 根节点要给「开着的面板」让出右侧宽度
+//   ⇒ 这里需要读面板账本（第一阶段那句「本文件不需要为此加任何 hook」已作废）。
+import { useSessionPanels } from "../lib/use-session-panels";
 // ★ [T-040 · 2026-11-18] **消息的客户端身份**（ULID）—— 随请求发给服务端 ⇒ 服务端幂等去重.
 import { generateClientMsgId } from "../lib/client-msg-id";
 import type { CallTreeNode } from "../components/chat/CallTreeCard";
@@ -5276,6 +5279,20 @@ export function ChatDetail() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatId]);
 
+  // ★ [T-335-pc · 回归修复 2026-12-08] 面板改成**绝对定位贴右侧**之后，根节点要自己
+  //   把那块宽度**让**出来（paddingRight），聊天列才能既不被面板盖住、又不改变排版结构。
+  //   ⚠️ 判据跟面板组件的 `return null` 必须是同一个（`isOpen`）⇒ 面板不渲染时这里也不让位。
+  //   ⚠️ 两个面板互斥（store 的 `openTab` 落账）⇒ 同一时刻最多一个开着；
+  //     真出现两个都开（异常态）时按 workspace 优先，面板本身照常各画各的。
+  //   ⚠️ hook 必须放在下面 `if (!chatId) return …` **之前**（React #310，hooks 不能有条件）。
+  const { state: sessionPanels, panelWidths: sessionPanelWidths } =
+    useSessionPanels(chatId ?? null);
+  const openPanelWidth = sessionPanels.workspace.isOpen
+    ? sessionPanelWidths.workspace
+    : sessionPanels.sidebar.isOpen
+      ? sessionPanelWidths.sidebar
+      : 0;
+
 
   // ────────────── 渲染 ──────────────
 
@@ -5569,12 +5586,22 @@ export function ChatDetail() {
   //   把 item.id 累积到这里.
 
   return (
-    // ★ [T-335-pc · 第一阶段] 根节点从 `flex-col` 改成**横向** flex：
-    //   左边 = 聊天列（原根节点的全部子节点，只是多包一层壳），右边 = 两个面板容器。
-    //   ⚠️ 聊天列内部的 JSX **一字未改**，也**没有**跟着重排缩进 ——
-    //     让 diff 只剩「加一层壳 + 加两个面板」，方便逐行核对「消息流没被动过」。
-    <div className="h-full flex bg-bg-base">
-      <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+    // ★ [T-335-pc · 回归修复 2026-12-08] 根节点**恢复成官方 1.0.7 的原样** `flex flex-col`
+    //   （第一阶段改成的横向 flex + 那层 `flex-1 min-w-0 min-h-0 flex flex-col` 包裹壳**已删**
+    //   ⇒ 聊天列不再多一层壳，左侧截断消失）。
+    //   外加一个 `relative`：给两个**绝对定位**的面板当包含块。
+    //   ⚠️ `position: relative` 对 in-flow 子元素是**布局中性**的（不建 flex/grid 上下文、
+    //     z-index: auto 也不建层叠上下文）⇒ 聊天列排版与官方版逐像素一致。
+    //   ⚠️ paddingRight **只在有面板开着时**才写（`openPanelWidth > 0`）；全关 ⇒ `undefined`
+    //     ⇒ 根节点没有任何 padding-right。
+    <div
+      className="h-full flex flex-col bg-bg-base relative"
+      style={
+        openPanelWidth > 0
+          ? { paddingRight: `${openPanelWidth}px` }
+          : undefined
+      }
+    >
       {/* 头部 — 阶段 8 chat-id-1: 重命名 + 完整 ⋮ 菜单
           对齐 web `Header.tsx:174` — h-14 sticky + border-b + bg-background
           ★ [2026-11-12] ModelChips (顶部 model 切换) **已删** ——
@@ -5583,8 +5610,8 @@ export function ChatDetail() {
         <div className="flex-1 truncate font-medium min-w-0" title={title}>
           {title}
         </div>
-        {/* ★ [T-335-pc · 第一阶段] 面板开合入口（工作区 / 侧边栏）。
-            组件自己订阅面板账本 ⇒ 这里只传 sessionId，不给 ChatDetail 加 hook。 */}
+        {/* ★ [T-335-pc] 面板开合入口（工作区 / 侧边栏）。
+            组件自己订阅面板账本 ⇒ 这里只传 sessionId。 */}
         <SessionPanelToggles sessionId={chatId ?? null} />
         {/* ★ [2026-11-12 · gaga 拍板] 「+ 新建聊天」**不再直接建会话** ——
             改为跳 HOME 页; 只有在 HOME 里真的发出第一条消息时, 才建新会话
@@ -5890,10 +5917,10 @@ export function ChatDetail() {
           />
         </ConfirmDialog>
       ) : null}
-      </div>
 
-      {/* ★ [T-335-pc · 第一阶段] 两个**并排**面板容器（不是抽屉、不盖聊天区）。
-          关闭时各自返回 null ⇒ 聊天列拿回全部宽度。状态按 session 隔离。 */}
+      {/* ★ [T-335-pc · 回归修复 2026-12-08] 两个**绝对定位贴右侧**的面板浮层
+          （`absolute right-0 top-0 bottom-0` + 内联宽度）——不占 flex 排版，
+          根节点用 paddingRight 给它们让位；关闭时各自返回 null ⇒ 不渲染、也不让位。 */}
       <WorkspacePanel sessionId={chatId ?? null} />
       <SidebarPanel sessionId={chatId ?? null} />
     </div>

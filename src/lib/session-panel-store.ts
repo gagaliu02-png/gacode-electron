@@ -17,7 +17,7 @@
  *
  *   单 session： `{ workspace: PanelState, sidebar: PanelState }`
  *   单个面板：  `{ isOpen, closedByResize, openTabs, activeTab }`
- *   全局：      `{ activeSessionId, stateBySessionId, openedManually, widePanels }`
+ *   全局：      `{ activeSessionId, stateBySessionId, openedManually, panelWidths }`
  *
  * ⚠️ 与参考形状的**有意差异**（以实际代码为准）：
  *   - 参考实现切 session 时把当前状态「存回」再「恢复」目标 session 的状态；本实现直接
@@ -26,15 +26,35 @@
  *     sessionId 时用谁）。
  *   - 参考实现的 `documents / filesTabDismissed / fileViewStates / cloudResultId` 第一阶段
  *     **没有对应能力**（文件详情、文档预览都还没做）⇒ 不建这些字段，等有真实消费方再加。
- *   - ⚠️ `closedByResize` / `openedManually` 第一阶段**没有 resize 监听**（面板宽度是
- *     固定/可切换，不做拖拽、不做窗口变窄自动收面板）⇒ 没有任何调用点会把
- *     `closedByResize` 置 true。这两个字段是给后续阶段接 resize 自动关开预留的。
+ *   - ⚠️ `closedByResize` / `openedManually` **仍然只写不读**：`openedManually` 只有
+ *     `openTab` 会置 true；`closedByResize` **没有任何调用点**会置 true（没做「窗口变窄
+ *     自动收面板」）。这两个字段是给后续阶段接 resize 自动关开预留的。
+ *     窗口 resize 目前只做一件事：**重新 clamp 面板宽度**（`reclampPanelWidths`）。
+ *
+ * ## 两个面板互斥（第二阶段 · 2026-12-07 用户反馈）
+ *
+ * 同一 session 同一时刻**只能开一个面板** ⇒ 打开一个时另一个自动关（`applyExclusiveOpen`，
+ * 在 `openTab` 里落账，`togglePanel` 走的是同一条路）。
+ * 被关面板的 `openTabs` / `activeTab` **原样保留**（只把 `isOpen` 置 false）⇒ 下次打开恢复原 tab。
+ * 互斥只在**本 session 内**生效（A 会话开工作区不会关掉 B 会话的侧边栏）。
+ *
+ * ## 面板宽度（第二阶段 · 2026-12-07 用户反馈）
+ *
+ * `panelWidths` = **全局偏好**（px，不按 session 分 —— 跟第一阶段的 `widePanels` 同口径）。
+ * 拖拽手柄的交互在组件侧（`lib/use-session-panels.ts` 的 `usePanelWidthDrag`），
+ * 这里只管**账 + clamp**：
+ *
+ *   最小 `PANEL_MIN_WIDTH`(240)
+ *   最大 `min(PANEL_MAX_WIDTH`(800)`, 视口宽 − APP_SIDEBAR_WIDTH`(256)` − CHAT_MIN_WIDTH`(480)`)`
+ *
+ * 窗口 resize 时由 `useSessionPanels` 调 `reclampPanelWidths` 重新 clamp（面板不许把聊天列挤没）。
  *
  * ## 纯逻辑 vs 副作用
  *
- * 纯函数（`applyOpenTab` / `applyClosePanel` / `resolveActiveTab` …）不碰模块状态，
- * 可以直接进 node 单测；只有 `openTab` / `closePanel` / `togglePanel` / `setPanelWide`
- * 这几个 mutator 会改模块级 `snapshot` 并广播。
+ * 纯函数（`applyOpenTab` / `applyClosePanel` / `applyExclusiveOpen` / `resolveActiveTab` /
+ * `clampPanelWidth` …）不碰模块状态，可以直接进 node 单测；只有 `openTab` / `closePanel` /
+ * `togglePanel` / `setPanelWidth` / `resetPanelWidth` / `reclampPanelWidths` 这几个 mutator
+ * 会改模块级 `snapshot` 并广播。
  *
  * ⛔ 本文件**不 import react** —— React 绑定在 `lib/use-session-panels.ts`，
  *    这样 `node --test` 可以直接 import 本模块（react 的 CJS 具名导出在 node ESM 下不稳）。
@@ -63,7 +83,7 @@ export interface PanelState {
   /** 面板当前是否展开。 */
   isOpen: boolean;
   /**
-   * 面板是被「窗口变窄自动收」关掉的（预留：第一阶段恒为 false，见文件头注释）。
+   * 面板是被「窗口变窄自动收」关掉的（预留：**当前恒为 false**，见文件头注释）。
    * 区分它是为了后续「resize 自动关 ⇒ 用户手动开」时不误判用户意图。
    */
   closedByResize: boolean;
@@ -85,12 +105,17 @@ export interface PanelStoreSnapshot {
   stateBySessionId: Record<string, SessionPanelState>;
   /**
    * 用户**主动**开过面板（`openTab` 会置 true）。
-   * ⚠️ 第一阶段**只写不读**：没有 resize 监听 ⇒ 没有「自动关开」这回事，也就没有第二个人
-   *   把它跟「用户主动开」区分开。留着是给后续阶段接 resize 时不用改状态形状。
+   * ⚠️ 目前**只写不读**：resize 监听只重新 clamp 宽度（`reclampPanelWidths`），没有
+   *   「自动关开面板」这回事，也就没有第二个人把它跟「用户主动开」区分开。
+   *   留着是给后续阶段接 resize 自动关开时不用改状态形状。
    */
   openedManually: boolean;
-  /** 面板宽度档位（窄/宽）——全局偏好，不按 session 分。 */
-  widePanels: Record<PanelId, boolean>;
+  /**
+   * 面板宽度（px）——**全局偏好**，不按 session 分。
+   * 写进来的一律已经 clamp 过（`setPanelWidth`）；读出来时 `useSessionPanels` 还会按当前
+   * 视口再 clamp 一次（防窗口变窄后第一帧还按旧宽度画）。
+   */
+  panelWidths: Record<PanelId, number>;
 }
 
 // ===========================================================================
@@ -181,6 +206,100 @@ function withPanel(
     : { workspace: cur.workspace, sidebar: next };
 }
 
+/** 另一个面板（两个面板互斥 ⇒ 开一个就得关另一个）。 */
+export function otherPanelId(panelId: PanelId): PanelId {
+  return panelId === "workspace" ? "sidebar" : "workspace";
+}
+
+/**
+ * **互斥地**打开 `panelId` + 挂 tab：另一个面板同时被关掉。
+ *
+ * 被关面板只把 `isOpen` 置 false —— `openTabs` / `activeTab` **原样保留**（走
+ * `applyClosePanel`），下次打开恢复原 tab。另一个面板本来就关着 ⇒ 原引用返回。
+ */
+export function applyExclusiveOpen(
+  panels: SessionPanelState,
+  panelId: PanelId,
+  tab: PanelTabKey,
+): SessionPanelState {
+  const opened = applyOpenTab(panels[panelId], tab);
+  const closedOther = applyClosePanel(panels[otherPanelId(panelId)]);
+  return panelId === "workspace"
+    ? { workspace: opened, sidebar: closedOther }
+    : { workspace: closedOther, sidebar: opened };
+}
+
+// ===========================================================================
+// 纯逻辑：面板宽度 clamp
+// ===========================================================================
+
+/**
+ * 面板默认宽度（px）—— 双击拖拽手柄回到这里。
+ *
+ * workspace 320 / sidebar 480：取第一阶段窄档（280 / 400）与宽档（360 / 560）的中间值
+ * （PM 2026-12-07 拍板）。
+ */
+export const PANEL_DEFAULT_WIDTH: Readonly<Record<PanelId, number>> = {
+  workspace: 320,
+  sidebar: 480,
+};
+
+/** 面板最窄能拖到多宽（px）。 */
+export const PANEL_MIN_WIDTH = 240;
+
+/** 面板最宽能拖到多宽（px）—— 与窗口宽度无关的硬上限。 */
+export const PANEL_MAX_WIDTH = 800;
+
+/** 聊天列至少要留多宽（px）—— 面板再宽也不许把消息流挤没。 */
+export const CHAT_MIN_WIDTH = 480;
+
+/**
+ * AppShell 左侧导航栏的**实际**宽度（px）。
+ *
+ * 出处：`components/layout/AppShell.tsx:78` `const SIDEBAR_WIDTH = "w-64"`（用在 :550 的
+ * `<aside aria-label="主导航">` 上）⇒ tailwind `w-64` = 16rem = **256px**。
+ * （`tailwind.config.ts` 没覆盖 `spacing`；`styles/globals.css:189` 的 `html` 也没改根字号
+ * ⇒ 1rem = 16px。）
+ * ⚠️ 那边改了宽度，这里要跟着改（`Browser.tsx:160` 的注释也写的是 256px，两处一致）。
+ */
+export const APP_SIDEBAR_WIDTH = 256;
+
+/**
+ * 当前视口宽度（px）；拿不到（非浏览器环境 / 0 / NaN）⇒ `null` ⇒ 只受硬上限 800 约束。
+ * ⚠️ 纯读 `window`，不订阅变化 —— resize 由 `useSessionPanels` 的监听负责。
+ */
+export function currentViewportWidth(): number | null {
+  if (typeof window === "undefined") return null;
+  const w = window.innerWidth;
+  return Number.isFinite(w) && w > 0 ? w : null;
+}
+
+/**
+ * 面板此刻**最宽**能到多少 px：
+ *
+ *   min(PANEL_MAX_WIDTH, 视口宽 − APP_SIDEBAR_WIDTH − CHAT_MIN_WIDTH)
+ *
+ * 窗口窄到连最小宽度都放不下（算出来 < 240）时以 `PANEL_MIN_WIDTH` 兜底 ——
+ * 此时聊天列会被挤（外层是 `min-w-0` 的 flex 列），比把面板压成一条缝合理。
+ */
+export function resolvePanelMaxWidth(viewportWidth: number | null): number {
+  if (viewportWidth == null || !Number.isFinite(viewportWidth)) {
+    return PANEL_MAX_WIDTH;
+  }
+  const room = Math.floor(viewportWidth - APP_SIDEBAR_WIDTH - CHAT_MIN_WIDTH);
+  return Math.max(PANEL_MIN_WIDTH, Math.min(PANEL_MAX_WIDTH, room));
+}
+
+/**
+ * 把任意 px 夹进 `[PANEL_MIN_WIDTH, resolvePanelMaxWidth(视口)]` 并取整。
+ * 非数字（NaN / ±Infinity）⇒ 落最小宽度（调用方应先挡掉，`setPanelWidth` 就是这么做的）。
+ */
+export function clampPanelWidth(px: number, viewportWidth: number | null): number {
+  if (!Number.isFinite(px)) return PANEL_MIN_WIDTH;
+  const max = resolvePanelMaxWidth(viewportWidth);
+  return Math.round(Math.min(Math.max(px, PANEL_MIN_WIDTH), max));
+}
+
 // ===========================================================================
 // 模块级 store
 // ===========================================================================
@@ -191,7 +310,7 @@ let snapshot: PanelStoreSnapshot = {
   activeSessionId: null,
   stateBySessionId: {},
   openedManually: false,
-  widePanels: { workspace: false, sidebar: false },
+  panelWidths: { ...PANEL_DEFAULT_WIDTH },
 };
 
 const listeners = new Set<Listener>();
@@ -247,7 +366,7 @@ export function setActiveSession(sessionId: string | null): void {
 }
 
 /**
- * 打开面板并显示某个 tab。
+ * 打开面板并显示某个 tab（**另一个面板同时被关掉** —— 两个面板互斥）。
  *
  * @param tab 不传 / 不是该面板的合法 tab ⇒ 恢复上次的 `activeTab`；一个都没开过 ⇒ 面板默认 tab。
  */
@@ -265,7 +384,7 @@ export function openTab(
       ? tab
       : resolveActiveTab(panel, panelId) ?? PANEL_TABS[panelId][0]?.key;
   if (!wanted) return;
-  commitSession(id, withPanel(cur, panelId, applyOpenTab(panel, wanted)), {
+  commitSession(id, applyExclusiveOpen(cur, panelId, wanted), {
     openedManually: true,
   });
 }
@@ -280,7 +399,11 @@ export function closePanel(sessionId: string | null, panelId: PanelId): void {
   commitSession(id, withPanel(cur, panelId, next));
 }
 
-/** 开 ⇄ 合（header 上的入口按钮用）。 */
+/**
+ * 开 ⇄ 合（header 上的入口按钮用）。
+ *
+ * 点**已开**的面板 = 只关它自己；点**另一个**面板 = 关当前 + 开它（走 `openTab` ⇒ 互斥）。
+ */
 export function togglePanel(sessionId: string | null, panelId: PanelId): void {
   const id = resolveSessionId(sessionId);
   if (!id) return;
@@ -289,13 +412,49 @@ export function togglePanel(sessionId: string | null, panelId: PanelId): void {
   else openTab(id, panelId);
 }
 
-/** 切面板宽度档位（窄 ⇄ 宽）。全局偏好，不按 session 分。 */
-export function setPanelWide(panelId: PanelId, wide: boolean): void {
-  if (snapshot.widePanels[panelId] === wide) return;
+/**
+ * 设面板宽度（px）。**全局偏好**，不按 session 分。
+ *
+ * 写进账本前一律 `clampPanelWidth`（[240, min(800, 视口宽 − 256 − 480)]）；
+ * clamp 完跟账本里的值一样 ⇒ 不写账、不广播。
+ *
+ * @param viewportWidth 不传 ⇒ 读 `window.innerWidth`（单测显式传，node 下没有 window）。
+ */
+export function setPanelWidth(
+  panelId: PanelId,
+  px: number,
+  viewportWidth: number | null = currentViewportWidth(),
+): void {
+  if (!Number.isFinite(px)) return;
+  const next = clampPanelWidth(px, viewportWidth);
+  if (snapshot.panelWidths[panelId] === next) return;
   snapshot = {
     ...snapshot,
-    widePanels: { ...snapshot.widePanels, [panelId]: wide },
+    panelWidths: { ...snapshot.panelWidths, [panelId]: next },
   };
+  emit();
+}
+
+/** 双击拖拽手柄：回到该面板的默认宽度（照样 clamp）。 */
+export function resetPanelWidth(
+  panelId: PanelId,
+  viewportWidth: number | null = currentViewportWidth(),
+): void {
+  setPanelWidth(panelId, PANEL_DEFAULT_WIDTH[panelId], viewportWidth);
+}
+
+/**
+ * 窗口 resize 时把**所有**面板宽度重新 clamp 一遍（面板不许把聊天列挤没）。
+ * 没变化 ⇒ 不写账、不广播（多个消费方各挂一个 resize 监听也不会互相打架）。
+ */
+export function reclampPanelWidths(
+  viewportWidth: number | null = currentViewportWidth(),
+): void {
+  const cur = snapshot.panelWidths;
+  const workspace = clampPanelWidth(cur.workspace, viewportWidth);
+  const sidebar = clampPanelWidth(cur.sidebar, viewportWidth);
+  if (workspace === cur.workspace && sidebar === cur.sidebar) return;
+  snapshot = { ...snapshot, panelWidths: { workspace, sidebar } };
   emit();
 }
 
@@ -309,7 +468,7 @@ export function __resetPanelStoreForTest(): void {
     activeSessionId: null,
     stateBySessionId: {},
     openedManually: false,
-    widePanels: { workspace: false, sidebar: false },
+    panelWidths: { ...PANEL_DEFAULT_WIDTH },
   };
   emit();
 }
