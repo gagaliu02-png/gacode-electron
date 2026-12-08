@@ -134,6 +134,9 @@ const RULES: Record<string, Rule> = {
     string: ['tabId', 'url'],
     maxLength: { tabId: 200, url: 2000 },
   },
+  // ★ [T-338] 列标签：**只读、零参数** ⇒ 明确不接受任何入参
+  //   （留空表 ⇒ 模型塞任何字段都会被 fail-fast 拒掉）。
+  pc_browser_tabs: {},
   pc_system_info: {},
   pc_process_list: {},
 };

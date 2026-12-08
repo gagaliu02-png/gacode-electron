@@ -251,6 +251,44 @@ export function normalizeBrowserUrl(raw: unknown): string {
   return parsed.toString();
 }
 
+// ===========================================================================
+// ★ [T-338] 读**实时**页面状态的小工具（复用于 open 复用分支 / tabs / back）
+//
+// ## 为什么不能只信池里登记的 `entry.url`
+//
+//   池里的 `entry.url` 只在三个地方被写：`open()`、渲染层地址栏的
+//   `gacode:navigate-browser-tab`、以及 scope 内新建。**页面自己点链接跳走的**
+//   不会回头改它（`did-navigate` 只写诊断里的 `currentUrl`）⇒ 登记值会过时。
+//   ⇒ 凡是「要告诉模型**现在在哪一页**」的地方，都优先读实时值（`location.href`）。
+// ===========================================================================
+
+/** 读实时 URL 的固定脚本（⛔ 模型参数不进 JS）。 */
+const LOCATION_HREF_SCRIPT = 'location.href';
+
+/** 读一条活 tab 的**实时** URL（没接线 / 读失败 ⇒ 空串，绝不抛）。 */
+async function readLiveTabUrl(tabId: string): Promise<string> {
+  if (!pool?.evalInTab) return '';
+  try {
+    const v = await pool.evalInTab(tabId, LOCATION_HREF_SCRIPT);
+    return typeof v === 'string' ? v : '';
+  } catch {
+    return '';
+  }
+}
+
+/** 从池里按 tabId 找条目（池没接线 / 读失败 ⇒ `null`）。 */
+function findPoolEntry(tabId: string): BrowserTabEntry | null {
+  if (!pool) return null;
+  try {
+    for (const [id, entry] of pool.entries()) {
+      if (id === tabId) return entry;
+    }
+  } catch {
+    /* 池刚销毁 / 遍历失败 ⇒ 当没有 */
+  }
+  return null;
+}
+
 /** 池里有没有一个还活着、且正开着这个 url 的 tab。 */
 export function findLiveTabId(
   entries: Iterable<[string, BrowserTabEntry]> | null,
@@ -347,6 +385,10 @@ export async function pcBrowserOpen(
     if (reused) {
       let title = '';
       try { title = pool.titleOf?.(reused) || ''; } catch { /* tab 刚好销毁 ⇒ 空标题 */ }
+      // ★ [T-338] 拿复用目标**当前实际** URL：优先实时值（页面自己跳走过 ⇒
+      //   池里登记的 `entry.url` 会过时），读不到再退回登记值。
+      const entryUrl = findPoolEntry(reused)?.url || url;
+      const actualUrl = await readLiveTabUrl(reused);
       // ⛔ [T-340-pc · 2026-12-08] 删除 `pool.focus(reused)`。
       //   旧注释（T-027）说「复用也要让用户看得见，否则用户毫无感知」—— 现在这个目的
       //   由**另一条路**达成了：主进程发 `gacode:browser-tab-opened` ⇒ AppShell 收到后
@@ -357,7 +399,15 @@ export async function pcBrowserOpen(
       return {
         status: 'ok',
         exitCode: 0,
-        stdout: JSON.stringify({ tool: 'pc_browser_open', url, tabId: reused, reused: true, title }),
+        stdout: JSON.stringify({
+          tool: 'pc_browser_open', url, tabId: reused, reused: true, title,
+          // ★ [T-338] 让模型知道它复用到了**什么东西** —— 只回 `reused:true` +
+          //   请求的 url 等于什么都没说：复用的那条 tab 可能已经自己跳走了。
+          reusedFrom: { tabId: reused, title, url: actualUrl || entryUrl },
+          message: actualUrl
+            ? `已复用已打开的标签「${title || reused}」（当前页：${actualUrl}）`
+            : `已复用已打开的标签「${title || reused}」`,
+        }),
       };
     }
 
@@ -1318,6 +1368,156 @@ export async function pcBrowserDiagnose(
 }
 
 // ===========================================================================
+// ★ [T-338] pc_browser_tabs —— 「现在到底开着哪些页面」（只读）
+//
+// ## 病根（跨会话真实反馈）
+//
+//   全仓没有「列出已打开 tab」的能力 ⇒ 模型只能靠 `pc_browser_open` 的
+//   `reused` 布尔猜、「现在有哪些页面我可以用」。tab 被用户关掉 / 自己跳走 /
+//   另一个 scope 里开着同一站点 —— 模型全是瞎的，只能反复 open 试。
+//
+// ## 为什么只列**本 scope**
+//
+//   主进程是单实例单窗口，多个 gaclaw 会话**共用一个 tab 池**（T-339 的 scope 隔离）。
+//   跨 scope 列出来 ⇒ 会话 A 能看到用户在会话 B 里开的页面（跨会话泄露）。
+//
+// ## 数据来源
+//
+//   池已经有 `entries()`（`gacode:list-browser-tabs-by-scope` 背后也是它）
+//   ⇒ 端侧自己按 scope 过滤即可，**不需要动主进程接线**。
+// ===========================================================================
+
+/** `pc_browser_tabs` 列表里的一项（给模型看的形状）。 */
+export interface BrowserTabDescriptor {
+  tabId: string;
+  title: string;
+  /** 实时 URL（读不到 ⇒ 池里登记的 url，可能过时——已在 message 里说明）。 */
+  url: string;
+  scope: string;
+  /** 是不是该 scope 当前 active 的那条。 */
+  active: boolean;
+}
+
+/**
+ * ★ [T-338] `pc_browser_tabs` 的硬限长（防上下文顶爆 —— 本文件的既有纪律：
+ * 端侧回传前就截断，⛔ 不许把无上限内容塞进模型上下文）。
+ *
+ * 对齐 `pc_browser_snapshot` 的同级预算（它总上限 12 KB）：
+ * 20 条 ×（300 url + 80 title + tabId/字段）≈ 最坏 9 KB 量级。
+ * 20 条 tab 在单窗口里已经是「用户开了几十个页面」的极端情况。
+ */
+export const TABS_LIMITS = {
+  MAX_TABS: 20,
+  TITLE_CHARS: 80,
+  URL_CHARS: 300,
+} as const;
+
+/** 字符串按字符截断（超长补省略号）。 */
+function clampChars(v: unknown, max: number): string {
+  const s = typeof v === 'string' ? v : '';
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+/**
+ * ★ [T-338] 从池条目里挑出**某个 scope** 的活 tab，并按「active 优先 → lastUsedAt 倒序」排。
+ *
+ * ⚠️ 纯函数（不 await、不碰 electron）⇒ 单测直接喂假条目。
+ * ⚠️ `entry.scope === undefined`（老池 / 单测假条目）**按通配处理**（跟
+ *    `findReusableTabId` 的判定同口径）—— 那种条目没有归属信息，不算别人的页面。
+ * ⚠️ 已销毁的 webContents 一律跳过（用户关掉了 ⇒ 不是「开着的 tab」）。
+ */
+export function collectScopeTabs(
+  entries: Iterable<[string, BrowserTabEntry]> | null,
+  scope: string,
+  activeTabId: string | null,
+): BrowserTabDescriptor[] {
+  if (!entries) return [];
+  // ⚠️ **单趟遍历**：`entries` 可能是 `Map.prototype.entries()` 这种一次性迭代器
+  //    （同一对象再迭代一次直接 done）⇒ 先物化成数组再用。
+  const collected: Array<{ tab: BrowserTabDescriptor; order: number }> = [];
+  for (const [tabId, entry] of entries) {
+    if (!entry) continue;
+    try {
+      if (!entry.view || entry.view.webContents.isDestroyed()) continue;
+    } catch {
+      continue; // 销毁瞬间读 isDestroyed 抛 ⇒ 当死了
+    }
+    if (entry.scope !== undefined && entry.scope !== scope) continue;
+    collected.push({
+      tab: {
+        tabId,
+        title: '',
+        url: entry.url,
+        scope: entry.scope ?? scope,
+        active: activeTabId !== null && tabId === activeTabId,
+      },
+      order: entry.lastUsedAt ?? entry.createdAt ?? 0,
+    });
+  }
+  // 排序：active 排最前，其余 lastUsedAt 倒序（再退到 createdAt）。
+  collected.sort((a, b) => {
+    if (a.tab.active !== b.tab.active) return a.tab.active ? -1 : 1;
+    return b.order - a.order;
+  });
+  return collected.map((c) => c.tab);
+}
+
+/**
+ * ★ [T-338] `pc_browser_tabs` —— 列出本会话 scope 下**已打开**的浏览器标签（只读）。
+ *
+ * 空列表是**合法状态**（不是错误）⇒ `status:'ok'` + `tabs: []`。
+ * ⛔ 不改页面、不改池（只读 `entries()` + 读实时 URL）。
+ */
+export async function pcBrowserTabs(
+  _rawArgs: Record<string, unknown> | null,
+  ctx?: BrowserToolContext,
+): Promise<ClientToolResult> {
+  if (!pool) {
+    return { status: 'error', error: '浏览器池还没接线（主进程未就绪）—— 请稍后重试' };
+  }
+  const scope = browserScopeFor(ctx);
+  const activeTabId = activeTabIdInScope(ctx);
+
+  let entries: Iterable<[string, BrowserTabEntry]> | null = null;
+  try {
+    entries = pool.entries();
+  } catch (e) {
+    return { status: 'error', error: `读取浏览器标签失败: ${(e as Error).message}` };
+  }
+
+  const tabs = collectScopeTabs(entries, scope, activeTabId);
+
+  // 标题 + **实时** URL：池里登记的 url 会被页面自己跳走而变得过时
+  // （`did-navigate` 只写诊断里的 currentUrl，不改 `entry.url`）⇒ 优先读实时值。
+  // ⚠️ 只对**将要回传的**那些 tab 读实时值（截断之后再读，不白跑脚本）。
+  const shown = tabs.slice(0, TABS_LIMITS.MAX_TABS);
+  for (const tab of shown) {
+    try { tab.title = pool.titleOf?.(tab.tabId) || ''; } catch { tab.title = ''; }
+    const live = await readLiveTabUrl(tab.tabId);
+    if (live) tab.url = live;
+    // 回传前硬限长（本文件既有纪律：⛔ 不把无上限内容塞进上下文）
+    tab.title = clampChars(tab.title, TABS_LIMITS.TITLE_CHARS);
+    tab.url = clampChars(tab.url, TABS_LIMITS.URL_CHARS);
+  }
+
+  const hidden = Math.max(0, tabs.length - shown.length);
+  return {
+    status: 'ok',
+    exitCode: 0,
+    stdout: JSON.stringify({
+      tool: 'pc_browser_tabs',
+      scope,
+      count: tabs.length,
+      tabs: shown,
+      ...(hidden ? { truncated: hidden, more: `还有 ${hidden} 个标签未列出（只回前 ${TABS_LIMITS.MAX_TABS} 个）` } : {}),
+      message: tabs.length
+        ? `当前 scope（${scope}）下有 ${tabs.length} 个标签；active 的排在最前面。`
+        : `当前 scope（${scope}）下没有打开的标签 —— 需要的话先 pc_browser_open 打开一个页面。`,
+    }),
+  };
+}
+
+// ===========================================================================
 // M2 · pc_browser_act —— 信任输入注入（click / type） + 危险动作闸门
 // ===========================================================================
 
@@ -1622,11 +1822,101 @@ export function judgeClickHit(
 /**
  * [T-060] 浏览器**回退**：固定脚本 history.back()（模型参数不进 JS）。
  * 不开放 Alt+Left 组合键（会误触系统/地址栏快捷键），只在当前活 tab 内回退一步。
+ *
+ * ★ [T-338] 拆成「读状态 → back → 再读状态 → 判定」四步：旧版脚本
+ *   `history.back(); return location.href` 是**同步读**，拿到的一定是 back **之前**的 URL
+ *   ⇒ 回退到底有没有生效，模型完全看不出来（没有历史时 history.back() 也不会报错）。
  */
 const BACK_SCRIPT = `(() => {
   history.back();
-  return { url: location.href, title: document.title || '' };
+  return true;
 })()`;
+
+/**
+ * ★ [T-338] 读页面状态（URL / 标题 / `history.length`）。
+ *
+ * ⚠️ `history.length` 只是**辅助判据**（不是充分条件，见 `judgeBackNavigation` 注释）。
+ */
+const BACK_PROBE_SCRIPT = `(() => {
+  let len = NaN;
+  try { len = history.length; } catch (e) { len = NaN; }
+  return { url: location.href, title: document.title || '', historyLength: len };
+})()`;
+
+/** ★ [T-338] `history.back()` 之后第一拍的等待（异步导航，紧接着同步读必然是旧值）。 */
+export const BACK_CONFIRM_DELAY_MS = 300;
+/** ★ [T-338] 有历史但 URL 还没变 ⇒ 再多等几拍（慢页面 / 客户端路由）。 */
+export const BACK_CONFIRM_POLLS = 4;
+/** 每一拍重读的间隔。 */
+const BACK_CONFIRM_POLL_MS = 250;
+
+/** `history.back()` 前后各读一次的状态。 */
+export interface BackProbeState {
+  url: string;
+  title: string;
+  /** `history.length`（读不到 ⇒ `NaN`）。 */
+  historyLength: number;
+}
+
+/** 单拍等待（`node --test` 里也走真定时器 —— 300ms 可接受）。 */
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * ★ [T-338] 判定「回退到底有没有生效」—— 纯函数（可单测，不碰池）。
+ *
+ * @returns `null` = 成功（URL 变了）；否则是**给模型看的**人话原因。
+ *
+ * ## 为什么还要 `history.length` 这一级
+ *
+ *   `urlAfter === urlBefore` 有两种截然的成因，模型要做的下一步完全相反：
+ *   - **没有可回退的历史**（这条 tab 的第一页）⇒ 该改用 `pc_browser_open` 直接开目标页；
+ *   - **有历史但回退没生效**（SPA 路由拦截了 `history.back` / 页面自己又跳回来）
+ *     ⇒ 该先 `pc_browser_snapshot` 确认页面现在是什么状态。
+ *   只报「URL 没变」等于把这两种情况糊成一条，模型只能瞎猜。
+ *
+ * ⚠️ `history.length` **不是**可靠的判据（如实交代）：
+ *   - 它数的是**整个会话**的历史条数，不是这条 tab 可回退的步数；用户在同一 tab
+ *     里来回跳几次之后，`length` 可能远大于 1 但**已经退无可退**（长度不随前进/后退缩短）；
+ *   - 新开的 tab / `about:blank` 起点在某些情况下报 2 而不是 1；
+ *   - 跨域 iframe / SPA（pushState）里长度与真实可回退步数无关。
+ *   ⇒ 所以它**只在 `url` 没变时**用来区分上面两种成因；`url` 变了就一律算成功。
+ */
+export function judgeBackNavigation(input: {
+  urlBefore: string;
+  urlAfter: string;
+  historyLength: number;
+}): string | null {
+  const { urlBefore, urlAfter, historyLength } = input;
+  if (urlAfter && urlAfter !== urlBefore) return null; // 真的换页了 ⇒ 成功
+  const noHistory = Number.isFinite(historyLength) && historyLength <= 1;
+  if (noHistory) {
+    return (
+      '没有可回退的历史（当前页就是这条 tab 的第一页）'
+      + ' —— history.back() 什么也没做。请改用 pc_browser_open 直接打开目标页。'
+    );
+  }
+  return (
+    '回退没有生效：URL 未变化'
+    + `（history.length=${Number.isFinite(historyLength) ? historyLength : '未知'}，` +
+    '可能页面用 SPA 路由，history.back 被拦截；也可能是慢页面还没跳完）'
+    + ' —— 先 pc_browser_snapshot 确认当前页，再决定是重试还是 pc_browser_open 目标页。'
+  );
+}
+
+/** 读一拍页面状态（脚本没回对象 ⇒ `null`）。 */
+async function probeBackState(tabId: string): Promise<BackProbeState | null> {
+  if (!pool?.evalInTab) return null;
+  const raw = (await pool.evalInTab(tabId, BACK_PROBE_SCRIPT)) as Partial<BackProbeState> | null;
+  if (!raw || typeof raw !== 'object') return null;
+  const len = Number(raw.historyLength);
+  return {
+    url: typeof raw.url === 'string' ? raw.url : '',
+    title: typeof raw.title === 'string' ? raw.title : '',
+    historyLength: Number.isFinite(len) ? len : NaN,
+  };
+}
 
 /**
  * [T-060] 浏览器窗口前后台工具：截图/操作前把实例拉到前台，用完后再最小化回去。
@@ -1672,13 +1962,61 @@ export async function pcBrowserBack(
   //    `sendInputEvent` 照样能打中页面（探针验证 keys=["b"]），CDP 键盘同样可用（["a"]）。
   //    旧注释「必须顶层可见才点得中」是**错的** —— 那套 activate 唯一效果是抢用户焦点。
   try {
-    const info = await pool.evalInTab(tabId, BACK_SCRIPT) as { url?: string; title?: string };
+    // ① 注入**前**读一次（同步读 location.href 是旧值的老 bug 就在这里修：
+    //    必须先把「回退前在哪」记下来，才能和「回退后在哪」比）。
+    const before = await probeBackState(tabId);
+    if (!before) {
+      return { status: 'error', error: '回退失败: 读不到页面当前状态（注入脚本没有返回对象）' };
+    }
+
+    // ② 发起回退（脚本里只调 history.back()，不回读任何东西 —— 同步读必然拿旧值）。
+    await pool.evalInTab(tabId, BACK_SCRIPT);
+
+    // ③ 等一拍再读（`history.back()` 是**异步导航**）。
+    await sleep(BACK_CONFIRM_DELAY_MS);
+    let after = (await probeBackState(tabId)) ?? before;
+
+    // ④ 有历史但 URL 还没变 ⇒ 再等几拍（慢页面 / 客户端路由）。
+    //    ⚠️ 判据是 `judgeBackNavigation`（纯函数）—— 它只在 url 没变时才看 history.length。
+    //    ⚠️ 「没有可回退的历史」不再多等 —— 再等也不会变，白让模型多等 1 秒。
+    const noHistory = Number.isFinite(after.historyLength) && after.historyLength <= 1;
+    if (!noHistory) {
+      for (let i = 0; i < BACK_CONFIRM_POLLS; i += 1) {
+        const stillStuck = judgeBackNavigation({
+          urlBefore: before.url,
+          urlAfter: after.url,
+          historyLength: after.historyLength,
+        }) !== null;
+        if (!stillStuck) break;
+        await sleep(BACK_CONFIRM_POLL_MS);
+        after = (await probeBackState(tabId)) ?? after;
+      }
+    }
+
+    const urlAfter = after.url || '';
+    const reason = judgeBackNavigation({
+      urlBefore: before.url,
+      urlAfter,
+      historyLength: after.historyLength,
+    });
+
+    if (reason) {
+      // ⛔ 不是 ok：回退**没有生效**。旧版这里回 status:'ok' + 旧 URL + 一句
+      //    「请随后 snapshot 确认」 ⇒ 模型以为退成功了（2026-12 真机踩过）。
+      return { status: 'error', error: `回退失败: ${reason}` };
+    }
+
     return {
       status: 'ok', exitCode: 0,
       stdout: JSON.stringify({
         tool: 'pc_browser_back', tabId,
-        url: info?.url || '', title: info?.title || '',
-        message: '已发起历史回退（history.back）；页面可能异步导航，请随后 pc_browser_snapshot 确认当前页面。',
+        // ★ 保留 urlBefore/urlAfter 两个字段 ⇒ 模型能看出「退了多远」；
+        //   `url` = **真实的**新地址（⛔ 不是 urlBefore —— 那是本行改造前的 bug）。
+        urlBefore: before.url,
+        urlAfter,
+        url: urlAfter,
+        title: after.title || '',
+        message: `已回退到上一页：${urlAfter}`,
       }),
     };
   } catch (e) {

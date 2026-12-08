@@ -52,7 +52,7 @@ import {
   jobStop,
   startBackgroundJob,
 } from './backgroundJobs.ts';
-import { pcBrowserOpen, pcBrowserSnapshot, pcBrowserAct, pcBrowserClose, pcBrowserFocus, pcBrowserShot, pcBrowserBack, pcBrowserWindow, pcBrowserDiagnose } from './browser.ts';
+import { pcBrowserOpen, pcBrowserSnapshot, pcBrowserAct, pcBrowserClose, pcBrowserFocus, pcBrowserShot, pcBrowserBack, pcBrowserWindow, pcBrowserDiagnose, pcBrowserTabs } from './browser.ts';
 import { listClaudeSessions, readTranscriptTail, summarizeSession, transcriptPath, waitForFirstAssistantReply } from './claudeCodeSession.ts';
 import { findSession, sendPeerMessage, sendPeerAppend, sendPeerControl } from './claudeCodePeer.ts';
 import { resolveClaudeBinary } from './claudeService.ts';
@@ -1617,6 +1617,8 @@ const DEFAULT_TIMEOUT_MS: Record<string, number> = {
   pc_browser_window: 15000,
   // ★ [T-338 Step1] 加载诊断（纯内存读，毫秒级）—— 超时给短
   pc_browser_diagnose: 15000,
+  // ★ [T-338] 列标签：纯内存读 + 读实时 URL（每条 tab 一拍）—— 短超时
+  pc_browser_tabs: 15000,
   // [2026-11-17 · T-020] Claude Code 管控端侧工具
   pc_cc_sessions: 30000,
   pc_cc_read: 60000,
@@ -1713,6 +1715,8 @@ export async function executeClientTool(
     case 'pc_browser_snapshot': return pcBrowserSnapshot(args, { sessionId: opts?.sessionId ?? null });
     // ★ [T-338 Step1] 完整加载诊断（「为什么打不开/白屏」）
     case 'pc_browser_diagnose': return pcBrowserDiagnose(args, { sessionId: opts?.sessionId ?? null });
+    // ★ [T-338] 只读：列出本会话 scope 下已打开的 tab
+    case 'pc_browser_tabs': return pcBrowserTabs(args, { sessionId: opts?.sessionId ?? null });
     case 'pc_browser_act': return pcBrowserAct(args, { sessionId: opts?.sessionId ?? null });
     // [T-060] 浏览器回退（固定脚本 history.back，不开放 Alt+Left 组合键）
     case 'pc_browser_back': return pcBrowserBack(args, { sessionId: opts?.sessionId ?? null });
