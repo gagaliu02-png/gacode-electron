@@ -91,9 +91,10 @@ nativeTheme.themeSource = 'dark';
 
 // ★ [T-341 MCP-1] 给「点点」这类外部 MCP 用的 CDP 端口。
 //
-// 做法：让 Chromium 自己挑端口（`--remote-debugging-port=0`），真实端口写到 userData 下
-// 的 `DevToolsActivePort`，ready 后再解析（resolveCdpPortAsync）。比「先探测空闲端口再让
-// Chromium 用」安全：后者有 TOCTOU 竞态 —— 探测到端口后可能被别的进程抢先占用。
+// 做法：让 Chromium 自己挑端口（`--remote-debugging-port=0`），只在 127.0.0.1 监听。
+// 解析走 resolveCdpPortAsync：优先读 `DevToolsActivePort`；Electron 32 dev 实测不写该文件，
+// 此时兜底反查「当前进程自己监听的 loopback 端口 + /json/version 是 DevTools」。
+// 比「先探测空闲端口再让 Chromium 用」安全：后者有 TOCTOU 竞态 —— 探测到端口后可能被别的进程抢先占用。
 //
 // 安全边界（务必看清）：
 //   · 只绑 127.0.0.1（remote-debugging-address），不监听外网；
@@ -1508,15 +1509,16 @@ app.whenReady().then(async () => {
   registerClientToolIpc();
 
   // ★ [T-341 MCP-1] 把内置浏览器的真实 CDP 端口同步给「点点」（xhs-dots MCP）。
-  //   Chromium 在 ready 时把 port=0 分配到的实际端口写进 DevToolsActivePort；
+  //   优先 DevToolsActivePort；Electron 32 dev 下不写文件时，反查当前进程自己的
+  //   127.0.0.1 LISTENING 端口并用 /json/version 确认是真 DevTools endpoint。
   //   解析失败只 warn，不影响 PC 启动（点点没装/用户没配时本来就是静默跳过）。
   //   ⚠️ 放在 registerClientToolIpc() 附近（都在 ready 里）：点点可能已经在跑（旧端口），
   //      提前同步 + 重启，后续派单才能连到新端口。
   try {
-    const { port } = await resolveCdpPortAsync(app.getPath('userData'));
+    const { port, source } = await resolveCdpPortAsync(app.getPath('userData'));
     if (port !== null) {
       syncProviderCdpPort('xhs-dots', port);
-      console.log(`[T-341] CDP 端口 ${port} 已同步给 xhs-dots（仅 loopback）`);
+      console.log(`[T-341] CDP 端口 ${port} 已同步给 xhs-dots（仅 loopback，来源=${source || 'unknown'}）`);
     } else {
       console.warn('[T-341] 无法解析内置浏览器 CDP 端口，xhs-dots 仍旧配置；本次启动点点可能自己拉起 Chrome');
     }
