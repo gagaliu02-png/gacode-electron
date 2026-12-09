@@ -64,6 +64,10 @@ import { acquirePersistentSession, closePersistentSession, listPersistentSession
 import { validateClientToolArgs } from './clientToolArgs.ts';
 // [client-mcp-poc] 端侧 MCP provider runner（本机 provider 配置 + 常驻子进程）
 import { callMcpTool } from './mcpProviders.ts';
+// ★ [T-344] xhs-dots 专用 P0 风控护栏（串行 / 冷却 / 限额 / 风险熔断）。
+//   只拦 `providerId === 'xhs-dots'`；其它 provider 完全不受影响。
+//   `mcpCallErrorText()` 把「护栏拒绝」和「provider 故障」分开回给模型。
+import { withXhsRiskGuard, mcpCallErrorText } from './mcpRiskGuard.ts';
 import type { PeerReplyTo } from './claudeResultFormat.ts';
 import { buildNotifyPeerMessageContent } from './claudeResultFormat.ts';
 // ★ [T-154-cc] 「端侧兜底」采集器 —— notify_when_idle / pc_cc_new 的结果回投。
@@ -1772,6 +1776,10 @@ export async function executeClientTool(
  * ⛔ 服务端只下发 providerId / toolName / input —— command/args/env 全在本机
  *    `mcp-providers.json` 里，服务端拿不到「在你机器上执行任意命令」的能力。
  * ⛔ 未配置的 provider、未在 tools/list 里的 tool 一律拒绝（fail-closed）。
+ *
+ * ★ [T-344] xhs-dots 额外过一层本地风控护栏（`mcpRiskGuard.ts`）：
+ *   串行 / 冷却 / 限额 / 风险熔断。护栏自己拒绝时返回 status:'error'，
+ *   **不会**把「护栏内部坏了」当成放行（fail closed）。
  */
 async function pcMcpCall(args: Record<string, unknown>): Promise<ClientToolResult> {
   const providerId = typeof args.providerId === 'string' ? args.providerId.trim() : '';
@@ -1780,13 +1788,13 @@ async function pcMcpCall(args: Record<string, unknown>): Promise<ClientToolResul
   if (!providerId) return fail('pc_mcp_call 缺少 providerId');
   if (!toolName) return fail('pc_mcp_call 缺少 toolName');
   try {
-    const result = await callMcpTool(providerId, toolName, input);
+    const result = await withXhsRiskGuard(providerId, toolName, () => callMcpTool(providerId, toolName, input));
     return {
       status: 'ok',
       // 服务端会按 MCP content 折叠；这里原样传回，保持与服务器端 MCP 一致的形状。
       stdout: JSON.stringify({ content: result.content, isError: result.isError }),
     };
   } catch (e) {
-    return fail(`端侧 MCP 调用失败：${(e as Error).message}`);
+    return fail(mcpCallErrorText(e));
   }
 }
