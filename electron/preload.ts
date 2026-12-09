@@ -295,6 +295,12 @@ contextBridge.exposeInMainWorld('gacode', {
     ipcRenderer.invoke('gacode:mcp-install-commit', args),
   mcpUninstall: (providerId: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('gacode:mcp-uninstall', providerId),
+
+  // [MCP 云端绑定] 手动同步 / 回读本机 provider 清单（云端跟随，端侧唯一真值源）。
+  mcpCloudSync: (): Promise<{ ok: boolean; error?: string; synced?: number }> =>
+    ipcRenderer.invoke('gacode:mcp-cloud-sync'),
+  mcpCloudRead: (): Promise<{ ok: boolean; error?: string; bindings?: unknown[] }> =>
+    ipcRenderer.invoke('gacode:mcp-cloud-read'),
 } satisfies GacodeBridge);
 
 console.log('[gacode-electron] preload loaded');

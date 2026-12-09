@@ -58,6 +58,8 @@ import {
   readProviders,
 } from './mcpProviders.ts';
 import type { ProviderRuntimeStatus } from './mcpProviders.ts';
+// [MCP 云端绑定] 端侧安装/变更/删除后立即上报；回读用于一致性校验。
+import { syncMcpBindingsToCloud, readMcpBindingsFromCloud } from './mcpCloudSync.ts';
 import { mcodeStatus } from './mcodeBridge.ts';
 import { qmtAvailable } from './qmtBridge.ts';
 
@@ -67,6 +69,8 @@ export interface McpStatusSnapshot {
   claudeHook: { installed: boolean; port: number | null; running: boolean };
   minimaxHook: { configured: boolean; running: boolean; detail?: string };
   qmt: { available: boolean };
+  /** 云端同步状态（可选；老 UI 不读也不受影响）。 */
+  cloudSync?: { ok: boolean; error?: string; at: number };
   /** 采集时间戳（epoch ms），UI 显示「刚刚更新」用。 */
   at: number;
 }
@@ -226,6 +230,9 @@ export function registerClientToolIpc(): void {
 
   // —— [T-341 · MCP-3] MCP 服务状态面板（纯读快照，不启动任何服务）——
   ipcMain.handle('gacode:mcp-status', async (): Promise<McpStatusSnapshot> => collectMcpStatus());
+  // [MCP 云端绑定] 手动触发上报 / 回读（UI 可选调用；失败如实返回，不抛）。
+  ipcMain.handle('gacode:mcp-cloud-sync', async () => syncMcpBindingsToCloud());
+  ipcMain.handle('gacode:mcp-cloud-read', async () => readMcpBindingsFromCloud());
 
   // ★ [T-341 · MCP 快插安装] 三步流程：probe → 用户勾选 → commit（写盘）。
   //   ⛔ 安全边界：command/args/env/cwd 只来自渲染层（用户在本机表单里填的）——
@@ -257,6 +264,7 @@ export function registerClientToolIpc(): void {
           cwd: typeof input?.cwd === 'string' && input.cwd ? input.cwd : undefined,
           toolAllowlist: [], // fail-closed：不勾选任何工具
         });
+        void syncMcpBindingsToCloud(); // 安装即同步（失败不阻断本机）
         return { ok: true };
       } catch (e) {
         return { ok: false, error: (e as Error).message };
@@ -298,6 +306,7 @@ export function registerClientToolIpc(): void {
         if (!existing) return { ok: false, error: '请先探测工具（配置未落盘）' };
         // ★ 只在已有配置上补白名单 —— 不重新接收 command/args/env（服务端无从注入）。
         upsertProvider(providerId, { ...existing, toolAllowlist: allow });
+        void syncMcpBindingsToCloud(); // 工具白名单变更 ⇒ 立即重新对账
         return { ok: true };
       } catch (e) {
         return { ok: false, error: (e as Error).message };
@@ -312,6 +321,7 @@ export function registerClientToolIpc(): void {
         const id = String(providerId || '');
         if (!isValidProviderId(id)) return { ok: false, error: '非法 providerId' };
         removeProvider(id);
+        void syncMcpBindingsToCloud(); // 删除 ⇒ 云端绑定同步移除
         return { ok: true };
       } catch (e) {
         return { ok: false, error: (e as Error).message };

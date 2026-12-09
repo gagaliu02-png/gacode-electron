@@ -368,6 +368,9 @@ export interface GacodeBridge {
     toolAllowlist: string[];
   }) => Promise<{ ok: boolean; error?: string }>;
   mcpUninstall: (providerId: string) => Promise<{ ok: boolean; error?: string }>;
+  /** [MCP 云端绑定] 手动把本机 provider 清单推到云端 / 回读云端记录。 */
+  mcpCloudSync: () => Promise<{ ok: boolean; error?: string; synced?: number }>;
+  mcpCloudRead: () => Promise<{ ok: boolean; error?: string; bindings?: unknown[] }>;
 }
 
 /** ★ [P6] 一条**正在本机跑**的端侧任务（多个会话的任务可以同时跑）。 */
