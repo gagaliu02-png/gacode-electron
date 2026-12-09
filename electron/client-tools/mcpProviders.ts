@@ -57,7 +57,7 @@ interface ProvidersFile {
   providers?: Record<string, McpProviderConfig>;
 }
 
-interface McpToolInfo {
+export interface McpToolInfo {
   name: string;
   description?: string;
   inputSchema?: unknown;

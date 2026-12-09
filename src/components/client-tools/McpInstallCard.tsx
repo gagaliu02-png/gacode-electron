@@ -66,6 +66,20 @@ export function McpInstallCard() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [syncText, setSyncText] = useState<string | null>(null);
+
+  const syncNow = useCallback(async () => {
+    if (!bridge?.mcpCloudSync) return;
+    setBusy(true);
+    try {
+      const r = await bridge.mcpCloudSync();
+      setSyncText(r.ok ? `已同步 ${r.synced ?? 0} 个 provider 到云端。` : `同步失败：${r.error || '未知错误'}`);
+    } catch (e) {
+      setSyncText(`同步失败：${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [bridge]);
 
   const refreshInstalled = useCallback(async () => {
     if (!bridge?.getMcpStatus) return;
@@ -319,6 +333,19 @@ export function McpInstallCard() {
         {notice && !error ? (
           <div className="px-4 pb-4 text-[11px] text-success">{notice}</div>
         ) : null}
+        {syncText ? (
+          <div className="px-4 pb-4 text-[11px] text-fg-muted">{syncText}</div>
+        ) : null}
+        <div className="px-4 pb-4">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void syncNow()}
+            className="text-[11px] text-fg-muted underline"
+          >
+            手动同步到云端
+          </button>
+        </div>
       </div>
     </section>
   );
