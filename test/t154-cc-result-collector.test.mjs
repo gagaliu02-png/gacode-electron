@@ -136,6 +136,9 @@ test('T154-COL-3 · 会话没了 ⇒ 也要投一条「没拿到结果」（不�
     taskId: 'TASK-2',
     sinceOffset: 0,
     businessSessionId: '1192',
+    // ⚠️ 默认有 60s 缺失宽限期（会话刚建时登记项可能还没写盘）⇒ 本用例要测「确实没了」，
+    //    显式把宽限期设 0 恢复「缺失即通知」。
+    missingGraceMs: 0,
   });
 
   await ccResultCollector.tickNow();
@@ -145,6 +148,36 @@ test('T154-COL-3 · 会话没了 ⇒ 也要投一条「没拿到结果」（不�
   assert.match(delivered[0].content, /transcript/, '通知要指向 transcript（结论可能还在里面）');
   assert.equal(ccResultCollector.hasPendingForSession('ffffffff-0000-0000-0000-000000000000'), false);
   ccResultCollector.cancel(key);
+});
+
+test('T154-COL-7 · ★ 会话登记项暂缺（刚建会话的窗口）⇒ 宽限期内不许立刻发「未回结果」', async () => {
+  // 事故（2026-12-15 · pendingId 4e20493e…）：pc_cc_new 起完会话就登记采集器，
+  // 此时 daemon worker 还没写 ~/.claude/sessions/<pid>.json ⇒ 采集器 tick 看到
+  // findSession() 为空 ⇒ 立刻发「未回结果」⇒ 把 unified 的 sync 派单抢先结账
+  // ⇒ 真实 D3 回来 409 ⇒ gaclaw waiter 120s 超时判 error。
+  // ⇒ 单次缺失不算「会话没了」：宽限期内继续等。
+  const delivered = [];
+  ccResultCollector.start(async (d) => { delivered.push(d); return { ok: true, duplicate: false }; });
+
+  const SID = SESSION_ID; // writeSessionFile() 写的就是这个 id 的登记项
+  const key = ccResultCollector.register({
+    sessionId: SID,
+    taskId: 'TASK-GRACE',
+    sinceOffset: 0,
+    businessSessionId: '1192',
+  });
+
+  await ccResultCollector.tickNow();
+  assert.equal(delivered.length, 0, '★ 宽限期内（登记项暂缺）不许发「未回结果」');
+  assert.equal(ccResultCollector.hasPendingForSession(SID), true, '仍算未回传（idle_sweep 不许回收）');
+
+  // 登记项随后出现（worker 起来了）⇒ 采集继续，不会收场
+  writeSessionFile();
+  await ccResultCollector.tickNow();
+  assert.equal(delivered.length, 0, '会话登记项出现后更不该收场');
+
+  ccResultCollector.cancel(key);
+  rmSync(join(SANDBOX_HOME, '.claude', 'sessions', '9999.json'), { force: true });
 });
 
 test('T154-COL-4 · 登记缺业务会话号 ⇒ 直接拒绝（无处可投的采集是假的）', () => {
