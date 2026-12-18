@@ -497,6 +497,24 @@ export interface ChatMessage {
    *   非补充行 ⇒ undefined（不是 null —— 键不存在 ≡ null 的口径）。
    */
   inboxId?: string | null;
+  /**
+   * ★ [T-399] 服务端 `metadata.emptyReply` —— 这一轮正常跑完但模型零产出。
+   *   服务端 `turn/snapshot.js` 每次快照都重算并写这个布尔键 ⇒ 历史行也能带。
+   *   缺失 / 非布尔 ⇒ undefined ⇒ 不渲染提示（老数据行为不变）。
+   */
+  emptyReply?: boolean;
+  /**
+   * ★ [T-399] 服务端 `metadata.terminalReason`（completed/cancelled/failed/…）——
+   *   `turn/snapshot.js` 只在终态写，历史行刷新后仍可渲染「已停止」等徽章。
+   */
+  terminalReason?: string | null;
+  /**
+   * ★ [T-400] 服务端 `metadata.stalled` —— 上游报过 `resume_failed`（这一轮只到中断前）。
+   *   服务端 `turn/snapshot.js` 在 `snapshot.resumeFailed===true` 时落 `metadata.stalled=true`
+   *   ⇒ 历史行刷新后仍能还原「未收到服务端回复，以上为中断前的内容」。
+   *   缺失 / 非 true ⇒ undefined（老数据 / 正常轮次行为不变）。
+   */
+  stalled?: boolean;
   phasesJson?: string | null;
   /**
    * ★ [T-175] **思考段数 / 工具调用次数**（服务端从 `phases_json` 数好给的）。
@@ -1190,6 +1208,11 @@ function mapHistoryRows(rawRows: HistoryRow[]): ChatMessage[] {
     //   「补充」那条 (服务端 flush 时写的 user 行) ⇒ 端侧算合成 id
     //   `supplement:<inbox_id>` ⇒ 跟直播时插的那条**是同一条** (不重复显示)。
     let inboxId: string | null | undefined;
+    // ★ [T-399] 终态标记 —— 服务端 metadata 里有就带，缺失当没有。
+    let emptyReply: boolean | undefined;
+    let terminalReason: string | null | undefined;
+    // ★ [T-400] 「这一轮没接回来」标记（服务端写 metadata.stalled）—— 只认严格 true。
+    let stalled: boolean | undefined;
     // ★ [T-040] 客户端身份（顶层 + metadata 两处都取）。
     let clientMsgId: string | null | undefined;
     if (m.metadata) {
@@ -1222,6 +1245,14 @@ function mapHistoryRows(rawRows: HistoryRow[]): ChatMessage[] {
         if (meta?.inbox_id != null && meta.inbox_id !== "") {
           inboxId = String(meta.inbox_id);
         }
+        // ★ [T-399] 终态标记：`emptyReply` 只认布尔 true（服务端每次重算写入），
+        //   `terminalReason` 只认非空字符串（轮次进行中服务端不写这个键）。
+        if (typeof meta?.emptyReply === "boolean") emptyReply = meta.emptyReply;
+        if (typeof meta?.terminalReason === "string" && meta.terminalReason) {
+          terminalReason = meta.terminalReason;
+        }
+        // ★ [T-400] 服务端 `metadata.stalled`（只认严格 true）⇒ 历史行还原「未收到服务端回复」。
+        if (meta?.stalled === true) stalled = true;
         if (typeof meta?.client_msg_id === "string" && meta.client_msg_id) {
           clientMsgId = meta.client_msg_id;
         }
@@ -1259,8 +1290,13 @@ function mapHistoryRows(rawRows: HistoryRow[]): ChatMessage[] {
       cardRef: cardRef ?? null,
       // ★ [订正 28 · L-28r] 这一行是「补充」(会话收件箱) ⇒ 端侧按它算合成 id。
       inboxId,
+      // ★ [T-399] 服务端终态标记 —— 刷新后仍可渲染「已停止」/「本轮没有内容」。
+      emptyReply,
+      terminalReason,
       // ★ [T-040] 客户端身份（顶层优先，metadata 兜底）。
       clientMsgId: clientMsgId ?? (typeof m.client_msg_id === "string" ? m.client_msg_id : null),
+      // ★ [T-400] 服务端「这一轮没接回来」标记 —— 刷新后仍显示「未收到服务端回复」。
+      stalled,
       // 阶段 8: 撤回态透传（MessageBubble 占位 + 关菜单）。
       recalled: m.recalled ?? false,
       recalledAt: m.recalled_at ?? null,

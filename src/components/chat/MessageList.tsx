@@ -161,6 +161,8 @@ export interface ChatMessageModel {
   thinkingCount?: number | null;
   /** 终态分类 (T-12)。 */
   terminalReason?: string | null;
+  /** ★ [T-399] 服务端终态帧/历史行带的「模型零产出」标记。 */
+  emptyReply?: boolean;
   /** 本轮开始时刻 (ms epoch) —— 本地时钟兜底用。 */
   startedAt?: number | null;
   /** 本轮**结束**时刻 (ms epoch) —— 本地时钟兜底用。 */
@@ -597,6 +599,7 @@ export function MessageList({
           !!(phasesLoadingIds && m.serverId && phasesLoadingIds.has(m.serverId))
         }
         terminalReason={m.terminalReason}
+        emptyReply={m.emptyReply}
         startedAt={m.startedAt}
         finishedAt={m.finishedAt}
         // ★ RC-5: 「未收到服务端回复」标注 (安卓同款 `stalled`)。
