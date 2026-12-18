@@ -1,5 +1,5 @@
 /**
- * lib/sse.ts — 阶段 2 SSE 流式客户端 + useChatStream hook
+ * lib/chat-stream.ts — SSE 流式客户端 + useChatStream hook（原文件名 lib/sse.ts，后改名）
  *
  * 目标: 接收 `/yinian/sessions/{id}/chat/stream` (POST) 返回的 text/event-stream,
  *        按 \n\n 切完整 event, 每个 event 里 data: 行 JSON.parse → ChatChunk,
@@ -43,8 +43,8 @@
  *   2. 循环结束后 flush 残留 buffer (server 不补 \n\n 就 close 那条路径仍要吃掉).
  *   3. done 帧有两类, 必须按 `done && messageId != null` 才是轮次终态。
  *   4. 收尾路径**只在 finally**, 不在循环内: 避免 reader loop 没退出就启动第二个 fetch 抢 socket。
- *   5. cancel 投递条件互斥:
- *        - 用户 abort + turnState.userStopped → USER_STOP (让服务端真的停下)
+ *   5. cancel 投递条件互斥 (现行字节见 finally 分支):
+ *        - 用户 abort + turnState.userStopped → STOP_TURN (T-044 起; 让服务端只停当前这一轮)
  *        - 收到轮次终态 + 没收到 cancel 帧 → ACK_DONE (收尾 ACK)
  *        - 其他情况 → 不发 (凭猜发任何一种都会误杀服务端 pending cancel)
  *   6. fetch signal 传 — 跟 web 同款恢复, 不依赖 err.name 区分 abort 和网络错。
@@ -358,8 +358,8 @@ export interface ChatStreamHandle {
   sendNoStream: (opts: UseChatStreamOptions) => Promise<SendNoStreamResult>;
   /**
    * 中止当前流. reason:
-   *   - "user"     用户主动按停止 → 走 USER_STOP
-   *   - "navigate" 组件卸载 / 切对话 → 仅 abort fetch, 不发 USER_STOP
+   *   - "user"     用户主动按停止 → 走 STOP_TURN（只停当前这一轮）
+   *   - "navigate" 组件卸载 / 切对话 → 仅 abort fetch, 不发取消意图
    */
   abort: (reason?: "user" | "navigate") => void;
 }
@@ -402,8 +402,8 @@ export function useChatStream(): ChatStreamHandle {
   //   现在挂在 ref 上, 且 handle 用 useMemo 固定身份。
   //
   // ⚠️ 发起流与**只读接入流**分两个 ref:
-  //   · `activeRef` = 本端**拥有**的那一轮 (自己发起的) ⇒ 中止要发 USER_STOP;
-  //   · `attachRef` = 本端**只读**接入的那一轮 (别的端起的) ⇒ 中止**照样**发 USER_STOP.
+  //   · `activeRef` = 本端**拥有**的那一轮 (自己发起的) ⇒ "user" 中止会发 STOP_TURN;
+  //   · `attachRef` = 本端**只读**接入的那一轮 (别的端起的) ⇒ "user" 中止**照样**发 STOP_TURN.
   //
   // ★ [批 G13-4 · 2026-11-08] 这里曾经写着「中止只掐本地读流, 绝不得掐服务端那一轮
   //   (契约 L-53)」—— **那是误读契约**:
@@ -411,7 +411,7 @@ export function useChatStream(): ChatStreamHandle {
   //     · **L-54「任何在线端 (含只读接入端) 都能中止」**;
   //     · **L-55(1) 中止必须「掐上游」(gaclaw 那一轮停)**, 且
   //       L-55(2) 豁免的是「别的端中止时**别掐我的连接**」, 不是「接入端不许中止」。
-  //   ⇒ 只读接入端按停止 ⇒ 发 DELETE intent=USER_STOP ⇒ 服务端掐上游 + 广播终态帧
+  //   ⇒ 只读接入端按停止 ⇒ 发 DELETE intent=STOP_TURN ⇒ 服务端掐上游 + 广播终态帧
   //     ⇒ 别的端也看得到「这一轮被停了」(L-55.3/4)。
   //   ⛔ 不发的话 = 服务端继续烧 token 跑完整轮并落库, 而界面显示已停 ⇒ 界面骗人。
   const activeRef = useRef<ActiveStream | null>(null);
@@ -422,10 +422,10 @@ export function useChatStream(): ChatStreamHandle {
     if (!active) return;
     if (reason === "user") {
       if (active.ownsTurn) {
-        // 发起流: 置 userStopped ⇒ 它自己的收尾路径 (finally) 会发 USER_STOP。
+        // 发起流: 置 userStopped ⇒ 它自己的收尾路径 (finally) 会发 STOP_TURN。
         active.turnState.userStopped = true;
       } else {
-        // ★ 只读接入流 (attach): 没有收尾路径 ⇒ **这里直接发** USER_STOP
+        // ★ 只读接入流 (attach): 没有收尾路径 ⇒ **这里直接发** STOP_TURN
         //   (契约 L-54 / L-55 —— 任何在线端都能中止, 且中止必须掐上游那一轮)。
         // ★ [T-044 · 2026-11-18] **STOP_TURN**（只停当前这一轮）—— 理由同上。
         sendCancelDelete(active.sessionId, "STOP_TURN");
@@ -741,7 +741,7 @@ export function useChatStream(): ChatStreamHandle {
       let ackDoneSent = false;
       const sendAckDoneOnce = () => {
         if (ackDoneSent) return;
-        // 用户中止 ⇒ 那是 USER_STOP 的事, 不许发 ACK (否则等于把「我停了」说成「这轮完了」)。
+        // 用户中止 ⇒ 那是 STOP_TURN 的事, 不许发 ACK (否则等于把「我停了」说成「这轮完了」)。
         if (ac.signal.aborted) return;
         // 收到过取消帧 ⇒ 这一轮是「被取消」的, 不发 ACK。
         if (sawCancel) return;
@@ -1004,10 +1004,10 @@ export function useChatStream(): ChatStreamHandle {
         clearInterval(startTimer);
         // ★ 收尾 cancel 投递 —— **必须在 finally 里** (照抄 web 定稿版 api.ts:1002-1021)。
         //   之前这段放在 try 体末尾 ⇒ 用户按「停止」时读流抛错直接跳过了它 ⇒
-        //   USER_STOP **从来没发出去过** ⇒ 服务端照样把这一轮跑完并落库,
+        //   停止意图 **从来没发出去过** ⇒ 服务端照样把这一轮跑完并落库,
         //   界面骗人 (web 侧 2026-10-14「停止按钮真停」修的就是这个)。
         //   跟 web 互斥路径完全一致:
-        //     ① user abort + 自己按了停止 → 发 USER_STOP (让服务端真的停)
+        //     ① user abort + 自己按了停止 → 发 STOP_TURN (让服务端真的停) [T-044 起]
         //     ② 收到终态 + 没收到 cancel 帧 → 发 ACK_DONE (收尾 ack)
         //     ③ 其他情况 → 不发 (凭猜发任何一种都误杀)
         if (ac.signal.aborted && turnState.userStopped) {
@@ -1064,7 +1064,7 @@ export function useChatStream(): ChatStreamHandle {
    *     不给用户报错 (契约 L-50)。
    *   · ⛔ attach 只是「读」—— 收尾**不**发 ACK_DONE (那一轮不是本端发起的 ⇒ 本端没资格
    *     替它收尾; 它的发起端会自己 ACK)。
-   *   · ⚠️ 但**用户按「停止」**要发 USER_STOP (契约 L-54「任何在线端 (含只读接入端)
+   *   · ⚠️ 但**用户按「停止」**要发 STOP_TURN (契约 L-54「任何在线端 (含只读接入端)
    *     都能中止」+ L-55(1)「中止必须掐上游那一轮」) ⇒ 见 abort()。
    */
   const attach = useCallback(

@@ -1,9 +1,10 @@
 /**
- * components/chat/MessageBubble.tsx — 阶段 2 单条消息气泡 (阶段 8 加 ⋮ 菜单)
+ * components/chat/MessageBubble.tsx — 单条消息气泡 (阶段 8 加 ⋮ 菜单)
  *
  * 角色:
  *   - user      → 右对齐, brand 容器色, 圆角, 文字 / 图片 / 文件 chip
- *   - assistant → 左对齐, sunken 容器色, 圆角, Markdown 渲染, 工具事件
+ *   - assistant → 左对齐, sunken 容器色, 圆角, Markdown 渲染; 思考 / 工具 / 富事件
+ *                 收在正文上方的 ExecutionTimeline 折叠区（不内联在正文）
  *
  * 跟 web MessageBubble.tsx M2/M3 同源风格 (props + 状态机), 但代码全部自写.
  * markdown 走**自研管线** (`lib/markdown.tsx` → `lib/markdown/renderer.tsx`),
@@ -13,13 +14,13 @@
  *         不抖动附加 reflow (text 累积在父组件).
  *
  * 阶段 8 (chat-id-13..18 P0):
- *   - 挂 MessageMenu (复制 / 保存到知识库 / 点赞 / 点踩 / 撤回 / 删除)
+ *   - 挂 MessageMenu (复制 / 保存到知识库 / 撤回 / 删除; 点赞 / 点踩已删)
  *   - recalled 占位气泡 (贴 web 的 "X 撤回了一条消息" 同款, 用 CSS rounded-[8px] 浅底)
  *   - 重新生成 (chat-id-19) ★ 2026-11-04 已删除 (输入框右侧那个态会顶掉发送键)
  *
  * 0.7.5 (ChatDetail P1) 增量:
  *   - chat-id-9:  挂 ReferenceFold (知识库引用折叠条)
- *   - chat-id-11: RichEventBubble 自身挂 ToolTimingBadge (tool_end 带 duration_ms)
+ *   - chat-id-11: RichEventBubble 自身挂 ToolTimingBadge (tool_done / tool_fail 的 duration_ms)
  *   - chat-id-12: assistant 气泡顶部挂 CallTreeCard (链路树)
  *   - chat-id-27: assistant 气泡右侧挂 TtsButton (TTS 朗读)
  *   - chat-id-40: 顶部挂 QuoteReplyBlock (引用 / 回复 块)
@@ -312,8 +313,9 @@ export interface MessageBubbleProps {
    *     **只到中断前** ⇒ 气泡上要标「未收到服务端回复」。
    *   · ⛔ 与 `terminalReason` **不是一回事**:
    *     `terminalReason` 是 T-12 的五类终态 (服务端权威);
-   *     `stalled` 是「**我们不等了**」这个**端侧状态** (安卓同款: 落库后重进仍然是 stalled,
-   *     用户不会以为「白等」或者「白烧」)。
+   *     `stalled` 是「**我们不等了**」这个**端侧状态**：PC 只在本次运行的内存态里设置
+   *     （ChatDetail 的 streamingStalled）；当前 PC 的 getHistory/mapHistoryRows 不解析
+   *     也不回填 stalled ⇒ 刷新后历史行上不保留这个标记（与安卓落库行为不同）。
    *   · 老数据 / 正常轮次 ⇒ undefined / false。
    */
   stalled?: boolean;
@@ -818,8 +820,8 @@ function AssistantBubble({
                 ExecutionInfoContainer → PhasesList → ToolPhaseRow → RichBubbleList)。
                 gaga 2026-11-04 反馈: 「这些 tool 的使用过程应该收纳到思考和工具这个
                 子气泡里, 而不是直接在正文的地方显示」。
-                ⚠️ 兜底: 极老数据(有 richEvents 却**没有** phases)仍在正文渲染 ——
-                   不让任何一条事件凭空消失 (正常路径走不到这里)。 */}
+                ⚠️ 兜底: 极老数据(有 richEvents 却**没有** phases) —— 由下方 T-175 分支
+                   转成 phases 后同样交给 ExecutionTimeline 渲染（不再直接渲在正文）。 */}
             {/* ★ [T-175] 修「思考/工具总结漏进正文」——
                 老兜底分支 `hasRichEvents && !hasPhases` 把**所有**富事件
                 （含 thinking / tool_done / 各类「总结」）直接渲在正文里，

@@ -1,9 +1,9 @@
 /**
- * lib/cancel.ts — 阶段 2 取消语义 (一念之间 chat SSE)
+ * lib/cancel.ts — 取消语义 (一念之间 chat SSE)
  *
  * 严格对齐 gacode-web `src/lib/api.ts:654-692` 的契约:
  *
- *   1. `done: true` 有两类字节, 必须按 messageId/cancelled 区分:
+ *   1. `done: true` 有三类字节, 必须按 messageId/cancelled 区分:
  *      - 中途哨兵 `{done:true}`: gaclaw 每结束一个工具调用转发一次, 后面还有正文
  *      - 轮次终态 `{done, fullContent, route, messageId, emptyReply}`: 落库后发
  *      - 取消帧   `{done:true, cancelled:true, route}`: 被服务端中止
@@ -13,17 +13,22 @@
  *        isCancelFrame()  = done && cancelled === true
  *      两个判据必须分开, 单一 `done` 早退会丢中间正文 (unified-api:949/1085)。
  *
- *   2. `DELETE /yinian/chat/cancel/:id` 有三种 intent, 字节完全相同,
+ *   2. `DELETE /yinian/chat/cancel/:id` 有五种 intent, 字节完全相同,
  *      只能靠 intent 标记区分 (服务端按单 channel.connections.js classifyCancelIntent):
- *      - ACK_DONE   — 收尾 ACK, 语义"这轮完了", **不该武装取消**
- *      - USER_STOP  — 用户按停止, 语义"取消正在跑的这一轮" ⇒ 硬掐上游 ⇒ 产出全丢
- *                     ★ **「停止」按钮恒发这个**（PM 2026-11-17 拍板）
- *      - INTERRUPT  — **插话用的软停意图**: 跑到安全边界（当前工具调用结束）才停
- *                     ⇒ 不掐上游 ⇒ **这一轮的正文 / 工具成果保留**
- *                     ⇒ ⚠️ **服务端自己发起**（有新内容插进来时把上一轮收掉）
- *                        ⇒ **端侧的「停止」按钮不用它**
- *                     ⇒ 服务端不认识这个意图时按 legacy 处理（= 硬掐 = 老行为）
- *                     ⇒ **不需要能力协商**
+ *      - ACK_DONE        — 收尾 ACK, 语义"这轮完了", **不该武装取消**
+ *      - USER_STOP       — 老口径的「用户按停止」: 硬掐上游 ⇒ 产出全丢
+ *                          ⚠️ [T-044 · 2026-11-18] 现行「停止」按钮**不再发它**
+ *                          （改发 STOP_TURN）—— 会武装 pending cancel ⇒ 误杀队列下一条
+ *      - STOP_TURN       — **现行「停止」按钮的意图**（`resolveStopIntent` 恒返回它）:
+ *                          只停当前这一轮 ⇒ 不武装 pending cancel / 不动后台活 / 不影响队列
+ *                          ★ 服务端把它当硬打断处理 ⇒ 这一轮产出照样丢弃
+ *      - STOP_BACKGROUND — 停本会话后台活（横幅上的独立按钮）, 不碰当前轮
+ *      - INTERRUPT       — **插话用的软停意图**: 跑到安全边界（当前工具调用结束）才停
+ *                          ⇒ 不掐上游 ⇒ **这一轮的正文 / 工具成果保留**
+ *                          ⇒ ⚠️ **服务端自己发起**（有新内容插进来时把上一轮收掉）
+ *                             ⇒ **端侧的「停止」按钮不用它**
+ *                          ⇒ 服务端不认识这个意图时按 legacy 处理（= 硬掐 = 老行为）
+ *                          ⇒ **不需要能力协商**
  *      携带方式: query `?intent=` **+** header `x-gaclaw-cancel-intent:`
  *      (两端都读, 顺序不同, 双带才是真稳)。
  *
@@ -32,10 +37,11 @@
  *   4. 这两条路径共用下面 sendCancelDelete() **一个构造点**,
  *      结构上不可能漏带 (对齐 Android CancelDeleteSender.requestFor)。
  *
- * 失败处理: ACK_DONE 静默, USER_STOP / INTERRUPT 警告日志 (漏发 = 界面骗用户说停, 服务端还在烧 token)。
+ * 失败处理: 任何 intent 发送失败都 console.warn 一行 (漏发 = 界面骗用户说停, 服务端还在烧 token)。
  *
- * ⚠️ [PM 2026-11-17 拍板] 产品铁律「打断 = 彻底丢弃产出」**依然成立**:
- *    「用户按停止」恒发 **USER_STOP（硬掐）** ⇒ 产出全丢。
+ * ⚠️ 产品铁律「打断 = 彻底丢弃产出」**依然成立**（[T-044] 后仍成立）:
+ *    「用户按停止」经 `resolveStopIntent` 恒发 **STOP_TURN**（只停当前这一轮,
+ *    服务端仍记账取消 ⇒ 这一轮产出丢弃）, 不是 USER_STOP。
  *    INTERRUPT 只在**插话**路径上用（服务端发起），端侧停止按钮不碰它。
  */
 
@@ -59,15 +65,17 @@ const API_BASE = "https://www.gaga.sale/api/v1";
  * 双带 intent — query **和** header 都带,
  * call site 拿不到任何"哪个端读得到哪个"的玄学解释权。
  *
- * ⚠️ 三种意图的**线上字节完全相同**，只能靠这个标记让服务端分得清
+ * ⚠️ 五种意图（ACK_DONE / USER_STOP / INTERRUPT / STOP_BACKGROUND / STOP_TURN）的
+ *   intent 字节都是明文标记, 但**不经这个标记就无法区分**，只能靠它让服务端分得清
  *   (unified-api classifyCancelIntentValue: trim → toLowerCase → [-空白]+ → '_';
  *    gaclaw channel.connections.js classifyCancelIntent: 同一套归一化):
  *   - ACK_DONE   — 客户端收齐终态后发的收尾 ACK。语义是"这轮完了", gaclaw 不该武装取消,
  *                  unified-api 也不该打 markCancelled —— 打上等于让 webhook 在落库前
  *                  直接拒收这一轮, 也就是把正常一轮的答案吞掉 (unified-api:216-221)。
- *   - USER_STOP  — 用户按"停止"。语义是"取消正在跑的这一轮" ⇒ 硬掐上游 ⇒ **产出全丢**。
- *     ★ PM 2026-11-17 拍板：「用户侧的停止按钮，应该和之前一样，就是直接打断」
- *       ⇒ **「停止」按钮恒发 USER_STOP**。
+ *   - USER_STOP  — 老口径的"用户按停止"（硬掐 ⇒ 产出全丢）。★ [T-044 · 2026-11-18]
+ *     **现行「停止」按钮不再发它**（会武装 pending cancel ⇒ 误杀队列下一条）。
+ *   - STOP_TURN  — **现行「停止」按钮的意图**（`resolveStopIntent` 恒返回它）:
+ *     只停当前这一轮; 后台活 / 队列 / 后续轮次都不动。
  *   - INTERRUPT  — **插话用的软停意图**:
  *       语义是"跑到安全边界（当前工具调用结束）才停" ⇒ **不掐上游** ⇒ 这一轮的
  *       正文 / 工具成果**保留**。
@@ -313,14 +321,15 @@ export function isUserAbortError(err: unknown): boolean {
  *   - 唯一构造点, 结构上不可能漏带 (调用方拿不到不传的入口),
  *     跟 Android `CancelDeleteSender.requestFor` 一字不差的对齐语义。
  *   - `keepalive: true` — 用户按停止后立刻跳页/发下一条, 浏览器不能砍这个 DELETE。
- *   - 失败仅 log: ACK_DONE 失败 server 30s 后会自己 end, 无副作用;
- *                USER_STOP / INTERRUPT 失败才是真损失 (服务端继续烧 token), warn 一行。
+ *   - 失败仅 log: 任何 intent 失败都 console.warn 一行
+ *                (USER_STOP / STOP_TURN / INTERRUPT 失败 = 服务端继续烧 token, 是真损失)。
  *
- * 用法:
+ * 用法 (当前调用点):
  *   - 轮次终态帧 (isTerminalDone): sendCancelDelete(id, 'ACK_DONE')
- *   - 用户按停止:                 sendCancelDelete(id, 'USER_STOP')
- *                                  ★ 恒 USER_STOP（PM 2026-11-17：停止 = 硬打断）；
- *                                  'INTERRUPT' 只留给**插话 / 软停**路径（服务端发起）。
+ *   - 用户按停止:                 sendCancelDelete(id, 'STOP_TURN')
+ *                                  ★ 恒 STOP_TURN（T-044：只停当前这一轮；`resolveStopIntent` 恒返回它）；
+ *                                  'INTERRUPT' 只留给**插话 / 软停**保险丝分支（当前不可达）。
+ *   - 停止后台活:                 sendCancelDelete(id, 'STOP_BACKGROUND')
  *   - 收到 isCancelFrame:          **不调** (已经在取消中, ack 反而会重复)
  */
 export function sendCancelDelete(

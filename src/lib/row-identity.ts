@@ -8,8 +8,9 @@
 //   PC 原先的流式行 id 是：
 //       function streamingId() { return `streaming-${Date.now()}-${Math.random()...}`; }
 //
-//   时间戳 + 随机数 ⇒ **每次起流都是新 id**。终态后服务端行以 `hist-<serverId>`
-//   进列表 ⇒ React 看到 key 变了 ⇒ **卸载旧子树 + 挂载新子树** ⇒
+//   时间戳 + 随机数 ⇒ **每次起流都是新 id**。终态后服务端行以服务端裸 id
+//   （api.ts mapHistoryRows: `String(m.id)`）进列表 ⇒ React 看到 key 变了 ⇒
+//   **卸载旧子树 + 挂载新子树** ⇒
 //   `MdMarkdown` 的 `cacheRef` 被销毁 ⇒ 全量重解析 ⇒ 用户看到「重新排版」。
 //
 //   安卓不是这样：它的行 id 是 `stableOptimisticId(sessionId, role, anchorTs)`
@@ -21,15 +22,18 @@
 // ---------------------------------------------------------------------------
 //   · 输入只有 `(sessionId, role, anchorTs)` ⇒ 同一轮算多少次都得同一个 id；
 //   · **锚点必须当场确定并存进 ref**，不能事后重算（`Date.now()` 每次都不同）；
-//   · 前缀 `local-` 与服务端 `hist-` 隔离（安卓用负数 vs 正数达到同样目的）。
+//   · 前缀 `local-` 与服务端行 id（纯数字串）隔离（安卓用负数 vs 正数达到同样目的）。
 //
 // ⛔ 纯函数、零依赖 ⇒ 离线单测直接 import。
 // =========================================================================
 
-/** 本地行 id 前缀（与服务端 `hist-` 隔离）。 */
+/** 本地行 id 前缀（与服务端行 id 隔离）。 */
 export const LOCAL_ROW_PREFIX = "local-";
 
-/** 服务端行 id 前缀（`api.ts` 侧生成时用）。 */
+/**
+ * 历史遗留常量 —— 当前 api.ts 的 mapHistoryRows 用的是服务端裸 id（`String(m.id)`），
+ * 不再拼 `hist-` 前缀；本常量仅为旧引用/单测保留（无生产使用点）。
+ */
 export const SERVER_ROW_PREFIX = "hist-";
 
 /**

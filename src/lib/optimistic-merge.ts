@@ -33,7 +33,8 @@
 /** 参与合并的最小行形状（历史行 / 乐观行 / 切开段都满足它）。 */
 export interface MergeableRow {
   id: string;
-  /** role 可缺省（乐观行 / 冻结行本身不带 role，由调用点语义决定）。 */
+  /** role 可缺省（类型上允许）；但 mergeKeyOf 判 cid:/tk: 身份时要求 role 匹配
+   *  （user 要 role==="user"、assistant 要 role==="assistant"），缺了只能靠 supp: 那条走通。 */
   role?: "user" | "assistant" | string;
   content: string;
   /** ★ [T-040] 客户端身份（ULID）—— 服务端 `client_msg_id` 原样带回。 */

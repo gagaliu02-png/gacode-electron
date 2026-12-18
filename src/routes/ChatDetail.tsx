@@ -1,22 +1,24 @@
 /**
- * routes/ChatDetail.tsx — 阶段 2 Chat 详情 (SSE 流式核心) — 阶段 8 加重写
+ * routes/ChatDetail.tsx — Chat 详情 (SSE 流式核心；早期按「阶段 2」建、阶段 8 加重写)
  *
  * 数据流:
  *   - useQuery(["chats"], getChats)  ←→ 顶 Header 标题
  *   - useQuery(["history", id], () => getHistory(id))  ←→ 消息列表
- *   - useChatStream()  hook  ←→ POST /yinian/sessions/:id/chat/stream
+ *   - useChatStream()  ←→ POST /yinian/sessions/:id/chat/stream
+ *     （默认开启常驻订阅模式时走 sendNoStream 建轮 + GET /chat/subscribe 收帧）
  *
  * 流式 status:
- *   - 流式开启 → 新建本地临时 assistant message (id = streaming-ts-xxx)
+ *   - 流式开启 → 本地流式行 id = stableLocalRowId(chatId, "assistant", anchor)
  *   - chunk.content 累积 → streamingContent
  *   - chunk.event / chunk.events → streamingEvents (含 approval_request)
- *   - isTerminalDone → 用 server messageId 替换本地 id + 触发 history invalidate
- *   - isCancelFrame  → 直接 closed (不调 ack, 已经在取消中)
+ *   - isTerminalDone → 冻结本地内容(frozenAssistantRow) + clearLocalRow + 延迟刷 history，
+ *                       服务端行 id 通过 adoptLocalIds 继承本地行 id
+ *   - isCancelFrame  → 收尾清行 (不调 ack, 已经在取消中)
  *
  * 取消路径 (双带 intent, 走 lib/cancel.ts sendCancelDelete):
- *   - 用户按停止按钮 → abort() + USER_STOP
+ *   - 用户按停止按钮 → abort() / sendCancelDelete(STOP_TURN)（只停当前这一轮）
  *   - 收到轮次终态 → ack ACK_DONE (finally 里, 互斥路径)
- *   - 组件卸载 → abort() 但不发 USER_STOP (让 gaclaw 跑完正常落库)
+ *   - 组件卸载 → abort() 但不发取消意图 (让 gaclaw 跑完正常落库)
  *
  * 边界:
  *   - 输入附件入口统一收在 ChatInputBar 左侧 `+` 按钮 (gagaOS 2026-10-20 hotfix 2):
@@ -144,7 +146,7 @@ import {
   type CancelIntent,
 } from "../lib/cancel";
 // ★ [P2-3′′ · 2026-11-17] P2 开关（「安全边界停止（软停）」+「看门狗分级/休眠抑制」）
-//   ⚠️ 「停止」恒发 USER_STOP（PM 拍板：停止 = 硬打断）⇒ `safeStop` 只作插话预留位；
+//   ⚠️ 「停止」恒发 STOP_TURN（T-044；只停当前这一轮）⇒ `safeStop` 只作插话预留位；
 //   ④ 看门狗三个开关默认全开；判据只有这一份。
 import { readP2Flags, resolveStopIntent } from "../lib/p2-features";
 // ★ [T-044] 渲染层诊断日志（落盘）.
@@ -700,7 +702,7 @@ const QUEUE_UNCONFIRMED_MS = 8000;
  * ## ⛔ 端侧**不**解析签名 URL
  *
  *   签名 URL 有有效期 ⇒ 服务端在「这条消息真要发出去」那一刻才解析
- *   （⏫ 插队 / 泵队列）⇒ 签名串**不该**在端侧或库里长期躺。
+ *   （fold 插入本轮 / 泵队列）⇒ 签名串**不该**在端侧或库里长期躺。
  */
 function pendingAttachmentsOf(item: InboxItem): PendingAttachment[] {
   const att = item?.attachments;
@@ -819,12 +821,14 @@ export function ChatDetail() {
   //
   //   契约：docs/design/async-work-unit-architecture-2026-11.md §3.6 / §3.7 / §3.8
   //
-  //   · 队列条（「N 条排队中 ⌄」+「⏫」）—— 数据源 = 服务端 `GET .../inbox`
-  //   · 「⏫ 立即发送」= 插队 = `POST .../inbox/:id/flush`（**不打断**当前轮）
+  //   · 队列条（「N 条排队中 ⌄」+「⤵ 插入本轮」）—— 数据源 = 服务端 `GET .../inbox`
+  //   · 「⤵ 插入本轮」= fold = `POST .../inbox/:id/fold`（**不打断**当前轮；[T-139] 起
+  //     「⏫ 立即发送」/ flush 按钮已取消）
   //   · 按钮形态 = ① 主 agent 轮次在不在跑（客户端已知）
   //             + ② 本会话有没有未完成的后台活（**服务端给** = `pending-work`
   //               + 本机作业表）
-  //   · 「停止」的作用域 = **本会话的一切**（轮次 + 所有后台活）⇒ 彻底丢弃产出
+  //   · 「停止」= 只停当前这一轮（STOP_TURN，[T-044]）⇒ 产出丢弃；停后台活走
+  //     BackgroundWorkBanner 的独立按钮（STOP_BACKGROUND）
   // ══════════════════════════════════════════════════════════════════
 
   /** 服务端队列（`state=held` 的行）。 */
@@ -1104,7 +1108,7 @@ export function ChatDetail() {
         //   ## 为什么必须这样做
         //
         //     React 的 key 是 `row.id`。流式行现在是稳定 id（`local-assistant-...`），
-        //     而服务端行默认用 `hist-<serverId>`。终态换成服务端行时 key 变了
+        //     而服务端行默认用服务端裸 id（`String(m.id)`）。终态换成服务端行时 key 变了
         //     ⇒ **卸载重建** ⇒ Markdown 缓存销毁 ⇒ 整块重新排版。
         //
         //     安卓的同款做法在 `YinianChatRepository.kt:909`：
@@ -1370,7 +1374,7 @@ export function ChatDetail() {
   //
   //   规则（PM 拍板）：轮次自然结束 ⇒ 把队首那条当**普通消息**发出去
   //   ⇒ 发完调 `consume` 收掉 ⇒ 再看下一条。
-  //   ⛔ 只有**发起那一轮**的客户端负责泵（别的设备只看得到队列 + 点 ⏫ 插队）。
+  //   ⛔ 只有**发起那一轮**的客户端负责泵（别的设备只看得到队列 + 点 ⤵ 插入本轮）。
   // ══════════════════════════════════════════════════════════════════
   /** 这一轮是**本端发起**的吗？（旁观别人的轮次 ⇒ 不许泵队列） */
   const myTurnRef = useRef(false);
@@ -1442,7 +1446,8 @@ export function ChatDetail() {
   //
   //     `认亲 same=true` → `same=false` → `same=true` **来回翻转**，
   //     而 `optCid` 跨 8 小时**始终是同一条**（16:09 那条）⇒
-  //     **`pendingUserMsg` 这个 state 从来没被清过**（`setPendingUserMsg(null)` 全仓无结果）。
+  //     **`pendingUserMsg` 这个 state 在当时代码里从来没被清过**（现在切会话的 reset effect
+  //     会 `setPendingUserMsg(null)`；事故当时代码无清理点）。
   //
   //   ## 为什么会「闪现一下然后消失」
   //
@@ -1460,7 +1465,7 @@ export function ChatDetail() {
   //     ⛔ 不是简单 `setPendingUserMsg(null)` —— 那会让「服务端行还没到」的窗口里
   //       乐观行**提前消失**（消息看着像没发出去）⇒ 保留 state，只冻结「不再加回」。
   const [pendingUserAdopted, setPendingUserAdopted] = useState(false);
-  // 流式 error 状态 (network / sse / server). 仅在被动失败时显示; USER_STOP 不显示.
+  // 流式 error 状态 (network / sse / server). 仅在被动失败时显示; 用户主动停止(STOP_TURN) 不显示.
   const [streamError, setStreamError] = useState<{
     kind: StreamingErrorKind;
     message: string;
@@ -1830,7 +1835,7 @@ export function ChatDetail() {
     //
     //     `认亲 same=true` → `same=false` → `same=true` **来回翻转**，
     //     而 `optCid=2ASA0200003KNQ4PY22HCBZZAR` 跨 8 小时**始终是同一条**
-    //     ⇒ `pendingUserMsg` 这个 state **从来没被清过**（`setPendingUserMsg(null)` 全仓无结果）。
+    //     ⇒ `pendingUserMsg` 这个 state **从来没被清过**（现切会话 reset 会置 null）。
     //     `same=false` 的那几帧 `histCid=-`（history 里**一条 user 行都没有**）
     //     ⇒ 乐观行被**加回**列表 ⇒ 同一条消息在屏幕上**闪一下就没了**。
     //
@@ -1939,7 +1944,7 @@ export function ChatDetail() {
      * ## 为什么必须这样做
      *
      *   React 的 key 是 `row.id`。流式行现在是稳定 id（`local-assistant-...`），
-     *   而服务端行默认用 `hist-<serverId>`。终态换成服务端行时 key 变了
+     *   而服务端行默认用服务端裸 id（`String(m.id)`）。终态换成服务端行时 key 变了
      *   ⇒ **卸载重建** ⇒ `MdMarkdown` 的 cacheRef 销毁 ⇒ 全量重解析 ⇒ 整块重新排版。
      *
      *   安卓的同款做法：`val target = candidates.firstOrNull { it.id < 0L } ?: candidates.first()`
@@ -4421,10 +4426,11 @@ export function ChatDetail() {
    *
    * ## 三条纪律
    *
-   *   ① **只有发起那一轮的本端负责泵**（别的设备只看得到队列 + 点 ⏫ 插队）
+   *   ① **只有发起那一轮的本端负责泵**（别的设备只看得到队列 + 点「插入本轮」）
    *      ⇒ 旁观别人的轮次（跨端 attach）时**不许**泵（会跟对方重复发）。
-   *   ② **⏫ 插队的那条不由本端发** —— 服务端标了 `injectable` ⇒ 正在跑的那一轮
-   *      会在下一个工具边界自己把它并进去 ⇒ 本端**跳过**它（否则一条消息发两遍）。
+   *   ② **已插队(injectable)的那条也照常泵** —— [T-041] 起服务端只置 `injectable=true`、
+   *      行仍是 `held` ⇒ 若落在收尾窄窗口没被取走，跳过它会被永久搁浅；已并进去的
+   *      会变 `delivered` 不在列表里 ⇒ 不会发两遍（详见 pumpQueue 内注释）。
    *   ③ **不许自己造 user 行** —— 正常发消息链路会写。
    */
   const pumpQueue = useCallback(async () => {
@@ -4645,7 +4651,7 @@ export function ChatDetail() {
       ]);
       // ③ 发给服务端（它负责排队）。
       //   ★ [T-040 · 2026-11-18] **带上客户端身份** ⇒ 服务端原样存进收件箱行
-      //   ⇒ 后面「⏫ 插队」/「泵队列」把它当普通消息再发时, 服务端认出「同一条」
+      //   ⇒ 后面「fold 插入本轮」/「泵队列」把它当普通消息再发时, 服务端认出「同一条」
       //   ⇒ **不写第二条 user 行** ⇒ 不出两个气泡、不跑两轮。
       const enqueueClientMsgId = generateClientMsgId();
       const res = await enqueueUserMessage(chatId, {
@@ -4713,8 +4719,10 @@ export function ChatDetail() {
   );
 
   /**
-   * ★ 「⏫ 立即发送」= **插队**（§3.6）—— 服务端标 `injectable` ⇒
+   * ★ 「flush」= 插队（§3.6）—— 服务端标 `injectable` ⇒
    *   agent 在**下一个工具调用边界**就并入当前这一轮 ⇒ **不打断**当前轮。
+   *   ⚠️ [T-139] 起队列条上的「⏫ 立即发送」按钮已取消 ⇒ **本函数当前无 UI 调用点**
+   *      （保留供旧断言/未来复用；UI 动作是 `foldQueueItem`）。
    */
   const flushQueueItem = useCallback(
     async (id: string) => {
@@ -4860,7 +4868,7 @@ export function ChatDetail() {
    *
    *   服务端行 ⇒ `DELETE /yinian/sessions/:sessionId/inbox/:messageId`
    *     ⇒ 那条队列项标成 `deleted` ⇒ 它**再也不会被发出去**
-   *        （泵队列跳过它、「⏫ 立即发送」也插不了它）。
+   *        （泵队列/列表里不再有它 —— 服务端标 deleted 后不再投递）。
    *   ⛔ **不动已经发出去的消息**（那是历史里的 user 行 ⇒ 走撤回/删除那条路）。
    *
    *   ⚠️ 端侧乐观行（`local:` 前缀）⇒ 服务端还没认领 ⇒ **没有 id 可删** ⇒ 端侧直接收掉。
@@ -4961,14 +4969,15 @@ export function ChatDetail() {
    *
    *   ## 为什么软停也要做这件事
    *
-   *     服务端只在**硬掐**（`intent=USER_STOP`）时才会通知设备通道停活
+   *     旧口径下服务端只在**硬掐**（`intent=USER_STOP`）时才会通知设备通道停活
    *     （unified-api `yinian.chat.routes.js`：`if (shouldMarkCancelled) { … }`
    *     ⇒ `intent=interrupt` ⇒ `shouldMarkCancelled === false` ⇒ **不通知**）。
    *     ⇒ 软停下**必须由本端自己停** ⇒ 别把 PC 上的进程留活（界面说停了、
    *     进程还在改用户的代码 —— 那是最糟的一种不一致）。
    *
-   *   ⚠️ **「停止」按钮现在恒走硬掐**（PM 2026-11-17）⇒ 硬掐时**服务端会**通知
-   *     设备通道停活 ⇒ 这条本地路目前只有**软停 / 插话**那条（保险丝）分支会调。
+   *   ⚠️ 现行「停止」按钮走 `stop_turn`（[T-044]）；本函数当前唯一的调用点是
+   *     `handleStop` 里那条**不可达的 INTERRUPT 保险丝分支**（`resolveStopIntent`
+   *     恒返回 STOP_TURN）—— 即现行停止键不会调它。
    *
    *   ## 范围
    *
@@ -5047,7 +5056,9 @@ export function ChatDetail() {
     //
     //   PM 原话：「用户侧的停止按钮，应该和之前一样，就是直接打断。」
     //   ⇒ 掐上游 + 这一轮的产出（正文 / 工具成果 / 思考）**全部丢弃**
-    //     —— 就是 P2 之前的老行为（`intent=USER_STOP`）。
+    //     —— 这段是 2026-11-17 的历史口径（`intent=USER_STOP`）；现行 [T-044] 改发
+    //     `STOP_TURN`（只停当前这一轮，不武装 pending cancel / 不停后台活），
+    //     产出照样丢弃。
     //
     //   ## 那 `INTERRUPT`（软停）还有用吗？
     //
@@ -5059,12 +5070,12 @@ export function ChatDetail() {
     //
     //   ## 下面那条 INTERRUPT 分支 = **保险丝**（当前**不可达**）
     //
-    //     `lib/p2-features.ts::resolveStopIntent` 恒返回 `"USER_STOP"`
-    //     ⇒ 这里永远进不去 ⇒ 「停止」的行为恒定 = 硬打断。
+    //     `lib/p2-features.ts::resolveStopIntent` 恒返回 `"STOP_TURN"`
+    //     ⇒ 这里永远进不去 ⇒ 「停止」的行为恒定 = 只停当前这一轮（STOP_TURN，硬打断）。
     //     ⇒ 保留它是为了**将来插话路径**能从这儿发（⛔ 别删）。
     const intent = resolveStopIntent(readP2Flags());
     if (intent === "INTERRUPT") {
-      // ⚠️ **保险丝**（当前**不可达** —— `resolveStopIntent` 恒返回 `"USER_STOP"`）。
+      // ⚠️ **保险丝**（当前**不可达** —— `resolveStopIntent` 恒返回 `"STOP_TURN"`）。
       //   保留这条分支是为了**将来的插话 / 软停路径**（那时服务端自己发起软停，
       //   端侧**不**需要发 ⇒ 这里是给端侧主动发软停留的口子）。
       // ⚠️ 常驻订阅模式下**没有本地流**可掐 ⇒ 这一发必须由**宿主层**发
@@ -5745,8 +5756,8 @@ export function ChatDetail() {
       />
 
       {/* ★ [2026-11-14 · 订正 28 · W5] **队列条**（输入框上方）
-          左「N 条排队中 ⌄」（可展开看每条正文）+ 右「⏫」（立即发送 = 插队）
-          + 每条一个「🗑」（删掉这条 ⇒ 它再也不会被发出去）。
+          左「N 条排队中 ⌄」（可展开看每条正文）+ 右「⤵」（插入本轮 = fold；[T-139] 起
+          取代「⏫ 立即发送」）+ 每条一个「🗑」（删掉这条 ⇒ 它再也不会被发出去）。
           ⚠️ 数据源 = **服务端**（跨端共享：手机上排的队 PC 看得见）。 */}
       <QueueBar
         items={queueEntries}
