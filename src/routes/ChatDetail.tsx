@@ -13,7 +13,7 @@
  *   - chunk.event / chunk.events → streamingEvents (含 approval_request)
  *   - isTerminalDone → 冻结本地内容(frozenAssistantRow) + clearLocalRow + 延迟刷 history，
  *                       服务端行 id 通过 adoptLocalIds 继承本地行 id
- *   - isCancelFrame  → 收尾清行 (不调 ack, 已经在取消中)
+ *   - isCancelFrame  → 冻结已输出正文 + terminalReason='cancelled' + 清行 (不调 ack, 已经在取消中)
  *
  * 取消路径 (双带 intent, 走 lib/cancel.ts sendCancelDelete):
  *   - 用户按停止按钮 → abort() / sendCancelDelete(STOP_TURN)（只停当前这一轮）
@@ -209,6 +209,14 @@ import {
   savePendingApprovals,
   type ApprovalRequest,
 } from "../lib/chat-pending-approvals";
+// ★ [T-399] fold 乐观补充行的本机草稿（localStorage，按 sessionId 分键）——
+//   服务端在工具边界才把补充写进 history，刷新窗口里靠这份草稿继续显示。
+import {
+  loadSupplementDrafts,
+  saveSupplementDrafts,
+  addSupplementDraft,
+  removeSupplementDraft,
+} from "../lib/chat-supplement-drafts";
 // ★ 裁决结果的**纯分类** (契约 L-26 ~ L-30 / 任务书 P-14) —— 409 ⇒ conflict
 //   (收卡不报错), 不是 error。抠成零依赖纯函数 ⇒ 断言脚本能在运行时验证。
 import { classifyApprovalDecision } from "../lib/chat-approval-decision";
@@ -272,6 +280,7 @@ import { type SeqFrameLike } from "../lib/sse/seq-guard";
 import {
   OUTPUT_FILTER_HIT_CODE,
   presentTerminal,
+  readTerminalReason,
   isStreamNoTerminalError,
   // ★ RC-5: 「本端续传接不回来」帧的判据 + 文案 (共享层, 与 web 那份逐字节相同)。
   isResumeFailedFrame,
@@ -1170,6 +1179,11 @@ export function ChatDetail() {
         startedAt: timing?.startedAt ?? null,
         finishedAt: timing?.finishedAt ?? null,
         elapsedMs: timing?.elapsedMs ?? null,
+        // ★ [T-399] 历史行也要带终态标记 —— 刷新后仍能显示「已停止」/「本轮没有内容」。
+        terminalReason: m.terminalReason ?? null,
+        emptyReply: m.emptyReply,
+        // ★ [T-400] 服务端 metadata.stalled ⇒ 历史行刷新后仍显示「未收到服务端回复」。
+        stalled: m.stalled,
       };
     });
     return list;
@@ -1301,7 +1315,16 @@ export function ChatDetail() {
     toolCallCount?: number;
     thinkingCount?: number;
     terminalReason?: string | null;
+    /** ★ [T-399] done 帧明确说零产出 ⇒ 空正文也要渲染「本轮没有内容」。 */
+    emptyReply?: boolean;
+    /** ★ [T-399] 续传接不回来的标记 → 撤流式行后仍要留在冻结行上。 */
+    stalled?: boolean;
   } | null>(null);
+  /** ★ [T-399] 冻结行的 ref 镜像 —— 「二次冻结不倒退」要在同一 tick 里读到最新值。 */
+  const frozenAssistantRowRef = useRef<typeof frozenAssistantRow>(null);
+  useEffect(() => {
+    frozenAssistantRowRef.current = frozenAssistantRow;
+  }, [frozenAssistantRow]);
   // ★ 契约判别联合 (契约 §2) —— 流式富事件的类型是**冻结**的, ⛔ 不再是
   //   `Record<string, unknown>` (那样按 type 收窄就拿不到字段名检查)。
   const [streamingEvents, setStreamingEvents] = useState<RichEventBase[]>([]);
@@ -1326,6 +1349,8 @@ export function ChatDetail() {
   const [cutRows, setCutRows] = useState<(ClosedSegmentRow | SupplementRow)[]>(
     [],
   );
+  /** ★ [T-399] fold 补充草稿的 ref 镜像（落盘 + hydrate 用，渲染仍走 cutRows 单一来源）。 */
+  const supplementDraftsRef = useRef<SupplementRow[]>([]);
   /** 这一轮**被补充切开过**吗？（⇒ 终态帧要把最后一段也收尾成独立气泡） */
   const turnWasSplitRef = useRef(false);
   /**
@@ -1358,8 +1383,12 @@ export function ChatDetail() {
   //     `terminalReason` 是 T-12 的五类终态 (服务端权威);
   //     `stalled` 是「**我们不等了**」这个**端侧状态** ⇒ 气泡上标
   //     「未收到服务端回复，以上为中断前的内容」⇒ 用户看得见「没接回来」,
-  //     而不是「界面卡住了」。
+  //     而不是「界面卡住了」。⚠️ 服务端不提供对应字段 ⇒ 只在本次运行内保留
+  //     （冻结行也带上），刷新后历史侧无法恢复；不做本地持久化，避免自建第二套真值。
   const [streamingStalled, setStreamingStalled] = useState(false);
+  /** ★ [T-399] `streamingStalled` 的 ref 镜像 —— 冻结行要用最新值
+   *   （`freezeLocalRow` 是 useCallback，闭包里的 state 会过期）。 */
+  const streamingStalledRef = useRef(false);
   // ★ RC-12: 「本端现在正在旁观那一轮」吗?
   //   跨端并发提问时服务端 409 ⇒ 本端要么**已经在旁观** (这一轮是别的设备起的),
   //   要么**还没接** (那一轮是本端发出请求之后才起来的) ⇒ 只有后一种才需要再接一次。
@@ -1432,6 +1461,9 @@ export function ChatDetail() {
   //   (gaga 2026-11-02 反馈 bug2)。⇒ 这里先本地插一行, 等服务端那一行到了自动撤掉。
   const [pendingUserMsg, setPendingUserMsg] = useState<{
     id: string;
+    /** ★ [T-399] 必须有 role —— `mergeKeyOf` 的 cid 分支要求 role === "user"，
+     *   缺了它认亲退回「同内容猜测」⇒ 同内容重发被误判成已认亲（乐观行不显示）。 */
+    role: "user";
     content: string;
     /** ★ [T-040 · 2026-11-18] **客户端身份**（ULID）—— 跟服务端那一行的 client_msg_id 对上. */
     clientMsgId?: string;
@@ -1639,6 +1671,17 @@ export function ChatDetail() {
   //     · sse-turn-record 是 per-session localStorage, 由 followController/turnRecordStore 自己管。
   useEffect(() => {
     setPendingApprovals(chatId ? loadPendingApprovals(chatId) : []);
+    // ★ [T-399] hydrate 本机补充草稿（跨刷新保留 fold 乐观行）。
+    supplementDraftsRef.current = (chatId ? loadSupplementDrafts(chatId) : []).map(
+      (d) => ({
+        kind: "supplement" as const,
+        id: d.id,
+        role: "user" as const,
+        content: d.content,
+        createdAt: d.createdAt,
+        turnKey: null,
+      }),
+    );
     setStreamingAssistantId(null);
     // ★ [PC-P0] 清流式行时也清 pending 标记（rAF 已在终态/取消/错误帧同步 flush）。
     streamingContentRef.current = "";
@@ -1652,16 +1695,21 @@ export function ChatDetail() {
     setStreamError(null);
     setWaitingFirstFrame(false);
     setStreamingStalled(false);
+    streamingStalledRef.current = false;
     setStreamingTurnKey(null);
     streamingTurnKeyRef.current = null;
     setStreamingTurnMeta(EMPTY_STREAMING_TURN_META);
     streamingTurnMetaRef.current = EMPTY_STREAMING_TURN_META;
     // ★ [T-138] 换会话 ⇒ 清掉上一会话的终态冻结行与递增刷新定时器。
     setFrozenAssistantRow(null);
+    frozenAssistantRowRef.current = null;
     terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
     terminalRefreshTimersRef.current = [];
     // ── 本轮「切开」气泡 + 补充幂等 ──
     setCutRows([]);
+    // ★ [T-399] 清表后把本机补充草稿（上方已按 chatId hydrate）装回 ——
+    //   服务端行到位时再由身份 effect 撤掉。⚠️ 两行顺序不能反。
+    setCutRows((prev) => [...prev, ...supplementDraftsRef.current]);
     turnWasSplitRef.current = false;
     handledSupplementIdsRef.current.clear();
     // ★ [PC-20261207-15] 换会话 ⇒ 上一轮的暂存 cut 行也要清（它们属于旧会话）。
@@ -2009,9 +2057,12 @@ export function ChatDetail() {
       richEvents: liveRow.richEvents,
       // A2-D4-02 · 思考 / 工具时间线随消息下传 → ExecutionTimeline
       phases: liveRow.phases,
-      // ★ RC-5: 续传接不回来 ⇒ 这一行只到中断前 ⇒ 气泡上标「未收到服务端回复」。
+      // ★ RC-5 + [T-399]: 续传接不回来 ⇒ 这一行只到中断前 ⇒ 气泡上标「未收到服务端回复」。
       //   ⛔ 与 `terminalReason` **不是一回事** (安卓同款 `messages_local.stalled`)。
-      stalled: !streamingAssistantId ? undefined : streamingStalled || undefined,
+      //   冻结行也带上 stalled ⇒ 收尾撤流式行后标记不消失。
+      stalled: !streamingAssistantId
+        ? (liveRow as { stalled?: boolean }).stalled || undefined
+        : streamingStalled || undefined,
       // ★ [批 G13-4 · 2026-11-08] 这一行的**轮次身份** —— 与历史行的 `metadata.turnKey`
       //   同值 ⇒ 「是不是同一轮」可以精确命中 (web 端同款: buildAttachRow 带 turnKey)。
       //   没有 ⇒ null ⇒ 回落老的启发式, 行为不变。
@@ -2022,6 +2073,8 @@ export function ChatDetail() {
       toolCallCount: liveRow.toolCallCount,
       thinkingCount: liveRow.thinkingCount,
       terminalReason: liveRow.terminalReason,
+      // ★ [T-399] 冻结行的零产出标记 —— 空正文也强制渲染提示。
+      emptyReply: (liveRow as { emptyReply?: boolean }).emptyReply,
     };
     // ★ a4 契约 v1 · W-3 · 气泡收敛 —— **流式路径**也要滤掉「已被服务端删除的交付物」。
     //   ⛔ 判据在 `lib/deliverable-visibility.ts` (H-9) —— 这里**只接线**, 不 inline 判据。
@@ -2336,6 +2389,7 @@ export function ChatDetail() {
     streamingEventsRef.current = [];
     // ★ RC-5: 「没接回来」的标记跟着本行一起清 (下一轮重新累积)。
     setStreamingStalled(false);
+    streamingStalledRef.current = false;
     // ★ v2 (契约订正 16): 轮次身份跟着本行一起清 (下一轮重新累积)。
     streamingTurnKeyRef.current = null;
     setStreamingTurnKey(null);
@@ -2379,6 +2433,83 @@ export function ChatDetail() {
 
   // [T-083/T-088] 原「第二个 chatId effect」的 localRowIdRef / cutRows / ref 镜像复位
   // 已合并进上面的统一 reset effect；这里不再重复，避免多 effect 的执行顺序决定结果。
+
+  /**
+   * ★ [T-399] 收尾前把本机流式行冻成一条静态行（终态 / 取消 / 用户按停止共用）。
+   *
+   *   · 冻结发生在 `clearLocalRow()` **之前** —— 它一清 ref/state 就再也拿不到正文；
+   *   · `terminalReason` 用来驱动 `MessageBubble` 的「已停止」徽章
+   *     （历史行由 `api.mapHistoryRows` 从 `metadata.terminalReason` 还原，刷新后仍在）；
+   *   · `emptyReply` / `stalled` 一起冻住 ⇒ 空回复 / 接不回来的提示不随流式行消失。
+   *   · 没有正文也没有标记 ⇒ 不冻空气泡（保持老行为）。
+   *   · 同一轮可能被冻两次（按停止时乐观冻一次 + 后续取消帧/终态帧再冻一次）⇒
+   *     用 ref 镜像判「正文更长者胜」，只补标记不倒退正文。
+   */
+  const freezeLocalRow = useCallback(
+    (reason: TerminalReason | string | null | undefined, opts?: {
+      emptyReply?: boolean;
+      stalled?: boolean;
+    }) => {
+      const content = streamingContentRef.current;
+      // ★ [T-399] 被停止（cancelled）即使还没吐出任何字，也要留一条带终态标记的行
+      //   ⇒ 「已停止」徽章立即可达（否则要等 2s 后 history 刷新才出现）。
+      const hasMarkers =
+        !!opts?.emptyReply || !!opts?.stalled || reason === "cancelled";
+      if (!content && !hasMarkers) return;
+      // ★ [T-399] 同一轮可能被冻两次（按停止时乐观冻一次 + 后面的取消帧/终态帧再冻一次）
+      //   ⇒ 已有冻结行正文更长时**保留正文**，只把这次带来的标记补上（正文不倒退）。
+      const prev = frozenAssistantRowRef.current;
+      if (prev && prev.content.length > content.length) {
+        const kept = {
+          ...prev,
+          terminalReason:
+            reason ?? prev.terminalReason ?? streamingTurnMetaRef.current.terminalReason,
+          emptyReply: opts?.emptyReply ?? prev.emptyReply,
+          stalled: opts?.stalled ?? prev.stalled,
+        };
+        frozenAssistantRowRef.current = kept;
+        setFrozenAssistantRow(kept);
+        return;
+      }
+      const next = {
+        id: localRowIdRef.current || `frozen-${Date.now()}`,
+        // ★ [PC-20261207-10] 身份判据的一部分（mergeKeyOf 要求 role === "assistant"）。
+        role: "assistant" as const,
+        content,
+        richEvents: streamingEventsRef.current,
+        phases: streamingPhasesRef.current,
+        turnKey: streamingTurnKeyRef.current,
+        startedAt: streamingTimingRef.current?.startedAt ?? null,
+        finishedAt: Date.now(),
+        elapsedMs: streamingTimingRef.current?.elapsedMs ?? null,
+        toolCallCount: streamingTurnMetaRef.current.toolCallCount ?? undefined,
+        thinkingCount: streamingTurnMetaRef.current.thinkingCount ?? undefined,
+        terminalReason: reason ?? streamingTurnMetaRef.current.terminalReason,
+        emptyReply: opts?.emptyReply,
+        // ★ [T-399] 没显式给 ⇒ 沿用本行当前 stalled（命中过 resumeFailed 的情况）。
+        stalled: opts?.stalled ?? (streamingStalledRef.current || undefined),
+      };
+      frozenAssistantRowRef.current = next;
+      setFrozenAssistantRow({
+        id: next.id,
+        // ★ [PC-20261207-10] 身份判据的一部分（mergeKeyOf 要求 role === "assistant"）。
+        role: "assistant",
+        content: streamingContentRef.current,
+        richEvents: next.richEvents,
+        phases: next.phases,
+        turnKey: next.turnKey,
+        startedAt: next.startedAt,
+        finishedAt: next.finishedAt,
+        elapsedMs: next.elapsedMs,
+        toolCallCount: next.toolCallCount,
+        thinkingCount: next.thinkingCount,
+        terminalReason: next.terminalReason,
+        emptyReply: next.emptyReply,
+        stalled: next.stalled,
+      });
+    },
+    [],
+  );
 
   /**
    * ★ [T-205] 渲染「接入流」那一行的**快照内容** (架构 §5.2 / G-4 / 缺陷 D-1)。
@@ -2467,8 +2598,10 @@ export function ChatDetail() {
         }
       }
       // 标 stalled —— 用户要看得见「这一轮没接回来」, 而不是「界面卡住了」。
-      //   ⚠️ 与安卓同款 (安卓: messages_local.stalled)。
+      //   ⚠️ 与安卓同款 (安卓: messages_local.stalled)；服务端 history 不提供这个字段，
+      //     PC 只在本次运行内保留（冻结行也带着），刷新后无法恢复。
       setStreamingStalled(true);
+      streamingStalledRef.current = true;
       // 关掉「等首帧」态 (输入框恢复可用) —— **保留**这一行的内容 (不清行!).
       setWaitingFirstFrame(false);
       // 回落历史 (服务端那一轮可能已经落库了) ⇒ 静默补拉, 不弹错。
@@ -2902,28 +3035,15 @@ export function ChatDetail() {
         }
         // ★ [2026-11-13] 收表（**必须在 clearLocalRow 之前** —— 它会清 turnKey）。
         finishTurnTiming();
-        // ★ [T-138] **先冻结本地流式内容，再清流式行** —— 安卓同款做法：
+        // ★ [T-138 + T-399] **先冻结本地流式内容，再清流式行** —— 安卓同款做法：
         //   服务端增量落库先写空正文行（约 1.6s 后才补正文）⇒ 这段窗口里
         //   只渲染冻结行（= 用户刚看到的完整内容）⇒ 气泡不再闪/消失。
-        //   ⚠️ 必须**逐字段从 ref/state 读**（clearLocalRow 之后 state 就空了）。
+        //   ⚠️ 通过统一 helper 冻结（终态 / 取消 / 用户按停止共用同一口径）。
         const frozenTk = streamingTurnKeyRef.current;
-        if (streamingContentRef.current) {
-          setFrozenAssistantRow({
-            id: localRowIdRef.current || `frozen-${Date.now()}`,
-            // ★ [PC-20261207-10] 身份判据的一部分（`mergeKeyOf` 要求 role === "assistant"）。
-            role: "assistant",
-            content: streamingContentRef.current,
-            richEvents: streamingEventsRef.current,
-            phases: streamingPhasesRef.current,
-            turnKey: frozenTk,
-            startedAt: streamingTimingRef.current?.startedAt ?? null,
-            finishedAt: Date.now(),
-            elapsedMs: streamingTimingRef.current?.elapsedMs ?? null,
-            toolCallCount: streamingTurnMetaRef.current.toolCallCount ?? undefined,
-            thinkingCount: streamingTurnMetaRef.current.thinkingCount ?? undefined,
-            terminalReason: streamingTurnMetaRef.current.terminalReason,
-          });
-        }
+        const frozenReason = readTerminalReason(chunk);
+        freezeLocalRow(frozenReason, {
+          emptyReply: chunk.emptyReply === true,
+        });
         clearLocalRow();
         // 刷新 chats (server 落库后 title 改了)
         // ★ [T-175] **不再在这里刷 history** —— 终态帧这一刻服务端**还没落库**
@@ -2978,8 +3098,12 @@ export function ChatDetail() {
                 //     · 否则继续等下一拍（12s 那拍是兜底，见下）。
                 const serverLen = serverRow ? serverRow.content.trim().length : 0;
                 const serverDone = serverLen >= frozenLen;
-                const serverTerminal = !!(serverRow as { terminalReason?: unknown } | undefined)
-                  && typeof (serverRow as { terminalReason?: unknown }).terminalReason === "string";
+                const serverReason = (serverRow as { terminalReason?: unknown } | undefined)
+                  ?.terminalReason;
+                // ★ [T-399] 被停止那一轮（cancelled）：服务端 writeDb 会把正文**清空**
+                //   ⇒ 这条 terminalReason 不能当「正文到齐」来撤冻结行（否则正文消失）。
+                const serverTerminal =
+                  typeof serverReason === "string" && serverReason !== "cancelled";
                 if (serverRow && (serverDone || serverTerminal)) {
                   setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur));
                   terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
@@ -3051,16 +3175,28 @@ export function ChatDetail() {
               /* 收不掉 ⇒ 留着（下一轮结束还会再收一次） */
             });
         }
-        // small UX touch: fullContent / emptyReply 由父组件消费, 此处不强求
+        // ★ [T-399] fullContent / emptyReply 已在上面消费：前者发通知，后者冻结成提示。
         void serverId;
         return;
       }
       if (isCancelFrame(chunk)) {
         // ★ [T-175] 取消前也 flush —— 用户按停止时屏幕上应停在中断前的正文。
         flushStreamingContent();
-        // 取消帧 — 直接关闭, 不调 ack (互斥路径 finally 会判)
+        // ★ [T-399] 取消帧 (done+cancelled) 同样要冻结正文 + 落 terminalReason='cancelled'：
+        //   否则 clearLocalRow 一撤，用户刚看到的半截回答整段消失，且「已停止」徽章不可达。
+        //   ⚠️ 服务端取消帧不带 messageId，isTerminalDone 不命中 ⇒ 必须在这里单独收口。
+        const cancelReason = readTerminalReason(chunk);
         finishTurnTiming();
+        freezeLocalRow(cancelReason, { emptyReply: chunk.emptyReply === true });
         clearLocalRow();
+        // ★ [T-399] 服务端广播取消帧时，被取消那一轮的落库行可能已经落了一半
+        //   （或者随后被 writeDb 清空正文 + 打 terminalReason='cancelled'）⇒
+        //   延迟刷一次 history，让『已停止』徽章/清空后的服务端行与冻结行对齐。
+        terminalRefreshTimersRef.current.push(
+          window.setTimeout(() => {
+            void queryClient.invalidateQueries({ queryKey: ["history", chatId] });
+          }, 2000),
+        );
         return;
       }
       if (chunk.error) {
@@ -3092,6 +3228,8 @@ export function ChatDetail() {
       // ★ [T-175] rAF 提交闸门（flush 是幂等的，引用稳定）
       flushStreamingContent,
       scheduleStreamingFlush,
+      // ★ [T-399] 终态 / 取消帧统一走冻结 helper
+      freezeLocalRow,
     ],
   );
   // ★ [订正 32] 常驻流 effect 通过 ref 拿最新的帧处理器（effect 只挂一次，不随回调重建）。
@@ -3185,6 +3323,7 @@ export function ChatDetail() {
       });
       // ★ RC-5: 新的一轮 ⇒ 「没接回来」的标记作废 (下一轮重新累积)。
       setStreamingStalled(false);
+      streamingStalledRef.current = false;
       setStreamError(null);
       setWaitingFirstFrame(true);
       // ⚠️ 任务书 P-12 —— 这里**不再**清空待审批列表:
@@ -3222,6 +3361,7 @@ export function ChatDetail() {
         // ★ [PC-20261207-12] 稳定 id（原来是 `pending-user-${Date.now()}`，
         //   每次重算都不同 ⇒ 与行 id 稳定化的目标冲突）。
         id: stableLocalRowId(chatId, "user", turnUserAnchor),
+        role: "user" as const, // ★ [T-399] 让 mergeKeyOf 走 cid: 精确认亲
         content: text,
         clientMsgId,
         imageUrls: imageUrls.length > 0 ? imageUrls : undefined,
@@ -3629,6 +3769,9 @@ export function ChatDetail() {
               /* 收不掉就留着（下次轮次结束还会再收一次） */
             });
           }
+          // ★ [T-399] 老路径用户按停止也要保住已输出的正文 + 「已停止」徽章。
+          flushStreamingContent();
+          freezeLocalRow("cancelled");
           clearLocalRow();
           setWaitingFirstFrame(false);
           return;
@@ -3689,7 +3832,7 @@ export function ChatDetail() {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [chatId, queryClient, handleStreamChunk, clearLocalRow, pendingKnowledgeRefs],
+    [chatId, queryClient, handleStreamChunk, clearLocalRow, flushStreamingContent, freezeLocalRow, pendingKnowledgeRefs],
   );
 
   // =========================================================================
@@ -4603,12 +4746,47 @@ export function ChatDetail() {
    */
   useEffect(() => {
     if (!historyHasSameAssistant) return;
+    // ★ [T-399] 被停止那一轮：服务端 writeDb 会把已落库行的正文**清空**
+    //   （打断=丢弃产出，terminalReason='cancelled'）。本地冻结行是用户刚看到的
+    //   半截正文 ⇒ 不能因为「服务端同身份行到了」就撤掉它（否则 ~3s 后正文消失）。
+    //   判据：服务端那一行正文比冻结行短 ⇒ 保留冻结行（正文不倒退）。
+    const frozenKey = mergeKeyOf(frozenAssistantRow);
+    const matched = frozenKey
+      ? baseWithoutSplitTurn.find((m) => mergeKeyOf(m) === frozenKey)
+      : undefined;
+    const frozenLen = frozenAssistantRow?.content.trim().length ?? 0;
+    const serverLen = matched ? matched.content.trim().length : 0;
+    if (frozenKey && matched && frozenLen > serverLen) return;
     setFrozenAssistantRow((cur) => {
       if (!cur) return cur;
       // 只在「同一身份」时撤（不同 turnKey 的冻结行不该被别的轮撤掉）。
       return mergeKeyOf(cur) === mergeKeyOf(frozenAssistantRow) ? null : cur;
     });
-  }, [historyHasSameAssistant, frozenAssistantRow]);
+  }, [historyHasSameAssistant, frozenAssistantRow, baseWithoutSplitTurn]);
+
+  /**
+   * ★ [T-399] 服务端补充行到位 ⇒ 撤掉本机草稿（按 `supp:` 身份认亲，不靠正文）。
+   *   服务端那条已经在 `baseMessages` 里被合成 id `supplement:<inbox_id>`，
+   *   `dedupeByIdKeepingRicher` 会留一条；这里只负责把落盘草稿清掉，免得下次刷新又冒出来。
+   */
+  useEffect(() => {
+    if (!chatId || supplementDraftsRef.current.length === 0) return;
+    // 服务端行的 id 已被 baseMessages 归一成 `supplement:<inbox_id>` ⇒ 逐字相等即为同一条。
+    const serverRowIds = new Set(baseWithoutSplitTurn.map((m) => m.id));
+    let remaining = supplementDraftsRef.current;
+    for (const d of supplementDraftsRef.current) {
+      if (serverRowIds.has(d.id)) remaining = removeSupplementDraft(remaining, d.id);
+    }
+    if (remaining.length === supplementDraftsRef.current.length) return;
+    supplementDraftsRef.current = remaining;
+    saveSupplementDrafts(chatId, remaining);
+    const remainingIds = new Set(remaining.map((d) => d.id));
+    setCutRows((prev) => prev.filter((r) => r.kind !== "supplement" || remainingIds.has(r.id)));
+    // 上一轮的新一轮开启时草稿可能被暂存区接走 ⇒ 同步清掉暂存区里的旧草稿。
+    retiredCutRowsRef.current = retiredCutRowsRef.current.filter(
+      (r) => r.kind !== "supplement" || remainingIds.has(r.id),
+    );
+  }, [chatId, baseWithoutSplitTurn]);
 
   /**
    * ★ 「发送」进队列 —— 轮次在跑时，消息**不打断**、**不立即发**（§3.6）。
@@ -4687,6 +4865,7 @@ export function ChatDetail() {
         setLocalQueue((prev) => prev.filter((l) => l.id !== localId));
         setPendingUserMsg({
           id: `pending-user-${Date.now()}`,
+          role: "user" as const, // ★ [T-399] 同上：cid 认亲的前提
           content: text,
           // ★ [T-040] 这条消息的客户端身份（跟服务端那一行对上 ⇒ 精确认亲）.
           clientMsgId: enqueueClientMsgId,
@@ -4825,6 +5004,18 @@ export function ChatDetail() {
                       },
                     ],
               );
+              // ★ [T-399] 落本机草稿（localStorage，按会话分键）——
+              //   服务端到下一个工具边界才把补充写进 history，这中间刷新页面
+              //   原本会让乐观行凭空消失；hydrate 时按同一 id 装回 cutRows。
+              supplementDraftsRef.current = addSupplementDraft(supplementDraftsRef.current, {
+                id: rowId,
+                role: "user" as const,
+                kind: "supplement" as const,
+                content,
+                createdAt: new Date(now).toISOString(),
+                turnKey: null,
+              });
+              saveSupplementDrafts(chatId, supplementDraftsRef.current);
               // 标记已处理，避免服务端 SSE 推 supplementBoundary 时**再插一条**
               // （那边用同一个 `handledSupplementIdsRef` 做幂等）。
               handledSupplementIdsRef.current.add(rowId);
@@ -5145,7 +5336,12 @@ export function ChatDetail() {
       const stopTurnKey = streamingTurnKeyRef.current;
       if (chatId) sendCancelDelete(chatId, "STOP_TURN", stopTurnKey);
       // 本地流式态收口（服务端会推终态帧，这里先乐观收掉，避免按钮一直红着）。
+      // ★ [T-399] 先把已输出正文冻成一条行 + 落 cancelled 终态，再清流式行 ——
+      //   否则清行后正文整段消失、徽章也永远不显示；服务端随后推来的取消帧
+      //   会再次按同一身份冻结（幂等覆盖），不会重复出气泡。
       finishTurnTiming();
+      flushStreamingContent();
+      freezeLocalRow("cancelled");
       clearLocalRow();
       diagLog(
         'stop',
@@ -5161,7 +5357,7 @@ export function ChatDetail() {
       `红色停止键 ⇒ intent=STOP_TURN（只停当前轮）pendingWork=${sessionBackgroundWork.length} ` +
         `streaming=${turnAcRef.current != null}`,
     );
-  }, [chatId, stream, stopLocalClientTools, toast, persistentOn, sessionBackgroundWork.length, finishTurnTiming, clearLocalRow]);
+  }, [chatId, stream, stopLocalClientTools, toast, persistentOn, sessionBackgroundWork.length, finishTurnTiming, clearLocalRow, flushStreamingContent, freezeLocalRow]);
 
   const handleRetry = useCallback(() => {
     if (!streamError) return;

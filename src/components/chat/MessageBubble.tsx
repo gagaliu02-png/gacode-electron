@@ -292,6 +292,13 @@ export interface MessageBubbleProps {
    */
   terminalReason?: string | null;
   /**
+   * ★ [T-399] 服务端终态帧 `done{fullContent:'', emptyReply:true}` 的标记
+   *   （历史行由 `metadata.emptyReply` 还原）。模型正常跑完但零产出 ⇒
+   *   气泡正文是空串，必须强制渲染一行「本轮没有内容」——对齐安卓
+   *   `chat_empty_reply_marker`。缺失 ⇒ 老行为（空正文不渲染气泡）。
+   */
+  emptyReply?: boolean;
+  /**
    * 本轮开始时刻 (ms epoch) —— **本地时钟兜底**用 (老服务端没有帧级 elapsedMs)。
    * ⚠️ 服务端给了 `elapsedMs` 时不用它。
    */
@@ -314,8 +321,8 @@ export interface MessageBubbleProps {
    *   · ⛔ 与 `terminalReason` **不是一回事**:
    *     `terminalReason` 是 T-12 的五类终态 (服务端权威);
    *     `stalled` 是「**我们不等了**」这个**端侧状态**：PC 只在本次运行的内存态里设置
-   *     （ChatDetail 的 streamingStalled）；当前 PC 的 getHistory/mapHistoryRows 不解析
-   *     也不回填 stalled ⇒ 刷新后历史行上不保留这个标记（与安卓落库行为不同）。
+   *     （ChatDetail 的 streamingStalled）；服务端 history 不提供对应字段，
+   *     不解析也不回填 ⇒ 刷新后历史行上不保留这个标记（与安卓落库行为不同）。
    *   · 老数据 / 正常轮次 ⇒ undefined / false。
    */
   stalled?: boolean;
@@ -613,6 +620,7 @@ function AssistantBubble({
   onExpandPhases,
   phasesLoading,
   terminalReason,
+  emptyReply,
   startedAt,
   finishedAt,
   stalled,
@@ -638,6 +646,7 @@ function AssistantBubble({
   | "onExpandPhases"
   | "phasesLoading"
   | "terminalReason"
+  | "emptyReply"
   | "startedAt"
   | "finishedAt"
   | "stalled"
@@ -754,7 +763,12 @@ function AssistantBubble({
   //     · 非流式 + 全空 ⇒ 仍然 `return null`（历史里不该有空气泡）。
   //
   //   ⚠️ 空框架里**不渲染** ExecutionTimeline / Markdown（没内容），只给 TypingDots。
-  const hasAnyRenderable = hasContent || hasRichEvents || hasCallTree || hasPhases || hasPhaseCounts;
+  const hasAnyRenderable =
+    hasContent || hasRichEvents || hasCallTree || hasPhases || hasPhaseCounts
+    // ★ [T-399] 服务端把被停止那一轮正文清空后（terminalReason=cancelled），
+    //   这一行只剩终态标记 ⇒ 也必须渲染，否则「已停止」徽章不可达。
+    || emptyReply === true
+    || showTerminalBadge;
   if (!hasAnyRenderable && !isStreaming) return null;
 
   return (
@@ -839,6 +853,17 @@ function AssistantBubble({
                 thinkingCount={null}
                 summaryLabel={turnRow}
               />
+            ) : null}
+            {/* ★ [T-399] 「本轮没有内容」—— 服务端 done 帧明确说零产出
+                （历史行来自 metadata.emptyReply）。跟安卓 chat_empty_reply_marker 同一句话；
+                ⛔ 不编造正文、不落库文案，只在这里渲染提示。 */}
+            {emptyReply === true ? (
+              <div
+                data-testid="empty-reply-marker"
+                className="mt-1 text-[11px] text-amber-600"
+              >
+                本轮没有内容
+              </div>
             ) : null}
             {/* ★ R2-PC (T-12): 终态标记 —— 只有「非正常完成」才显形。
                 ⛔ 天眼 (filtered) 不是错误 ⇒ 用 warn 语气, 不弹红色报错。 */}
