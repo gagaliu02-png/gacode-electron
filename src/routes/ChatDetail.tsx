@@ -14,6 +14,7 @@
  *   - isTerminalDone → 冻结本地内容(frozenAssistantRow) + clearLocalRow + 延迟刷 history，
  *                       服务端行 id 通过 adoptLocalIds 继承本地行 id
  *   - isCancelFrame  → 冻结已输出正文 + terminalReason='cancelled' + 清行 (不调 ack, 已经在取消中)
+ *                      ★ [T-402] A 口径：被取消这一轮若**零产出** ⇒ 不冻结（不留空气泡）
  *
  * 取消路径 (双带 intent, 走 lib/cancel.ts sendCancelDelete):
  *   - 用户按停止按钮 → abort() / sendCancelDelete(STOP_TURN)（只停当前这一轮）
@@ -133,6 +134,9 @@ import { parseTurnSegment } from "../lib/sse/merge-history";
 // ★ [PC-20261207-19] **迟到帧闸**（对齐安卓 `decideLateFrame` / T-036）：
 //   已收尾的行不许再被迟到内容帧写正文，但终态帧的收尾照常执行。
 import { decideLateFrame } from "../lib/sse/late-frame";
+// ★ [T-402] 「本轮有没有已产出内容」的判据（A 口径：点停止时没产出 ⇒ 不留空气泡）。
+//   判据住在 lib（纯函数、可离线单测）⇒ 这里只接线。
+import { shouldDropEmptyCancelledTurn } from "../lib/turn-output";
 import { notifyAiReplyArrived } from "../lib/chat-notifications";
 // ★ [订正 30 · 2026-11-15] 「服务端起轮了」的端内广播（观众侧）。
 import { subscribeTurnStarted } from "../lib/turn-started";
@@ -2444,6 +2448,12 @@ export function ChatDetail() {
    *   · 没有正文也没有标记 ⇒ 不冻空气泡（保持老行为）。
    *   · 同一轮可能被冻两次（按停止时乐观冻一次 + 后续取消帧/终态帧再冻一次）⇒
    *     用 ref 镜像判「正文更长者胜」，只补标记不倒退正文。
+   *
+   * ★ [T-402] **A 口径**（用户拍板 2026-12-18）—— 被停止 / 被取消这一轮的特殊闸：
+   *   · 本轮**什么都没产出**（正文空 + 没有事件/阶段）⇒ **不建冻结行**
+   *     （配合调用方的 `clearLocalRow()` ⇒ 屏幕上不留空气泡）；
+   *   · 本轮**有产出** ⇒ 照常冻结正文 + 「已停止」徽章（现状不变）。
+   *   ⛔ 只影响 `cancelled` 这一轮 —— 正常终态（done）与「空回复 / 接不回来」标记逐字不变。
    */
   const freezeLocalRow = useCallback(
     (reason: TerminalReason | string | null | undefined, opts?: {
@@ -2451,8 +2461,23 @@ export function ChatDetail() {
       stalled?: boolean;
     }) => {
       const content = streamingContentRef.current;
-      // ★ [T-399] 被停止（cancelled）即使还没吐出任何字，也要留一条带终态标记的行
-      //   ⇒ 「已停止」徽章立即可达（否则要等 2s 后 history 刷新才出现）。
+      // ★ [T-402] A 口径闸 —— 「被停止 / 被取消」这一轮若什么都没产出 ⇒ 不建冻结行。
+      //   ⚠️ 只**不新建**：已有的冻结行（同一轮冻两次时的那条）**不动**
+      //     ⇒ 「正文更长者胜 / 只补标记」的逻辑逐字保留。
+      if (
+        shouldDropEmptyCancelledTurn({
+          reason,
+          content,
+          richEvents: streamingEventsRef.current,
+          phases: streamingPhasesRef.current,
+        })
+      ) {
+        return;
+      }
+      // ★ [T-399] 终态标记（emptyReply / stalled / cancelled）⇒ 正文空也留一行：
+      //   「本轮没有内容」「未收到服务端回复」「已停止」三个提示都可达
+      //   （cancelled 那一支是为了徽章**立即**可达 —— 否则要等 2s 后 history 刷新才出现）。
+      //   ⚠️ [T-402] cancelled 且**零产出**那一支已被上面的 A 口径闸拦掉。
       const hasMarkers =
         !!opts?.emptyReply || !!opts?.stalled || reason === "cancelled";
       if (!content && !hasMarkers) return;
@@ -3185,6 +3210,7 @@ export function ChatDetail() {
         // ★ [T-399] 取消帧 (done+cancelled) 同样要冻结正文 + 落 terminalReason='cancelled'：
         //   否则 clearLocalRow 一撤，用户刚看到的半截回答整段消失，且「已停止」徽章不可达。
         //   ⚠️ 服务端取消帧不带 messageId，isTerminalDone 不命中 ⇒ 必须在这里单独收口。
+        // ★ [T-402] A 口径：这一轮**零产出** ⇒ freezeLocalRow 不建冻结行（不留空气泡）。
         const cancelReason = readTerminalReason(chunk);
         finishTurnTiming();
         freezeLocalRow(cancelReason, { emptyReply: chunk.emptyReply === true });
@@ -5339,6 +5365,8 @@ export function ChatDetail() {
       // ★ [T-399] 先把已输出正文冻成一条行 + 落 cancelled 终态，再清流式行 ——
       //   否则清行后正文整段消失、徽章也永远不显示；服务端随后推来的取消帧
       //   会再次按同一身份冻结（幂等覆盖），不会重复出气泡。
+      // ★ [T-402] A 口径：这一轮**零产出**时 freezeLocalRow **不建冻结行**
+      //   ⇒ 清掉流式行后屏幕上不留空气泡（用户拍板 2026-12-18）。
       finishTurnTiming();
       flushStreamingContent();
       freezeLocalRow("cancelled");
