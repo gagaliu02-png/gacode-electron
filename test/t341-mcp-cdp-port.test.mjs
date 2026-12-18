@@ -7,6 +7,8 @@
  *   3. 值没变时不写文件（mtime 不变）
  *   4. 写入时保留其它字段（command / toolAllowlist / 其它 env）
  *   5. 端口是数字且落在合理范围（resolveCdpPortAsync 解析文件）
+ *   5b. Electron 32 dev 不写 DevToolsActivePort 时，用「当前进程 loopback 监听 + CDP 探测」兜底
+ *   5c. 非 CDP 的 loopback 监听端口不被误认
  *   6. provider 正在跑时，端口变化会重启子进程（读新 env）
  *
  * 用临时目录 + GACODE_USER_DATA_DIR 隔离，绝不碰用户的 mcp-providers.json。
@@ -121,6 +123,41 @@ test('CDP-6 端口是数字且落在合理范围（1-65535）；非法端口被�
     assert.ok(Number.isInteger(r.port) && r.port > 0 && r.port <= 65535);
     fs.rmSync(dir, { recursive: true, force: true });
   });
+});
+
+test('CDP-6b 文件不存在但当前进程有 loopback CDP 监听 ⇒ 反查到端口', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 't341-port-live-'));
+  const result = await resolveCdpPortAsync(
+    dir,
+    1500,
+    20,
+    {
+      listListeningPorts: async (pid) => {
+        assert.strictEqual(pid, process.pid, '只能反查当前进程自己的监听端口');
+        return [9333, 56403];
+      },
+      isCdpPort: async (port) => port === 56403,
+    },
+  );
+  assert.equal(result.port, 56403);
+  assert.equal(result.source, 'process');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('CDP-6c 只有非 CDP 的 loopback 监听 ⇒ 不误认，返回 null', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 't341-port-none-'));
+  const result = await resolveCdpPortAsync(
+    dir,
+    500,
+    20,
+    {
+      listListeningPorts: async () => [5173, 56609],
+      isCdpPort: async () => false,
+    },
+  );
+  assert.equal(result.port, null);
+  assert.equal(result.file, path.join(dir, 'DevToolsActivePort'));
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('CDP-7 子进程已在跑时端口变化会 kill 掉旧进程，下次启动读到新 env', async () => {

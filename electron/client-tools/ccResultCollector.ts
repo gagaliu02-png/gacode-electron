@@ -106,6 +106,22 @@ export const COLLECTOR_DEFAULT_TIMEOUT_MS = Number(
   process.env.CC_COLLECTOR_TIMEOUT_MS ?? 24 * 60 * 60 * 1000,
 );
 
+/**
+ * 「会话登记项暂时找不到」的宽限期（毫秒）。
+ *
+ * `claude --bg` 返回后，daemon worker 是异步拉起来的：
+ * `claude agents --json` 可能已能看到会话（`pc_cc_new` 据此登记采集器），
+ * 但 `~/.claude/sessions/<pid>.json` 要等 worker 真正启动后才写出来。
+ * 2026-12-15 实测（pendingId 4e20493e…）：登记后 2 秒采集器 tick，`findSession()`
+ * 为空 ⇒ 立刻发「未回结果」⇒ 该消息把 unified 的 sync 派单结算成 succeeded
+ * ⇒ 真实 D3 结果回来拿 409、不再转发 gaclaw ⇒ gaclaw waiter 120s 超时判 error。
+ * ⇒ 单次为空不能立刻判「会话没了」：要连续缺失超过宽限期才收场。
+ * 可用 `CC_COLLECTOR_MISSING_GRACE_MS` 覆盖。
+ */
+export const COLLECTOR_MISSING_GRACE_MS = Number(
+  process.env.CC_COLLECTOR_MISSING_GRACE_MS ?? 60_000,
+);
+
 /** 服务端收件箱单条上限（unified-api `inbox.MAX_CONTENT`）。 */
 const MAX_CONTENT = 20000;
 
@@ -131,6 +147,10 @@ export interface CollectorJob {
   settled: boolean;
   /** 最近一次增量读到的正文（兜底用）。 */
   lastText: string;
+  /** 第一次发现会话登记项缺失的时刻（ms epoch）；会话在 ⇒ 重置为 null。 */
+  missingSince: number | null;
+  /** 会话缺失宽限期（毫秒）—— 连续缺失超过它才判「会话没了」。 */
+  missingGraceMs: number;
 }
 
 /** 一次回投的内容。 */
@@ -172,6 +192,8 @@ export interface CollectorOptions {
   ccSessionId?: string | null;
   /** 最长等待（毫秒）。 */
   timeoutMs?: number;
+  /** 会话缺失宽限期（毫秒）—— 测试可传 0 恢复「缺失即通知」。 */
+  missingGraceMs?: number;
 }
 
 /** 采集器（单例）。 */
@@ -291,6 +313,10 @@ class CcResultCollector {
       deadlineAt: now + (Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : COLLECTOR_DEFAULT_TIMEOUT_MS),
       settled: false,
       lastText: '',
+      missingSince: null,
+      missingGraceMs: Number.isFinite(Number(opts.missingGraceMs)) && Number(opts.missingGraceMs) >= 0
+        ? Number(opts.missingGraceMs)
+        : COLLECTOR_MISSING_GRACE_MS,
     };
     this.jobs.set(key, job);
     this.ensureTimer();
@@ -377,12 +403,19 @@ class CcResultCollector {
       }
     }
 
-    // ③ 会话没了（被外部关掉 / 被回收）⇒ 立刻收场，别让对端干等到超时。
+    // ③ 会话没了（被外部关掉 / 被回收）⇒ 收场，别让对端干等到超时。
     //    ⚠️ 但**先确认 transcript 里确实没有结果块**（见 ①）⇒
     //    「结论就在 transcript 里」的情况不会被误判成「没结果」。
+    //    ⚠️ 单次找不到**不能**立刻收场（会话刚建/worker 还没写登记项的窗口）——
+    //    要连续缺失超过 `missingGraceMs` 才判「会话没了」。
     if (!findSession(job.sessionId)) {
-      await this.settleWithNotice(job, '会话已不在本机运行中（被关闭或被回收）');
-      return;
+      if (job.missingSince == null) job.missingSince = now;
+      if (now - job.missingSince >= job.missingGraceMs) {
+        await this.settleWithNotice(job, '会话已不在本机运行中（被关闭或被回收）');
+        return;
+      }
+    } else {
+      job.missingSince = null;
     }
 
     // ④ 超时 ⇒ 也要回一条「没拿到结果块」，并给出 transcript 路径。

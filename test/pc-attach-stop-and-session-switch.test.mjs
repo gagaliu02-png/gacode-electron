@@ -145,8 +145,8 @@ test("② 只读接入流按停止 ⇒ 发 DELETE intent=STOP_TURN (只停当前
   //   但**只停当前这一轮** ⇒ 后台活 / 队列 / 后续轮次都不受影响。
   assert.match(
     code,
-    /sendCancelDelete\(\s*active\.sessionId\s*,\s*"STOP_TURN"\s*\)/,
-    "⛔ 接入态中止必须发 STOP_TURN —— 只 abort 读流停不掉服务端那一轮 (界面骗人)",
+    /sendCancelDelete\(\s*active\.sessionId\s*,\s*"STOP_TURN"\s*,\s*active\.turnKey\s*\)/,
+    "⛔ 接入态中止必须发 STOP_TURN + 当前轮 turnKey —— 服务端按 key 精确停 (T-387)",
   );
 });
 

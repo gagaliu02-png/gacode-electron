@@ -466,8 +466,8 @@ test("P2-3d 停止键恒走**老路（硬掐）**：掐本地流 + 断叫停开�
   const branch = stop.slice(iBranch, stop.indexOf("return;", iBranch));
   assert.match(
     branch,
-    /sendCancelDelete\(\s*chatId\s*,\s*"INTERRUPT"\s*\)/,
-    "★ 保险丝分支内容原样保留（发 interrupt）",
+    /sendCancelDelete\(\s*chatId\s*,\s*"INTERRUPT"\s*,\s*streamingTurnKeyRef\.current\s*\)/,
+    "★ 保险丝分支保留（发 interrupt + 当前轮 turnKey，T-387）",
   );
   assert.ok(
     !/stream\.abort\(/.test(branch),
