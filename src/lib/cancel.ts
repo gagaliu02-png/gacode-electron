@@ -32,10 +32,11 @@
  *   4. 这两条路径共用下面 sendCancelDelete() **一个构造点**,
  *      结构上不可能漏带 (对齐 Android CancelDeleteSender.requestFor)。
  *
- * 失败处理: ACK_DONE 静默, USER_STOP / INTERRUPT 警告日志 (漏发 = 界面骗用户说停, 服务端还在烧 token)。
+ * 失败处理: ACK_DONE 静默, STOP_TURN / INTERRUPT 警告日志 (漏发 = 界面骗用户说停, 服务端还在烧 token)。
  *
- * ⚠️ [PM 2026-11-17 拍板] 产品铁律「打断 = 彻底丢弃产出」**依然成立**:
- *    「用户按停止」恒发 **USER_STOP（硬掐）** ⇒ 产出全丢。
+ * ⚠️ [T-044 · 2026-11-18 起，现行] 产品铁律「打断 = 彻底丢弃产出」依然成立:
+ *    「用户按停止」恒发 **STOP_TURN**（只停当前轮，不动队列 / 后台活）⇒ 产出全丢。
+ *    ⚠️ 历史：2026-11-17 曾是 USER_STOP（会武装 pending cancel 误杀下一轮）⇒ 已作废。
  *    INTERRUPT 只在**插话**路径上用（服务端发起），端侧停止按钮不碰它。
  */
 
@@ -120,6 +121,34 @@ const CANCEL_INTENT_WIRE: Record<CancelIntent, string> = {
   STOP_BACKGROUND: "stop_background",
   STOP_TURN: "stop_turn",
 };
+
+/**
+ * ★ [T-387 · 2026-12-18] DELETE 取消请求里**轮次身份**的 header 名。
+ *
+ * 与 query 参数 `turnKey` **双带** —— 服务端 `readCancelTurnKey` 先读 query、
+ * 读不到再读这个 header（与 `intent` / `x-gaclaw-cancel-intent` 同一风格）。
+ */
+export const TURN_KEY_CANCEL_HEADER = "x-gaclaw-turn-key";
+
+/**
+ * ★ [T-387] 把端侧手里的轮次身份归一成**可以发给服务端**的值。
+ *
+ * · `null` / `undefined` / 空串 / 只有空白 ⇒ `null`（⇒ 调用点一个字节都不带）；
+ * · 段号后缀 `tk_xxx#2` ⇒ 剥成基键 `tk_xxx`。
+ *   ⛔ **必须剥** —— 段号是**端侧 / 历史行**的锚点（同一轮被切成多行时用），
+ *   服务端 `turnStore` 的 key 是**基键** ⇒ 带 `#N` 会被判「查无此轮」⇒ 404 且完全不碰
+ *   任何连接 ⇒ 用户按停止**停不掉**（比不带 key 更糟）。
+ * · 其余一律原样（服务端自己再过一次长度 / 字符集闸门，非法 ⇒ 忽略 key 走旧逻辑）。
+ */
+export function normalizeCancelTurnKey(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  const base = trimmed.replace(/#\d+$/, "");
+  return base === "" ? null : base;
+}
 
 /**
  * 鉴权 accessor — api.ts 持有 in-memory accessToken,
@@ -318,14 +347,27 @@ export function isUserAbortError(err: unknown): boolean {
  *
  * 用法:
  *   - 轮次终态帧 (isTerminalDone): sendCancelDelete(id, 'ACK_DONE')
- *   - 用户按停止:                 sendCancelDelete(id, 'USER_STOP')
- *                                  ★ 恒 USER_STOP（PM 2026-11-17：停止 = 硬打断）；
+ *   - 用户按停止:                 sendCancelDelete(id, 'STOP_TURN', turnKey?)
+ *                                  ★ 恒 STOP_TURN（T-044：只停当前轮，不动后台活 / 队列）；
  *                                  'INTERRUPT' 只留给**插话 / 软停**路径（服务端发起）。
  *   - 收到 isCancelFrame:          **不调** (已经在取消中, ack 反而会重复)
+ *
+ * ★ [T-387 · 2026-12-18] 第三个可选参数 `turnKey` —— 「要停的是**哪一轮**」的精确身份:
+ *   · 有值 ⇒ query `turnKey` **+** header `x-gaclaw-turn-key` 双带 (与 intent 同风格);
+ *     服务端据此**按 key 精确判轮** (`turnStore.getTurnByKey`), 不再靠「本 session 当前轮
+ *     + 迟到窗口」去猜 ⇒ 停错轮 / 误杀下一轮的问题从根上消失。
+ *   · 没有 (老状态 / 还没收到首帧 / 老服务端没给身份) ⇒ **一个字节都不加**
+ *     ⇒ 线上字节与改动前**逐字相同** (服务端也按「没带 key」走旧逻辑)。
+ *   · ⚠️ **服务端不看 turnKey 的两种意图**: ACK 收尾 / STOP_BACKGROUND 停后台活
+ *     ⇒ 调用点**不要**给它们传 (传了也没用, 还多一份无谓的字节)。
+ *   · ⚠️ 带 key 但服务端查不到该轮 (已过期 / 服务端重启过 / 属于别的 session)
+ *     ⇒ 服务端 **404 TURN_NOT_FOUND 且完全不碰任何连接** ⇒ 所以调用点**只在**
+ *     「确实知道当前这一轮的身份」时才传 (拿不到就传 null, 走旧逻辑)。
  */
 export function sendCancelDelete(
   sessionId: string,
   intent: CancelIntent,
+  turnKey?: string | null,
 ): void {
   // ⚠️ 线上字节走映射表 (INTERRUPT ⇒ 小写 `interrupt`) ⇒ query 与 header 同值。
   const wire = CANCEL_INTENT_WIRE[intent] ?? intent;
@@ -337,6 +379,13 @@ export function sendCancelDelete(
     "x-gaclaw-cancel-intent": wire,
   };
   if (token) headers.Authorization = `Bearer ${token}`;
+
+  // ★ [T-387] 可选 turnKey —— 拿不到 / 空串 ⇒ 不带 (旧行为逐字不变)。
+  const tk = normalizeCancelTurnKey(turnKey);
+  if (tk) {
+    url.searchParams.set("turnKey", tk);
+    headers[TURN_KEY_CANCEL_HEADER] = tk;
+  }
 
   fetch(url.href, {
     method: "DELETE",

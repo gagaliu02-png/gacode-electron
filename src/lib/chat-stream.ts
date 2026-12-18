@@ -388,6 +388,16 @@ interface ActiveStream {
   /** 本端是否**拥有**这一轮 (attach 只读 ⇒ 不拥有 ⇒ 收尾 ACK 走别的路径)。 */
   ownsTurn: boolean;
   /**
+   * ★ [T-387 · 2026-12-18] **当前这一轮的身份** (`tk_xxx`) —— 用户按停止时随 DELETE 带上
+   *   ⇒ 服务端按 key **精确**停那一轮 (不再靠「本 session 当前轮 + 迟到窗口」去猜)。
+   *
+   *   · 来源 ①：响应头 `X-Turn-Key`（`onTurnKey`，最早，毫秒级）；
+   *   · 来源 ②：帧顶层的 `turnKey`（老服务端没有响应头时兜底）；
+   *   · 来源 ③：attach 的 `attach_ok` 控制帧 `turnKey`。
+   *   · `null` = 还不知道（老服务端 / 首帧还没到）⇒ **不带** turnKey，走旧逻辑。
+   */
+  turnKey: string | null;
+  /**
    * ★ [2026-11-18 · T-040] 这条流被**新流取代**了（本地残留 ⇒ 收掉）。
    *
    *   ⇒ 它 abort 时**不要**抛 `UserAbortError`（那是「用户按了停止」的语义）
@@ -428,7 +438,8 @@ export function useChatStream(): ChatStreamHandle {
         // ★ 只读接入流 (attach): 没有收尾路径 ⇒ **这里直接发** USER_STOP
         //   (契约 L-54 / L-55 —— 任何在线端都能中止, 且中止必须掐上游那一轮)。
         // ★ [T-044 · 2026-11-18] **STOP_TURN**（只停当前这一轮）—— 理由同上。
-        sendCancelDelete(active.sessionId, "STOP_TURN");
+        // ★ [T-387] 带上当前轮身份（有就传，没有 ⇒ undefined ⇒ 服务端走旧逻辑）。
+        sendCancelDelete(active.sessionId, "STOP_TURN", active.turnKey);
       }
     }
     // 立即 abort fetch + reader.read()
@@ -479,6 +490,13 @@ export function useChatStream(): ChatStreamHandle {
         onBytes?: () => void;
       },
       ac: AbortController,
+      /**
+       * ★ [T-387] **本轮身份的写入口** —— `runStream` 在响应头 / 帧 / 控制帧拿到
+       *   turnKey 时写进来，调用方（start / attach）直接把 `active` 传进来
+       *   ⇒ 用户按停止时 abort() 能从 `active.turnKey` 按 key 精确停这一轮。
+       *   ⚠️ 必须是**对象**而非值：字符串按值传递，写进局部变量调用方看不到。
+       */
+      active: { turnKey: string | null },
     ): Promise<void> => {
       const fetchStream = async (
         accessToken: string | null,
@@ -584,6 +602,9 @@ export function useChatStream(): ChatStreamHandle {
       const headerTurnKey = readTurnKeyHeader(res.headers);
       if (headerTurnKey) {
         console.log(`[gacode-sse] X-Turn-Key=${headerTurnKey}`);
+        // ★ [T-387] 用户按停止要按 key 精确停这一轮 ⇒ 先记到 active.turnKey
+        //   （宿主回调拿不到本 hook 的 `active`，只有这里能写）。
+        active.turnKey = headerTurnKey;
         try {
           opts.onTurnKey?.(headerTurnKey);
         } catch (e) {
@@ -609,6 +630,12 @@ export function useChatStream(): ChatStreamHandle {
       await readChatSse(res.body, {
         onData: (payload, cur) => {
           if (!payload || typeof payload !== "object") return;
+          // ★ [T-387] 身份兜底: 老服务端没有 X-Turn-Key 响应头 ⇒ 从**帧顶层** turnKey 取
+          //   （与 cancel.ts::ChatChunk.turnKey 同一个字段）。响应头已经给过就不再覆盖。
+          if (!active.turnKey) {
+            const rawTk = (payload as { turnKey?: unknown }).turnKey;
+            if (typeof rawTk === "string" && rawTk.trim()) active.turnKey = rawTk.trim();
+          }
           // ★ [P2-2 · 2026-11-17] **双发 ack 必须在归一之前读** ——
           //   `user_message_processed` 不是富事件 ⇒ `normalizeChatChunk` 的
           //   「未知 type 跳过」会把它**丢掉** ⇒ 读晚了就永远收不到。
@@ -641,7 +668,13 @@ export function useChatStream(): ChatStreamHandle {
           if (!cursor) return;
           opts.onCursor?.(cursor);
         },
-        onControl: (frame) => opts.onControl?.(frame),
+        onControl: (frame) => {
+          // ★ [T-387] attach 的身份也可能在 `attach_ok` 控制帧里才到（老服务端无响应头）
+          if (!active.turnKey && frame.type === "attach_ok" && frame.turnKey) {
+            active.turnKey = frame.turnKey;
+          }
+          opts.onControl?.(frame);
+        },
         // ★ [P2-4′] **字节**口径的活跃度 ⇒ 看门狗重新计时（心跳也算有动静）。
         onBytes: () => opts.onBytes?.(),
       });
@@ -703,6 +736,8 @@ export function useChatStream(): ChatStreamHandle {
         ownsTurn: true,
         // ★ [批 G13-4] 中止时要按 sessionId 发 DELETE ⇒ 记着。
         sessionId: opts.sessionId,
+        // ★ [T-387] 身份尚未到（响应头 / 首帧）⇒ null ⇒ 停止时不带 turnKey，走旧逻辑。
+        turnKey: null,
       };
       activeRef.current = active;
 
@@ -940,6 +975,7 @@ export function useChatStream(): ChatStreamHandle {
                 epoch: active.epoch,
               },
               localAc,
+              active,
             );
           } catch (err) {
             // 用户主动中止 → 立刻退出, 不重连
@@ -1014,7 +1050,8 @@ export function useChatStream(): ChatStreamHandle {
           // ★ [T-044 · 2026-11-18] **STOP_TURN**（只停当前这一轮）—— 不是 USER_STOP。
           //   USER_STOP ① 会武装 pending cancel ⇒ 掐死队列里排着的下一条（v1.2.61 同款故障）；
           //   ② **连带**停后台活 ⇒ 用户只想停当前这一轮，却把后台调研全杀了（真机 session 1050）。
-          sendCancelDelete(opts.sessionId, "STOP_TURN");
+          // ★ [T-387] 带当前轮身份；没拿到 ⇒ 旧逻辑。
+          sendCancelDelete(opts.sessionId, "STOP_TURN", active.turnKey);
         } else if (!ac.signal.aborted && sawDone && !sawCancel) {
           // ★ [批 G8] 兜底: 终态帧那一路已经发过 ACK ⇒ 这里不会重发 (闸口在
           //   sendAckDoneOnce 里)。留这条是为了「终态帧在 flush 路径才到」的场合。
@@ -1084,6 +1121,8 @@ export function useChatStream(): ChatStreamHandle {
         ownsTurn: false,
         // ★ [批 G13-4] 中止时要按 sessionId 发 DELETE ⇒ 记着。
         sessionId: opts.sessionId,
+        // ★ [T-387] attach 的身份等 attach_ok / 响应头 ⇒ 先 null（不带 turnKey）。
+        turnKey: null,
       };
       // 挂到只读槽位 ⇒ 用户按「停止」能掐掉本地读流 + 掐上游那一轮。
       attachRef.current = active;
@@ -1149,6 +1188,8 @@ export function useChatStream(): ChatStreamHandle {
         const headerTurnKey = readTurnKeyHeader(res.headers);
         if (headerTurnKey) {
           console.log(`[gacode-sse] attach X-Turn-Key=${headerTurnKey}`);
+          // ★ [T-387] 只读接入端按停止也要按 key 精确停 ⇒ 存进 active（见 abort()）。
+          active.turnKey = headerTurnKey;
           try {
             opts.onTurnKey?.(headerTurnKey);
           } catch (e) {
@@ -1171,6 +1212,11 @@ export function useChatStream(): ChatStreamHandle {
         await readChatSse(res.body, {
           onData: (payload, cur) => {
             if (!payload || typeof payload !== "object") return;
+            // ★ [T-387] 身份兜底: 帧顶层 `turnKey`（老服务端无响应头时）。
+            if (!active.turnKey) {
+              const rawTk = (payload as { turnKey?: unknown }).turnKey;
+              if (typeof rawTk === "string" && rawTk.trim()) active.turnKey = rawTk.trim();
+            }
             // ★ [P2-2] 双发 ack —— 接入流也是该 session 的 socket ⇒ 服务端**也**推它
             //   ⇒ 同样**必须在归一之前**读（否则被「未知 type 跳过」丢掉）。
             // ★ [PC-阶段4] user 行落库事件 —— 同样必须在归一之前读。
@@ -1204,7 +1250,13 @@ export function useChatStream(): ChatStreamHandle {
             active.cursor = cursor;
             opts.onCursor?.(cursor);
           },
-          onControl: (frame) => opts.onControl?.(frame),
+          onControl: (frame) => {
+            // ★ [T-387] attach_ok 控制帧的 turnKey 也是身份来源（D4: 与响应头同值）。
+            if (!active.turnKey && frame.type === "attach_ok" && frame.turnKey) {
+              active.turnKey = frame.turnKey;
+            }
+            opts.onControl?.(frame);
+          },
         });
       } catch (err) {
         if (ac.signal.aborted) {

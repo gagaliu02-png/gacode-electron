@@ -127,8 +127,8 @@ test("T-175-C3 rAF 提交有卸载清理（不许把上一会话正文写进新�
 test("T-175-E1 常驻模式下停止键直接发 STOP_TURN（不靠 stream.abort）", () => {
   const code = clean(DETAIL);
   assert.ok(
-    code.includes('sendCancelDelete(chatId, "STOP_TURN")'),
-    "★ 常驻模式必须直接发 STOP_TURN —— stream.abort 在常驻模式下是空操作",
+    code.includes('sendCancelDelete(chatId, "STOP_TURN", stopTurnKey)'),
+    "★ 常驻模式必须直接发 STOP_TURN（带当前轮 turnKey）—— stream.abort 在常驻模式下是空操作",
   );
   assert.ok(code.includes("if (persistentOn)"), "必须有常驻模式分支");
 });

@@ -3272,6 +3272,11 @@ export function ChatDetail() {
           //   ⚠️ **只存内存**（`ownTurnKeysRef`）—— 不落持久化。
           if (sent?.turnKey) {
             ownTurnKeysRef.current.add(sent.turnKey);
+            // ★ [T-387] 这就是**本轮的权威身份**（比常驻流第一帧更早）⇒ 立刻存进
+            //   streamingTurnKeyRef，供「停止」按钮按 key 精确停这一轮；
+            //   常驻流首帧的 claimPersistentFrame 认领到的是同一个值 ⇒ 幂等。
+            streamingTurnKeyRef.current = sent.turnKey;
+            setStreamingTurnKey(sent.turnKey);
           }
           // ★ [P2-1 · 2026-11-17] 服务端**明说**这条消息去了哪。
           //   · `'queued'` —— 这条**进了会话收件箱**（排队中）⇒ **这一轮压根没起**
@@ -5069,7 +5074,8 @@ export function ChatDetail() {
       //   端侧**不**需要发 ⇒ 这里是给端侧主动发软停留的口子）。
       // ⚠️ 常驻订阅模式下**没有本地流**可掐 ⇒ 这一发必须由**宿主层**发
       //   （`stream.abort("user")` 在常驻模式下什么也不做 —— 没有 active 流）。
-      if (chatId) sendCancelDelete(chatId, "INTERRUPT");
+      // ★ [T-387] 插话软停也按 key 精确指向当前轮（拿不到 ⇒ 旧逻辑）。
+      if (chatId) sendCancelDelete(chatId, "INTERRUPT", streamingTurnKeyRef.current);
       // 端侧执行的活照旧要停（服务端在 interrupt 下不通知设备通道）。
       void stopLocalClientTools();
       // 后台活照旧要停（§3.8「停止」的作用域 = 本会话的一切）。
@@ -5118,7 +5124,15 @@ export function ChatDetail() {
     //        （这正是常驻流的设计：跨轮存活、终态不下线）。
     //     ⚠️ 常驻流**不能** abort（那会把整条订阅断掉 ⇒ 后面所有轮次都收不到）。
     if (persistentOn) {
-      if (chatId) sendCancelDelete(chatId, "STOP_TURN");
+      // ★ [T-387] 常驻模式下也要按 key 精确停这一轮（这正是绝大多数现网用户走的路）。
+      //   身份来源（同一轮从最早到最晚）：
+      //     · `sendNoStream` 的 JSON 应答 turnKey ⇒ 存进 ownTurnKeysRef（建轮那一刻就到）；
+      //     · 常驻帧顶层 turnKey ⇒ streamingTurnKeyRef；
+      //     · 老服务端 / 首帧未到 ⇒ ref 为 null ⇒ 不传 ⇒ 走旧逻辑（行为不变）。
+      //   ⛔ 必须在 clearLocalRow() **之前**读 —— 它会把 streamingTurnKeyRef 清成 null。
+      //   ⛔ 不读 persistentTurnRef：它跨轮存活、终态后不清，带旧 key 会被服务端判 no-op。
+      const stopTurnKey = streamingTurnKeyRef.current;
+      if (chatId) sendCancelDelete(chatId, "STOP_TURN", stopTurnKey);
       // 本地流式态收口（服务端会推终态帧，这里先乐观收掉，避免按钮一直红着）。
       finishTurnTiming();
       clearLocalRow();
