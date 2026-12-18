@@ -516,7 +516,8 @@ export interface ChatMessage {
    *   缺失 / 脏数据 ⇒ undefined (不是空数组, 免得渲出空 timeline 容器).
    *
    * ★ [T-175] PC 端首屏**不填**（明细等点开时按需拉）⇒ 展开时用
-   *   `loadPhasesForMessage()` 补 ⇒ 补齐后再渲染。
+   *   `fetchMessagePhases` 补（由 ChatDetail 的 `loadPhasesFor` 喂 phasesDetailCache）
+   *   ⇒ 补齐后再渲染。
    */
   phases?: ExecutionPhase[];
   /**

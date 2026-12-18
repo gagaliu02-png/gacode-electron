@@ -9,8 +9,8 @@
  * ---------------------------------------------------------------------------
  *   1. **事件模型换成契约的判别联合** (`lib/rich-events.ts` 的 `RichEventBase`)
  *      —— 之前这里是 `{type: string; [k: string]: unknown}` 的开口袋子, 任何
- *      拼错的字段名都能悄悄溜过去。现在按 `type` 收窄, 20 个活类型 + 9 个
- *      死类型占位全在类型里 (契约 §2)。
+ *      拼错的字段名都能悄悄溜过去。现在按 `type` 收窄, 23 个活类型（含 tool_done
+ *      的 5 个 subtype）+ 9 个死类型占位全在类型里 (契约 §2)。
  *      ⇒ `RichEvent` 这个导出名保留 (MessageList / MessageBubble 在用), 但
  *        底层类型换成 `RichEventBase`。
  *
@@ -29,7 +29,7 @@
  *      同源 ⇒ 由 `dedupeRichEvents` (按 (事件族, id)) 先去重, 这里只管渲染。
  *
  *   4. **P-9 · 缺的那几个 subtype 要安全降级** —— `step_started` /
- *      `step_failed` / `report` 是**活类型** (契约 §2.1 supervisor 链路树),
+ *      `step_done` / `step_failed` / `report` 是**活类型** (契约 §2.1 supervisor 链路树),
  *      之前落进 default 分支渲染成 JSON 字面 ⇒ 现在给正经的小卡片。
  *      `think` / `planify_start` / `planify_done` 按契约 L-2 **只建模、不渲染**
  *      —— 归一层 (`lib/rich-events.ts`) 直接跳过它们, 到不了这里。

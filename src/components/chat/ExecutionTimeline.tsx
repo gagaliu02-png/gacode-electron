@@ -1,9 +1,10 @@
 /**
  * components/chat/ExecutionTimeline.tsx — 助手气泡内的「思考 / 工具」时间线
  *
- * 1:1 对齐 web `gacode-web/src/components/chat/ExecutionTimeline.tsx` (159 行).
- * PC 之前只有 `ExecutionTiming.tsx` (气泡底部一行「已执行 X 秒」小字),
- * 缺 web 的可折叠时间线 (A2-D4-02).
+ * 源自 web `gacode-web/src/components/chat/ExecutionTimeline.tsx` (A2-D4-02),
+ * 但 PC 版本已独立演进、**不是** web 的 1:1 复制：web 只把 tool 渲成一行摘要，
+ * PC 的 tool phase 渲染完整 RichEventBubble 卡片，并多了 summaryLabel / onExpand
+ * (T-175 懒加载) / 思考限量节流等 PC 专属实现（详见下方各段）。
  *
  * 设计 (2026-12-07 起对齐 MiniMax Code 的「本轮执行过程」行):
  *   - 折叠态: 一行细线 —— 「共执行 1 分 14 秒 ›」(时间由 MessageBubble 算好传进来),
@@ -146,8 +147,9 @@ export interface ExecutionTimelineProps {
  *
  * ## 两条策略（见 `lib/thinking-render.ts`）
  *
- *   · 折叠态：只取前 80 字做一行预览（**不**做限量，因为只要 80 字）；
- *   · 展开态：`tailForRender` 只画**尾部 8000 字**，并按 `bucketOf` 节流
+ *   · 思考行折叠态（时间线已展开、这一行未点开）：只取前 80 字做一行预览
+ *     （**不**做限量，因为只要 80 字）；
+ *   · 思考行展开态：`tailForRender` 只画**尾部 8000 字**，并按 `bucketOf` 节流
  *     ⇒ 短思考照旧逐字可见；长思考每 4096 字才换一次显示段（不会每帧重排版）。
  *
  * ⛔ **只限量"画出来的"** —— `text` 本身一个字不动，完整内容仍在服务端 `phases_json`。
