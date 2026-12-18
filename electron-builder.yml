@@ -130,7 +130,7 @@
 
 appId: com.gaga.gacode
 productName: Gacode
-buildVersion: 1.0.8
+buildVersion: 1.0.9
 copyright: Copyright © 2026 gaga
 
 # ★ [T-122] 出包前现生成图标中间产物（build/icon-{16,32,48,64,128}.png）。
@@ -170,7 +170,7 @@ directories:
   # 1.0.7: 按消息链路契约 v1 改造 —— 流式空框架先行 + 块切分长度桶节流
   #        + 行 id 稳定化 + 服务端行继承本地 id + 分页预取 + 插入本轮乐观气泡
   #        + cutRows 暂存不闪空 + 切段不吞 A1 + 启动看门狗 + 迟到帧闸
-  output: release-1.0.8
+  output: release-1.0.9
 
 files:
   - dist/**/*
