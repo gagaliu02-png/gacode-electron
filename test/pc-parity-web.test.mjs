@@ -111,6 +111,37 @@ function extractJsxByClassName({ src, sf }, cls) {
   return found;
 }
 
+/**
+ * ★ [T-405-pc] 抽出某个具名函数/组件的**函数体**文本（按 AST 找，不是字符串截断）。
+ *   用途：断言「工具卡由哪个组件渲染」—— 组件在模块顶层定义，
+ *   源码行号判据（缩进）看不出「它被谁调用」⇒ 这里查函数体本身。
+ */
+function extractFnBody(src, fnName) {
+  const sf = ts.createSourceFile(
+    "x.tsx",
+    src,
+    ts.ScriptTarget.ES2022,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  let found = null;
+  const visit = (node) => {
+    if (found) return;
+    if (
+      (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) &&
+      node.name &&
+      node.name.text === fnName &&
+      node.body
+    ) {
+      found = src.slice(node.body.getStart(sf), node.body.end);
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(sf, visit);
+  return found;
+}
+
 /** 含 needle 的**对象字面量**（如 useQuery 的参数对象）。 */
 function extractObjectLiteral({ src, sf }, needle) {
   let found = null;
@@ -184,32 +215,59 @@ test("GC-G8-2 富事件气泡在 assistant 气泡容器内部 (对标 web / 安�
   const lines = src.split(/\r?\n/);
   const indentOf = (l) => (l.match(/^\s*/) || [""])[0].length;
 
-  // 气泡容器 = assistant 正文卡片 div（风格 A 2026-12-07：bg-bg-sunken + rounded-[20px]，
-  //   旧判据 rounded-bl-[4px] 已被风格 A 移除；语义判据仍是「正文卡片的 className」）。
-  const bubbleLine = lines.findIndex(
-    (l) => l.includes("bg-sunken") && l.includes("rounded-[20px]") && l.includes("<div")
+  // ★ [T-405-pc · 2026-12-19] assistant 正文容器 = **去气泡**的裸文本容器
+  //   （透明背景 + 无圆角 + 全宽，对齐安卓 T-309-ui「AI 回复去 Surface 气泡」）。
+  //   旧的「风格 A」浅底卡片（bg-bg-sunken + rounded-[20px]）已撤 ⇒ 锚点换成
+  //   data-testid="assistant-body"（语义判据仍是「assistant 正文容器的 className」）。
+  const bubbleLine = lines.findIndex((l) =>
+    l.includes('data-testid="assistant-body"'),
   );
-  assert.ok(bubbleLine >= 0, "抠不到 assistant 气泡容器 (bg-bg-sunken + rounded-[20px])");
+  assert.ok(bubbleLine >= 0, "抠不到 assistant 正文容器 (data-testid=assistant-body)");
   const bubbleIndent = indentOf(lines[bubbleLine]);
+  const bubbleClass =
+    lines.slice(bubbleLine, bubbleLine + 6).find((l) => l.includes("className=")) ??
+    "";
+  assert.ok(
+    !bubbleClass.includes("bg-bg-sunken"),
+    "★ assistant 正文不许有气泡底色（T-405-pc 去气泡契约）",
+  );
+  assert.ok(
+    !/rounded-\[/.test(bubbleClass),
+    "★ assistant 正文不许有圆角（T-405-pc 去气泡契约）",
+  );
+  assert.ok(
+    bubbleClass.includes("w-full"),
+    "★ assistant 正文仍是全宽裸文本（T-405-pc 去气泡契约）",
+  );
+  // ★ user 气泡保留（只有用户消息有气泡）—— 判据锚点是 user 容器的 className。
+  assert.ok(
+    /rounded-\[16px\][^\n]*bg-primary/.test(src),
+    "★ user 气泡仍保留 bg-primary 底色 + 圆角（只有用户消息有气泡）",
+  );
 
-  // ★ [T-175] 富事件的渲染位置有两种（都在气泡**内部**）：
-  //   ① 正常路径：`ExecutionTimeline`（折叠区）—— 它在气泡内部渲染 `<RichEventBubble`；
+  // ★ [T-175] 富事件的渲染位置有两种（都在容器**内部**）：
+  //   ① 正常路径：`ExecutionTimeline`（折叠区）—— 它在容器内部渲染 `<RichEventBubble`；
   //   ② 兜底路径（有 richEvents 无 phases）：也改走 `ExecutionTimeline`。
-  //   ⇒ MessageBubble.tsx 里**不再直接**出现 `<RichEventBubble`。
-  //   ⇒ 判据改成：「富事件的最终渲染者 ExecutionTimeline 必须被 MessageBubble 引用，
+  // ⇒ MessageBubble.tsx 里**不再直接**出现 `<RichEventBubble`。
+  // ⇒ 判据改成：「富事件的最终渲染者 ExecutionTimeline 必须被 MessageBubble 引用，
   //      且它自己把 RichEventBubble 放在展开区里」。
   const evLines = lines
     .map((l, i) => ({ l, i }))
     .filter((x) => x.l.includes("<RichEventBubble"));
   if (evLines.length > 0) {
-    // 老形状仍走老判据。
-    for (const { l, i } of evLines) {
-      assert.ok(
-        i > bubbleLine && indentOf(l) > bubbleIndent,
-        `★ RichEventBubble (第 ${i + 1} 行) 必须渲染在气泡容器**内部** —— ` +
-          "旧实现渲染在容器外面, 工具卡片就浮在答案气泡上方 (gaga 2026-11-02 反馈 bug4)",
-      );
-    }
+    // ★ [T-405-pc] 新形状：RichEventBubble 由**交错段视图**（StreamSegmentsView）渲染，
+    //   而该视图挂在容器**内部** ⇒ 工具卡不许浮在答案气泡上方（老 bug4 的根因）。
+    const segCallIdx = lines.findIndex((l) => l.includes("<StreamSegmentsView"));
+    assert.ok(
+      segCallIdx > bubbleLine && indentOf(lines[segCallIdx]) > bubbleIndent,
+      "★ 交错视图必须渲染在正文容器**内部** —— 否则工具卡又浮在答案气泡上方 (bug4)",
+    );
+    // RichEventBubble 的真正渲染者在 StreamSegmentsView 组件体内。
+    const segBody = extractFnBody(src, "StreamSegmentsView");
+    assert.ok(
+      segBody && segBody.includes("<RichEventBubble"),
+      "★ 交错视图里必须渲染工具卡（RichEventBubble）",
+    );
   } else {
     // ★ [T-175] 新形状：富事件收进折叠区（ExecutionTimeline）。
     assert.ok(
@@ -226,17 +284,17 @@ test("GC-G8-2 富事件气泡在 assistant 气泡容器内部 (对标 web / 安�
       src.includes("richEventsToFallbackPhases"),
       "兜底分支必须转成 phases 交给 ExecutionTimeline",
     );
-    // ExecutionTimeline 自己把 RichEventBubble 放在展开区（默认折叠 ⇒ 不点开不渲染）。
-    const tl = repoSrc(TIMELINE);
-    assert.ok(
-      tl.includes("<RichEventBubble"),
-      "ExecutionTimeline 必须渲染 RichEventBubble（工具卡片本体）",
-    );
-    assert.ok(
-      tl.includes("defaultExpanded = false"),
-      "★ 折叠区默认收起 —— 用户要求「不点开就不加载」",
-    );
   }
+  // ExecutionTimeline 自己把 RichEventBubble 放在展开区（默认折叠 ⇒ 不点开不渲染）。
+  const tl = repoSrc(TIMELINE);
+  assert.ok(
+    tl.includes("<RichEventBubble"),
+    "ExecutionTimeline 必须渲染 RichEventBubble（工具卡片本体）",
+  );
+  assert.ok(
+    tl.includes("defaultExpanded = false"),
+    "★ 折叠区默认收起 —— 用户要求「不点开就不加载」",
+  );
 });
 
 // ---------------------------------------------------------------------------

@@ -3,7 +3,8 @@
  *
  * 角色:
  *   - user      → 右对齐, brand 容器色, 圆角, 文字 / 图片 / 文件 chip
- *   - assistant → 左对齐, sunken 容器色, 圆角, Markdown 渲染; 思考 / 工具 / 富事件
+ *   - assistant → 左对齐, **无气泡**（透明背景 / 无圆角 / 全宽裸文本, 对齐安卓
+ *                 T-309-ui）, Markdown 渲染; 思考 / 工具 / 富事件
  *                 收在正文上方的 ExecutionTimeline 折叠区（不内联在正文）
  *
  * 跟 web MessageBubble.tsx M2/M3 同源风格 (props + 状态机), 但代码全部自写.
@@ -45,14 +46,19 @@ import { useChatNow } from "./ChatClock";
 //   组件只负责渲染；隐藏判据（不足 1 秒且没内容）也在那边。
 import { turnProcessLabel, shouldHideTurnProcess } from "../../lib/turn-duration";
 import { Markdown } from "../../lib/markdown";
-import { type RichEvent } from "./RichEventBubble";
+// ★ [T-405-pc] 流式期间交错段视图要渲工具卡片 ⇒ 这里要**值** import（原来只有 type）。
+import { RichEventBubble, type RichEvent } from "./RichEventBubble";
 import { MessageMenu, type MessageAction } from "./MessageMenu";
 import { ReferenceFold } from "./ReferenceFold";
 import { QuoteReplyBlock } from "./QuoteReplyBlock";
 import { TtsButton } from "./TtsButton";
 import { ExecutionTimeline, type ExecutionPhase } from "./ExecutionTimeline";
 import { CallTreeCard, type CallTreeNode } from "./CallTreeCard";
-import { FileIcon } from "../ui/Glyphs";
+import { BrainIcon, FileIcon } from "../ui/Glyphs";
+// ★ [T-405-pc] 交错段的纯函数在 lib/（零 import，可单测）；这里是渲染分支。
+import type { StreamSegment } from "../../lib/stream-segments";
+// ★ [批 G9] 归一层 —— 与 ExecutionTimeline / 正文同口径（死类型 / 未知类型跳过）。
+import { normalizeRichEvent } from "../../lib/rich-events";
 // ★ [T-288 · 2026-12-01] **机器回报信的渲染条**（按 notice_kind 选图标 / 显示服务端抬头）。
 import { MachineNoticeStrip } from "./MachineNoticeStrip";
 // ★ [B9 · 2026-12-02] 会话里「交给 Cody 的卡片」⇒ 按 `card_ref` 查缓存渲染**真卡片**。
@@ -257,6 +263,15 @@ export interface MessageBubbleProps {
    * 数据源 = `routes/ChatDetail.tsx` 流式累积的 `chunk.reasoning` + tool 事件.
    */
   phases?: ExecutionPhase[];
+  /**
+   * ★ [T-405-pc] **流式期间**的交错段（思考 → 正文 → 工具 → 正文，按帧到达顺序）。
+   *
+   *   · 只在**这一行正在流**时传（`isStreaming` 为真且父层确认段的正文与本行正文
+   *     逐字一致）；不传 / null ⇒ 走原来的「过程行 + 整段正文」渲染，逐字不变。
+   *   · 段是**渲染层概念**：不带 id、不进 mergeKey、不落库；刷新后历史回放仍是
+   *     折叠形态（判据见 `lib/stream-segments.ts`）。
+   */
+  streamSegments?: StreamSegment[] | null;
   /**
    * A2-D4-06 · 渲染前剥除的 URL 集合 —— 当前 chat 中所有 user message 已上传过的
    * imageUrls. 用于在 assistant 气泡渲染前, 把 AI 回复里引用了 user 已发图的
@@ -597,6 +612,106 @@ function ExecutionTimer(props: ExecutionTimerProps) {
 }
 
 // ────────────────────────────────────────────────────────────
+// ★ [T-405-pc] 流式期间的交错段视图
+// ────────────────────────────────────────────────────────────
+/**
+ * 思考预览的**长度上限** —— 超过就不画预览（只画「思考 N 次」）。
+ *
+ *   理由：思考正文可能是 MB 级（安卓 ANR 现场 1.98 MB / 10794 帧）⇒ 每帧展开
+ *   一遍字符串是 O(n) 的纯浪费（`String.length` 是 O(1)，不展开）。全文仍在
+ *   上面的折叠区里（点开才拉）。
+ */
+const THINKING_PREVIEW_MAX_CHARS = 2000;
+
+/**
+ * StreamSegmentsView —— 把「帧到达顺序」画出来：思考 → 正文 → 工具 → 正文。
+ *
+ * 只在 `isStreaming` 且父层传了 segments 时渲染（见 `AssistantBubble` 的
+ * `showInterleaved`）；历史回放不传 ⇒ 保持「过程行 + 整段正文」的折叠形态。
+ *
+ * 判据不在这里 —— 段的切分 / 合并全在 `lib/stream-segments.ts`（纯函数 + 单测）：
+ *   · thinking 段：显示服务端段号（`thinkingIndex`，端侧不另算次数）+ 80 字预览；
+ *   · tool 段：交给 `RichEventBubble`（与折叠区同一张卡），过同一层归一；
+ *   · content 段：交给 `Markdown`，pulse 光标只挂在**最后一段**上。
+ * ⛔ 段不带 id、不落库；key 用下标（段只增不重排，追加到末尾）。
+ */
+function StreamSegmentsView({
+  segments,
+  toolCallCount,
+  showCursor,
+  stripImageUrls,
+}: {
+  segments: StreamSegment[];
+  toolCallCount?: number | null;
+  showCursor: boolean;
+  stripImageUrls?: string[];
+}) {
+  const lastIdx = segments.length - 1;
+  return (
+    <div data-testid="stream-segments" className="space-y-1">
+      {segments.map((seg, i) => {
+        if (seg.kind === "thinking") {
+          // ★ [T-405-pc] 预览只画**短**思考 —— 思考正文可能是 MB 级（安卓 ANR 现场：
+          //   1.98 MB / 10794 帧）⇒ 长文本不碰字符（`length` 是 O(1)，不展开字符串），
+          //   只显示「思考 N 次」，全文仍在上面的折叠区里。
+          const preview =
+            seg.text.length <= THINKING_PREVIEW_MAX_CHARS ? seg.text.trim() : "";
+          return (
+            <div
+              key={`seg-${i}`}
+              data-testid="stream-segment-thinking"
+              className="flex items-start gap-1.5 px-2.5 py-1 text-xs text-fg-muted"
+            >
+              <BrainIcon className="w-3 h-3 mt-0.5 shrink-0 opacity-70" />
+              <span className="min-w-0 flex-1 line-clamp-1">
+                <span className="font-medium">思考 {seg.thinkingIndex ?? 1} 次</span>
+                {preview ? (
+                  <span className="opacity-70">
+                    {" · "}
+                    {preview.length > 80 ? `${preview.slice(0, 80)}…` : preview}
+                  </span>
+                ) : null}
+              </span>
+            </div>
+          );
+        }
+        if (seg.kind === "tool") {
+          // 过归一层：死类型 / 未知类型跳过（与 ExecutionTimeline 同口径，不渲 JSON 字面）。
+          const norm = normalizeRichEvent(seg.event);
+          if (!norm.event) return null;
+          return (
+            <div
+              key={`seg-${i}`}
+              data-testid="stream-segment-tool"
+              className="px-2.5 py-1"
+            >
+              {/* 工具次数用**服务端权威值**（有才显示）—— 端侧不数帧。 */}
+              {typeof toolCallCount === "number" && toolCallCount > 0 ? (
+                <div className="text-xs text-fg-muted">工具调用 {toolCallCount} 次</div>
+              ) : null}
+              <RichEventBubble event={norm.event} />
+            </div>
+          );
+        }
+        return (
+          <div key={`seg-${i}`} data-testid="stream-segment-content">
+            <Markdown streaming={showCursor}>
+              {stripReferencedImageUrls(seg.text, stripImageUrls ?? [])}
+            </Markdown>
+            {showCursor && i === lastIdx ? (
+              <span
+                aria-hidden="true"
+                className="inline-block w-2 h-3 bg-current animate-pulse rounded-sm"
+              />
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ────────────────────────────────────────────────────────────
 // Assistant bubble
 // ────────────────────────────────────────────────────────────
 function AssistantBubble({
@@ -612,6 +727,7 @@ function AssistantBubble({
   quotedMessageId,
   quotedContent,
   phases,
+  streamSegments,
   stripImageUrls,
   callTree,
   elapsedMs,
@@ -637,6 +753,7 @@ function AssistantBubble({
   | "quotedMessageId"
   | "quotedContent"
   | "phases"
+  | "streamSegments"
   | "stripImageUrls"
   | "callTree"
   | "elapsedMs"
@@ -724,6 +841,12 @@ function AssistantBubble({
   // A2-D4-06: 渲染前剥掉 user 已上传过的图引用 (不改原始 content)
   const markdownContent = stripReferencedImageUrls(content, stripImageUrls ?? []);
 
+  // ★ [T-405-pc] **只在流式期间**走交错段视图（思考 → 正文 → 工具 → 正文，按帧到达顺序）。
+  //   · 父层只在「本行正在流 + 段的正文与本行正文逐字一致」时才传 segments；
+  //   · 历史回放 / 冻结行 / 终态后 ⇒ 不传 ⇒ 走原来的整段正文渲染，逐字不变。
+  const showInterleaved =
+    showCursor && !!streamSegments && streamSegments.length > 0;
+
   if (recalled) {
     return (
       <div className="flex justify-start items-start gap-1.5">
@@ -786,24 +909,30 @@ function AssistantBubble({
         {/* chat-id-12: 链路树卡片 (从 chunk.events 解析, 整棵树挂到气泡顶部) */}
         {hasCallTree ? <CallTreeCard nodes={callTree!} /> : null}
 
-        {/* Markdown 正文 — 风格 A（2026-12-07 用户拍板，对齐 MiniMax Code）：
-            bunny-assistant-bubble 同款「浅底 + 圆角 + padding」宽栏阅读卡片，
-            去 border/shadow；MiniMax 用 bg-bg_grouped_tertiary，我们用项目既有
-            bg-bg-sunken（Tailwind `bg-` + token `bg-sunken`，#0a0a0a，Surface1 卡片层）当对应极浅底。
-            时间戳在气泡**内**的 footer 行 (web MessageBubble.tsx:494-510).
-            ⚠️ 气泡在「有正文 **或** 有 phases **或** 有富事件」时都渲染 —— 跟 web / 安卓一致:
+        {/* Markdown 正文 — ★ [T-405-pc · 2026-12-19] **去气泡**（对齐安卓 T-309-ui）：
+            透明背景 + 无圆角 + 全宽裸文本；**只有 user 消息保留气泡**（`bg-primary`）。
+            安卓同款判据见 `ChatDetailScreen.kt` 的 `Surface(color = … Transparent,
+            shape = RoundedCornerShape(0.dp), Modifier.fillMaxWidth())`，内边距 4dp/6dp。
+            ⛔ 旧的「风格 A」浅底卡片（`bg-bg-sunken` + `rounded-[20px]` + `px-4 py-3`）
+               已按 T-405-pc 撤掉 —— 流式空框架也走这个容器，透明 ⇒ 不会出现空的有底框。
+            时间戳仍在正文**内**的 footer 行 (web MessageBubble.tsx:494-510).
+            ⚠️ 容器在「有正文 **或** 有 phases **或** 有富事件」时都渲染 —— 跟 web / 安卓一致:
                思考还没产出正文时, 时间线就已经可见 (web 的气泡容器无条件渲染).
-            ★ [批 G8 · 2026-11-02] 加 hasRichEvents: 富事件挪进气泡**内**后,
-               「只有工具事件、没有正文」的消息也得有气泡装它 (web 同款). */}
+            ★ [批 G8 · 2026-11-02] 加 hasRichEvents: 富事件挪进容器**内**后,
+               「只有工具事件、没有正文」的消息也得有容器装它 (web 同款). */}
         {/* ★ [PC-20261207-18] 流式态即使**全空**也要渲染框架（对齐安卓「先出框架」）。
             否则用户发完消息后 AI 那边一片空白，直到第一个内容帧才「蹦」出来。 */}
         {hasAnyRenderable || isStreaming ? (
-          <div className="w-full rounded-[20px] bg-bg-sunken text-foreground px-4 py-3 text-sm leading-relaxed">
+          <div
+            data-testid="assistant-body"
+            className="w-full text-foreground px-1 py-1.5 text-sm leading-relaxed"
+          >
             {/* 空框架：只给 TypingDots 占位（没有内容，不渲染时间线与 Markdown）。 */}
             {!hasAnyRenderable && isStreaming ? <TypingDots /> : null}
             {/* A2-D4-02: 思考 / 工具时间线 (正文**上方**, 对齐 web MessageBubble.tsx:396-398).
                 ★ [PC-20261207-07] 标题行现在是**执行时间**（MiniMax 同款），由 `turnRow` 传进来；
-                  没有思考 / 工具时也照挂这一行（`showWhenEmpty`）⇒ 格式统一。 */}
+                  没有思考 / 工具时也照挂这一行（`showWhenEmpty`）⇒ 格式统一。
+                ★ [T-405-pc] 过程行仍挂在正文上方、**结构不变** —— 交错段只替换它下面的正文区。 */}
             <ExecutionTimeline
               phases={phases ?? []}
               toolCallCount={toolCallCount}
@@ -815,7 +944,15 @@ function AssistantBubble({
               showWhenEmpty={showTurnRow}
               hideSummary={hideTurnRow}
             />
-            {hasContent ? (
+            {showInterleaved ? (
+              /* ★ [T-405-pc] 流式期间：思考 / 正文 / 工具按帧到达顺序交错显示。 */
+              <StreamSegmentsView
+                segments={streamSegments!}
+                toolCallCount={toolCallCount}
+                showCursor={showCursor}
+                stripImageUrls={stripImageUrls}
+              />
+            ) : hasContent ? (
               <>
                 {/* ★ [PC-20261207-11] 流式气泡必须传 `streaming` —— 否则块切分每帧重切，
                     块结构（半截表格 / 未闭合围栏）持续翻转 ⇒ 视觉微抖。
@@ -1021,6 +1158,8 @@ export const MessageBubble = memo(function MessageBubble(props: MessageBubblePro
     quotedMessageId,
     quotedContent,
     phases,
+    // ★ [T-405-pc] 交错段只给 assistant 用 ⇒ 从 rest 里摘出来（user 气泡不接）。
+    streamSegments,
     stripImageUrls,
     callTree,
     isSystemNotice,
@@ -1098,6 +1237,7 @@ export const MessageBubble = memo(function MessageBubble(props: MessageBubblePro
     quotedMessageId,
     quotedContent,
     phases,
+    streamSegments,
     stripImageUrls,
     callTree,
   };
