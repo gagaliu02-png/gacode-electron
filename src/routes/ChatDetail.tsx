@@ -278,6 +278,14 @@ import {
   type TurnFrameLike,
   type TurnSummaryLike,
 } from "../lib/sse/turn-record";
+// ★ [T-405-pc] 流式期间的「思考 / 正文 / 工具」交错段 —— 纯渲染层（判据 + 单测在
+//   `lib/stream-segments.ts`）。⛔ 段不进身份 / mergeKey / 落库；历史回放不消费它。
+import {
+  appendSegmentFrame,
+  EMPTY_SEGMENT_STATE,
+  type StreamSegment,
+  type StreamSegmentState,
+} from "../lib/stream-segments";
 // ★ v2 帧信封 —— 宿主要把服务端的**显式 seq** 搬进帧里 (T-09 幂等主键, 缺陷 W-1)。
 //   ⚠️ `seq-guard.ts` 是 `src/lib/sse/` 的定稿模块 —— 本文件**只 import, 不改**。
 import { type SeqFrameLike } from "../lib/sse/seq-guard";
@@ -317,6 +325,8 @@ import { turnRecordStore } from "../lib/turn-record-store";
 import {
   filterDeletedDeliverableEvents,
   filterDeletedDeliverablePhases,
+  // ★ [T-405-pc] 交错段里的工具事件也要过同一道「交付物已删除」判据（判据仍只写一遍）。
+  isDeletedDeliverable,
 } from "../lib/deliverable-visibility";
 // ★ a4 契约 v1 · 「已删除交付物」集合的本机落点 (W-2 / H-5 / H-6)。
 import {
@@ -1249,6 +1259,12 @@ export function ChatDetail() {
       streamingPhasesPending.current = false;
       setStreamingPhases(streamingPhasesRef.current.slice());
     }
+    // ★ [T-405-pc] 交错段与 content / phases 走同一个提交闸门 ⇒ 同一帧里一起上屏，
+    //   不会「正文到了、段还没到」而闪一下折叠形态。
+    if (streamingSegmentsPending.current) {
+      streamingSegmentsPending.current = false;
+      setStreamingSegments(streamingSegmentsRef.current.segments);
+    }
     if (streamingTurnMetaPending.current) {
       streamingTurnMetaPending.current = false;
       setStreamingTurnMeta({ ...streamingTurnMetaRef.current });
@@ -1438,6 +1454,15 @@ export function ChatDetail() {
   // 发通知 (C4-08) 必须走 ref 镜像.
   const streamingContentRef = useRef<string>("");
   const streamingPhasesRef = useRef<ExecutionPhase[]>([]);
+  // ★ [T-405-pc] 流式交错段的累积器（**只在渲染层用**：思考 / 正文 / 工具按帧到达顺序）。
+  //   · 帧到达只写 ref（与 content / phases 同一套 rAF 提交闸门）；
+  //   · `null` = 没有可用的交错视图（没开始流 / 正文被整份替换过）⇒ 气泡回落折叠形态；
+  //   · ⛔ 不进 `ChatMessageModel`、不进 mergeKey、不落库 —— 刷新后历史仍是折叠形态。
+  const streamingSegmentsRef = useRef<StreamSegmentState>(EMPTY_SEGMENT_STATE);
+  const streamingSegmentsPending = useRef(false);
+  const [streamingSegments, setStreamingSegments] = useState<
+    StreamSegment[] | null
+  >(null);
   // ★ 四要素的 ref 镜像 (state 闭包里拿到的是旧值 ⇒ 累积必须走 ref)。
   const streamingTurnMetaRef = useRef<StreamingTurnMeta>(
     EMPTY_STREAMING_TURN_META,
@@ -1692,6 +1717,10 @@ export function ChatDetail() {
     setStreamingContent("");
     setStreamingEvents([]);
     setStreamingPhases([]);
+    // ★ [T-405-pc] 交错段跟着流式累积一起归零（换会话 ⇒ 上一会话的段不许带过来）。
+    streamingSegmentsRef.current = EMPTY_SEGMENT_STATE;
+    streamingSegmentsPending.current = false;
+    setStreamingSegments(null);
     streamingEventsPending.current = false;
     streamingPhasesPending.current = false;
     streamingTurnMetaPending.current = false;
@@ -1755,6 +1784,10 @@ export function ChatDetail() {
     streamingContentRef.current = "";
     streamingPhasesRef.current = [];
     streamingEventsRef.current = [];
+    // ★ [T-405-pc] 交错段跟着流式累积一起归零（换会话）。
+    streamingSegmentsRef.current = EMPTY_SEGMENT_STATE;
+    streamingSegmentsPending.current = false;
+    setStreamingSegments(null);
     streamingEventsPending.current = false;
     streamingPhasesPending.current = false;
     streamingTurnMetaPending.current = false;
@@ -2391,6 +2424,10 @@ export function ChatDetail() {
     setStreamingPhases([]);
     // ★ [订正 28 · L-28r] 事件累加器的 ref 镜像也跟着清（切气泡时要搬它）。
     streamingEventsRef.current = [];
+    // ★ [T-405-pc] 交错段跟着流式行一起撤（终态后走历史 / 冻结行的折叠形态）。
+    streamingSegmentsRef.current = EMPTY_SEGMENT_STATE;
+    streamingSegmentsPending.current = false;
+    setStreamingSegments(null);
     // ★ RC-5: 「没接回来」的标记跟着本行一起清 (下一轮重新累积)。
     setStreamingStalled(false);
     streamingStalledRef.current = false;
@@ -2582,6 +2619,11 @@ export function ChatDetail() {
       setStreamingContent(content);
       streamingPhasesRef.current = phases;
       setStreamingPhases(phases);
+      // ★ [T-405-pc] 正文 / phases 被**整份替换**（不是按帧累积）⇒ 帧到达顺序不可重建
+      //   ⇒ 交错段作废，回落折叠形态（⛔ 不猜顺序、不显示少一截的正文）。
+      streamingSegmentsRef.current = EMPTY_SEGMENT_STATE;
+      streamingSegmentsPending.current = false;
+      setStreamingSegments(null);
       diagLog(
         "attach-snapshot",
         `render len=${content.length} snap=${snapshotTurnKey ?? "-"} current=${currentTurnKey ?? "-"}`,
@@ -2621,6 +2663,10 @@ export function ChatDetail() {
           streamingPhasesRef.current = serverSnap.phases as unknown as ExecutionPhase[];
           setStreamingPhases(streamingPhasesRef.current);
         }
+        // ★ [T-405-pc] 同上：正文被服务端快照整份替换 ⇒ 交错段作废，回落折叠形态。
+        streamingSegmentsRef.current = EMPTY_SEGMENT_STATE;
+        streamingSegmentsPending.current = false;
+        setStreamingSegments(null);
       }
       // 标 stalled —— 用户要看得见「这一轮没接回来」, 而不是「界面卡住了」。
       //   ⚠️ 与安卓同款 (安卓: messages_local.stalled)；服务端 history 不提供这个字段，
@@ -2665,6 +2711,10 @@ export function ChatDetail() {
     streamingContentRef.current = "";
     streamingEventsRef.current = [];
     streamingPhasesRef.current = [];
+    // ★ [T-405-pc] 交错段跟着流式累积一起归零（切气泡 / 补充边界 ⇒ 续答进新气泡）。
+    streamingSegmentsRef.current = EMPTY_SEGMENT_STATE;
+    streamingSegmentsPending.current = false;
+    setStreamingSegments(null);
     streamingEventsPending.current = false;
     streamingPhasesPending.current = false;
     streamingTurnMetaPending.current = false;
@@ -2886,6 +2936,13 @@ export function ChatDetail() {
         //   ⇒ 一轮 8 万帧（服务端回放无上限时）就是 8 万次全串复制 ⇒ O(n²) ⇒ 渲染线程卡死。
         //   ⇒ 由下方 `scheduleStreamingFlush()` 在 rAF 里一次性提交。
         streamingContentRef.current += chunk.content;
+        // ★ [T-405-pc] 同一帧的正文增量进交错段（只追尾当前正文段，阶段切换才开新段）。
+        //   ⚠️ 放在**正文真的写进去之后** —— 上面那道迟到帧闸拦掉的帧不许进段。
+        streamingSegmentsRef.current = appendSegmentFrame(
+          streamingSegmentsRef.current,
+          { content: chunk.content, ts: Date.now() },
+        );
+        streamingSegmentsPending.current = true;
         scheduleStreamingFlush();
       }
       // ★ T-16 · 思考链 → phases —— 按**服务端的分段决定**落位 (端侧零推算)。
@@ -2907,6 +2964,17 @@ export function ChatDetail() {
           chunk.thinkingCount
         ) as unknown as ExecutionPhase[];
         streamingPhasesPending.current = true;
+        // ★ [T-405-pc] 思考 delta 进交错段：段号沿用服务端 `thinkingCount`
+        //   （`appendSegmentFrame` 内部与 `appendServerThinking` 同口径，端侧不另算段数）。
+        streamingSegmentsRef.current = appendSegmentFrame(
+          streamingSegmentsRef.current,
+          {
+            reasoning: chunk.reasoning,
+            thinkingCount: chunk.thinkingCount,
+            ts: Date.now(),
+          },
+        );
+        streamingSegmentsPending.current = true;
         scheduleStreamingFlush();
       }
       // ★ 四要素 (服务端权威值) —— 端侧**只渲染不推算** (T-15 / T-16 / T-17)。
@@ -2971,6 +3039,11 @@ export function ChatDetail() {
       //     文案在 `content` 里, 所以「撤 partial」= 把累计正文换成这一帧的 content。
       if (chunk.code === OUTPUT_FILTER_HIT_CODE) {
         streamingContentRef.current = chunk.content ?? "";
+        // ★ [T-405-pc] 天眼把已渲染的 partial 正文整份撤掉 ⇒ 交错段里的旧正文必须一起作废
+        //   （⛔ 不许在段里留下违规正文），回落折叠形态。
+        streamingSegmentsRef.current = EMPTY_SEGMENT_STATE;
+        streamingSegmentsPending.current = false;
+        setStreamingSegments(null);
         const next: StreamingTurnMeta = {
           ...streamingTurnMetaRef.current,
           terminalReason: "filtered",
@@ -3031,6 +3104,13 @@ export function ChatDetail() {
           },
         ];
         streamingPhasesPending.current = true;
+        // ★ [T-405-pc] 工具事件进交错段（一条事件一段，不合并 tool_start / tool_done）。
+        //   位置与上面 phases 的 push 同一处 ⇒ 「进时间线」与「进交错段」永远同口径。
+        streamingSegmentsRef.current = appendSegmentFrame(
+          streamingSegmentsRef.current,
+          { event: ev as unknown as Record<string, unknown>, ts: Date.now() },
+        );
+        streamingSegmentsPending.current = true;
         scheduleStreamingFlush();
       };
       if (chunk.event) dispatch(chunk.event);
@@ -3309,6 +3389,10 @@ export function ChatDetail() {
       streamingContentRef.current = "";
       streamingPhasesRef.current = [];
       streamingEventsRef.current = [];
+      // ★ [T-405-pc] 新的一轮 ⇒ 交错段从头累积（上一轮的段不许带进来）。
+      streamingSegmentsRef.current = EMPTY_SEGMENT_STATE;
+      streamingSegmentsPending.current = false;
+      setStreamingSegments(null);
       streamingEventsPending.current = false;
       streamingPhasesPending.current = false;
       streamingTurnMetaPending.current = false;
@@ -5578,6 +5662,24 @@ export function ChatDetail() {
   //   (输入框恢复可用, 不挂秒表「正在跑」态, 不挂 pulse 光标)。
   const isStreaming = !!streamingAssistantId && !streamingStalled;
 
+  // ★ [T-405-pc] 流式交错段（思考 → 正文 → 工具 → 正文，按帧到达顺序）—— **只给正在流的
+  //   那一行**用；MessageList 里还会核对「段的正文 == 该行正文」才真正启用。
+  //   交付物被服务端删掉的事件不进段（与 richEvents / phases 同一道判据）。
+  const visibleStreamSegments = useMemo(() => {
+    if (!streamingSegments) return null;
+    if (!deletedDeliverableIds || deletedDeliverableIds.size === 0) {
+      return streamingSegments;
+    }
+    return streamingSegments.filter(
+      (s) =>
+        s.kind !== "tool" ||
+        !isDeletedDeliverable(
+          s.event as unknown as RichEventBase,
+          deletedDeliverableIds,
+        ),
+    );
+  }, [streamingSegments, deletedDeliverableIds]);
+
   // Header ⋮ DropdownMenu items — 阶段 8 chat-id-1
   // 对齐 web `Header.tsx:227-239`: 只有「重命名 / 删除会话」两项.
   const headerMenuItems: DropdownMenuItem[] = [
@@ -5950,6 +6052,8 @@ export function ChatDetail() {
             // ★ [T-175] 切会话判据 —— 首帧「瞬时钉底」只在换会话时做一次。
             chatId={chatId ?? null}
             streamingAssistantId={streamingAssistantId}
+            // ★ [T-405-pc] 流式期间的交错段（历史回放不传 ⇒ 折叠形态不变）。
+            streamSegments={visibleStreamSegments}
             onMessageAction={handleMessageAction}
             stripImageUrls={userImageUrls}
             // ★ [B9] 会话内「交给 Cody 的卡片」⇒ 真卡片渲染（与聚合页视觉同源）。

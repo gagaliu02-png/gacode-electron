@@ -54,6 +54,11 @@ import type { RichEvent } from "./RichEventBubble";
 import type { MessageAction } from "./MessageMenu";
 import type { CallTreeNode } from "./CallTreeCard";
 import type { ExecutionPhase } from "./ExecutionTimeline";
+// ★ [T-405-pc] 流式交错段的类型 + 「段的正文 == 该行正文」的一致性闸（纯函数）。
+import {
+  interleavedContentOf,
+  type StreamSegment,
+} from "../../lib/stream-segments";
 // ★ [B9] `card_ref` 真渲染所需的缓存类型（纯逻辑层，零 import 可单测）。
 import type { CardRefMap, CardRefEventLike } from "../../lib/card-ref";
 
@@ -185,6 +190,14 @@ interface Props {
   /** 当前正在流式的 assistant message id (本地临时 id), 用于 pulse 光标 + typing dots. */
   streamingAssistantId?: string | null;
   /**
+   * ★ [T-405-pc] **流式期间**的交错段（思考 → 正文 → 工具 → 正文，按帧到达顺序）。
+   *
+   *   只给 `streamingAssistantId` 那一行用，且要通过「段的正文 == 该行正文」的一致性闸
+   *   （见 `renderBubble`）⇒ 正文被整份替换 / 与服务端同轮行合成了更长的正文时，
+   *   自动回落折叠形态，**不会显示少一截的正文**。不传 ⇒ 老行为逐字不变。
+   */
+  streamSegments?: StreamSegment[] | null;
+  /**
    * A2-D4-06 · 当前 chat 中所有 user message 已上传过的 imageUrls 并集.
    */
   stripImageUrls?: string[];
@@ -235,6 +248,7 @@ export function MessageList({
   messages,
   chatId = null,
   streamingAssistantId,
+  streamSegments = null,
   onMessageAction,
   stripImageUrls,
   cardRefMap,
@@ -549,7 +563,25 @@ export function MessageList({
     }
     return entry.fn;
   }, []);
-  const renderBubble = (m: ChatMessageModel): ReactNode => (
+  const renderBubble = (m: ChatMessageModel): ReactNode => {
+    const rowStreaming =
+      !!streamingAssistantId &&
+      m.id === streamingAssistantId &&
+      m.role === "assistant" &&
+      // ★ RC-5: `stalled` 的行**不是**在流式 ⇒ 不打 pulse 光标、不挂秒表
+      m.stalled !== true;
+    // ★ [T-405-pc] 交错段只给**正在流的这一行**，且要过一致性闸：
+    //   「段的正文」必须与这一行实际要显示的正文**逐字相等** —— 正文被整份替换
+    //   （attach 快照 / 续传失败快照 / 天眼撤正文）或与服务端同轮行合成了更长的正文时，
+    //   段对不上 ⇒ 传 undefined ⇒ 气泡回落「过程行 + 整段正文」的折叠形态。
+    const rowSegments =
+      rowStreaming &&
+      streamSegments &&
+      streamSegments.length > 0 &&
+      interleavedContentOf(streamSegments) === m.content
+        ? streamSegments
+        : undefined;
+    return (
     <div data-msg-id={m.id} key={m.id}>
       <MessageBubble
         key={m.id}
@@ -562,13 +594,9 @@ export function MessageList({
         imageUrls={m.imageUrls}
         attachedFileIds={m.attachedFileIds}
         attachedFileNames={m.attachedFileNames}
-        isStreaming={
-          !!streamingAssistantId &&
-          m.id === streamingAssistantId &&
-          m.role === "assistant" &&
-          // ★ RC-5: `stalled` 的行**不是**在流式 ⇒ 不打 pulse 光标、不挂秒表
-          m.stalled !== true
-        }
+        isStreaming={rowStreaming}
+        // ★ [T-405-pc] 流式期间才传（历史回放 ⇒ undefined ⇒ 折叠形态不变）。
+        streamSegments={rowSegments}
         createdAt={m.createdAt}
         recalled={m.recalled}
         recalledAt={m.recalledAt}
@@ -607,7 +635,8 @@ export function MessageList({
         onAction={onMessageAction ? makeActionHandler(m) : undefined}
       />
     </div>
-  );
+    );
+  };
 
   const visible = useMemo(
     () => messages.slice(windowRange.start, windowRange.end),
@@ -644,7 +673,10 @@ export function MessageList({
           </div>
         ) : null}
         {/* 消息内容容器 — 风格 A（2026-12-07）：从 `max-w-3xl` 调宽到 960px，
-            对齐 MiniMax 的宽栏阅读布局；正文卡片自身用 bg-sunken 浅底铺满。
+            对齐 MiniMax 的宽栏阅读布局。
+            ★ [T-405-pc · 2026-12-19] 正文**不再**有 bg-sunken 浅底卡片 ——
+              assistant 回复已去气泡（透明背景 / 无圆角 / 全宽裸文本，对齐安卓 T-309-ui），
+              这里只管**这一栏的宽度**。
             ⚠️ 合并注意（T-292 × origin/main）：两边各自演进过同一段。
             · origin/main 侧 = **窗口化渲染**（`visible` + `windowRange` + `renderBubble`），
               解决长会话卡顿；
