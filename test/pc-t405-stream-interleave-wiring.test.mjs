@@ -1,11 +1,14 @@
 // T-405-pc · 流式交错段的**接线**断言（源码扫描，仓库同款手法）
+// ★ [T-423-pc · 2026-12-19] W3/W4/W5 已被契约 v1 明确推翻（§3.3 / §9）：
+//   持久化段骨架后，历史行也走交错视图；段只作渲染层显示顺序，**不进 mergeKey**，
+//   但 ChatMessageModel 可以带它（不是身份）。老断言按新契约改写，其余 W1/W2 不动。
 //
 // 判据（与纯函数单测 `pc-t405-stream-segments.test.mjs` 配套）：
 //   W1  ChatDetail 在**正文 / 思考 / 工具**三处都把帧喂进交错段累积器
 //   W2  段状态与流式累积**同生共死**（换会话 / 切气泡 / 新一轮 / 整份替换正文）
-//   W3  段**不进身份**：ChatMessageModel 没有段字段、mergeKeyOf 不看段
-//   W4  MessageList 只把段给「正在流的那一行」，且过「段正文 == 行正文」一致性闸
-//   W5  MessageBubble 只在流式态启用交错视图（历史回放 ⇒ 折叠形态不变）
+//   W3  段**不进 mergeKey / 不落库**：ChatMessageModel 只是渲染模型，可带段
+//   W4  MessageList：流式行 + 历史行都要求「段正文 == 行正文」逐字一致才交错
+//   W5  MessageBubble：有段（流式或历史）才启用交错视图，默认折叠另见 T-423 测试
 //
 // 运行: node --test test/pc-t405-stream-interleave-wiring.test.mjs
 
@@ -75,16 +78,16 @@ test("W2 段状态与流式累积同生共死（换会话 / 切气泡 / 新一�
 });
 
 // ---------------------------------------------------------------------------
-// W3 段不进身份
+// W3 段不进身份（★ 契约 v1 订正：渲染模型可带段，mergeKey 不许看段）
 // ---------------------------------------------------------------------------
-test("W3 段是渲染层概念：不进 ChatMessageModel / mergeKey / 落库", () => {
-  assert.ok(
-    !/segments\??:\s*StreamSegment/.test(MODEL),
-    "★ ChatMessageModel 不许有段字段（段不进身份、不落库）",
-  );
+test("W3 段是渲染层概念：不进 mergeKey / 不落库", () => {
   assert.ok(
     !/segment/i.test(MERGE),
     "★ mergeKeyOf 不许看段（身份判据不许受渲染层影响）",
+  );
+  assert.ok(
+    /segments\??:\s*StreamSegment/.test(MODEL),
+    "★ [T-423-pc] ChatMessageModel 必须能带持久化段（历史回放走交错视图）",
   );
   assert.ok(
     !/localStorage|sessionStorage|indexedDB/i.test(SEGMENTS),
@@ -93,34 +96,36 @@ test("W3 段是渲染层概念：不进 ChatMessageModel / mergeKey / 落库", (
 });
 
 // ---------------------------------------------------------------------------
-// W4 MessageList：只给流式行 + 一致性闸
+// W4 MessageList：流式行 + 历史行都过「段正文 == 行正文」一致性闸
 // ---------------------------------------------------------------------------
-test("W4 MessageList 只把段给正在流的那一行，且过一致性闸", () => {
+test("W4 MessageList 流式/历史段都过逐字一致性闸（历史段来自 segments_json）", () => {
   assert.ok(
-    /rowStreaming &&\s*streamSegments &&\s*streamSegments\.length > 0 &&\s*interleavedContentOf\(streamSegments\) === m\.content/.test(
-      LIST,
-    ),
-    "★ 交错段必须只给流式行，且段正文必须与该行正文逐字相等（否则回落折叠形态）",
+    /const candidateSegments = rowStreaming \? streamSegments : m\.segments;/.test(LIST),
+    "★ 流式行取顶层段，历史行取模型里的持久化段",
+  );
+  assert.ok(
+    /interleavedContentOf\(candidateSegments\) === m\.content/.test(LIST),
+    "★ 段正文必须与该行正文逐字相等（否则回落折叠形态）",
+  );
+  assert.ok(
+    /m\.content\.length > 0/.test(LIST),
+    "★ 空正文行不算可交错（服务端先写空行时回落折叠形态）",
   );
   assert.ok(
     /streamSegments=\{rowSegments\}/.test(LIST),
     "★ 段只能经 rowSegments 传给气泡",
   );
-  assert.ok(
-    /streamSegments=\{visibleStreamSegments\}/.test(DETAIL),
-    "★ ChatDetail 只在 MessageList 顶层传段（历史行拿不到段）",
-  );
 });
 
 // ---------------------------------------------------------------------------
-// W5 MessageBubble：只在流式态启用
+// W5 MessageBubble：有段就启用交错视图（默认折叠另见 T-423 测试）
 // ---------------------------------------------------------------------------
-test("W5 MessageBubble 只在流式态启用交错视图（历史回放保持折叠形态）", () => {
+test("W5 MessageBubble 有段就启用交错视图（历史有段也可交错，老消息回落）", () => {
   assert.ok(
-    /const showInterleaved =\s*showCursor && !!streamSegments && streamSegments\.length > 0;/.test(
+    /const showInterleaved = !!streamSegments && streamSegments\.length > 0;/.test(
       BUBBLE,
     ),
-    "★ 交错视图必须以「正在流」为前提（历史行不传段 ⇒ 折叠形态不变）",
+    "★ 有段且父层闸过就走交错视图（老消息无段 ⇒ 折叠形态不变）",
   );
   assert.ok(
     /<StreamSegmentsView/.test(BUBBLE),

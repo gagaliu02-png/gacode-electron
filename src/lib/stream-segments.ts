@@ -3,13 +3,19 @@
  *
  * 背景 (T-405-pc)：旧直播视图把正文与「思考/工具」分开累积，渲染成
  * 「整段正文 + 一个折叠的 ExecutionTimeline」，看不出
- * `思考 → 正文 → 工具 → 正文` 的先后顺序。本模块把帧到达顺序投影成有序显示段，
- * 只用于流式中那条消息的显示；历史回放不传 segments ⇒ 保持折叠形态。
+ * `思考 → 正文 → 工具 → 正文` 的先后顺序。本模块把帧到达顺序投影成有序显示段。
+ *
+ * ★ [T-423-pc · 2026-12-19] 段不再只活在内里：
+ *   服务端 T-418 把**骨架**（thinking/tool 只留 `phaseRef` 引用、content 自带切片）
+ *   写进 `metadata.segments`，历史 API 以 `segments_json` 返回 ⇒
+ *   历史行也能经 `mapHistoryRows` 恢复本模块定义的 `StreamSegment` 形状。
+ *   ⚠️ 本模块的**判据**（阶段切换 / 段号落位 / 一条事件一段）不动 ——
+ *      它与安卓 `StreamSegments.kt` 对齐，已审过；这里只新增持久化引用字段。
  *
  * ## 硬边界
  *
- *   · **段不是身份**：不产生 id、不进 mergeKey、不落库、不写 DB；
- *   · **段不改历史回放**：历史消息不传 segments ⇒ 折叠 ExecutionTimeline 原样；
+ *   · **段不是身份**：不产生 id、不进 mergeKey；端侧不写 DB（服务端负责持久化）；
+ *   · **段不改数据**：只投影显示顺序，正文/阶段真值仍分别是 `content` / `phases`；
  *   · **段不推算段数**：思考合并**逐字复用** `appendServerThinking` 的权威语义
  *     （服务端 `thinkingCount` 给段号 ⇒ 段号 == 已渲染段数就并进**最后一个思考段**，
  *      段号变了就开新段；没给段号 ⇒ 只有**相邻**的 thinking 才并一段）。
@@ -38,6 +44,15 @@ export interface StreamSegment {
   thinkingIndex?: number;
   /** ms epoch（有就用，仅用于稳定 key，不参与判据）。 */
   ts?: number;
+  /**
+   * ★ [T-423-pc] 服务端 T-418 段骨架的**引用字段**（历史回放专用）。
+   *
+   *   thinking / tool 段只存 `phaseRef` —— 指向**收到的那份 phases_json 数组下标**
+   *   （服务端已按 include_phases=0 剥 thinking 后重映射；端侧直接查，不再换算）。
+   *   全文 / 卡片从 phases 懒加载；content 段自带 `text`，不带 phaseRef。
+   *   流式期本地累积的段没有这个字段 ⇒ 永远走「手上有正文」那条路。
+   */
+  phaseRef?: number;
 }
 
 /** 输入帧：与 SSE ChatChunk 的相关字段同形（零依赖，便于单测）。 */

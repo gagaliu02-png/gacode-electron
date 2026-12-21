@@ -90,6 +90,7 @@ import {
   // ★ [T-175] 按需拉思考/工具明细（首屏不下载思考正文）。
   fetchMessagePhases,
   parsePhasesOnce,
+  parseSegmentsOnce,
   renameChat,
   setSessionPin,
   autoTitleSession,
@@ -905,7 +906,15 @@ export function ChatDetail() {
   // ══════════════════════════════════════════════════════════════════
   /** 已按需拉到的明细（messageId → 解析结果）。 */
   const [phasesDetailCache, setPhasesDetailCache] = useState<
-    Record<string, { phases: ExecutionPhase[]; richEvents: RichEventBase[] }>
+    Record<
+      string,
+      {
+        phases: ExecutionPhase[];
+        richEvents: RichEventBase[];
+        /** ★ [T-423-pc] 从 /phases 端点一并取回的段骨架（含 thinking 段，首屏剥掉了）。 */
+        segments?: StreamSegment[];
+      }
+    >
   >({});
   /** 正在拉明细的 messageId（防并发重复请求）。 */
   const [phasesLoadingIds, setPhasesLoadingIds] = useState<Set<string>>(new Set());
@@ -929,11 +938,16 @@ export function ChatDetail() {
     try {
       const res = await fetchMessagePhases(messageId);
       const parsed = parsePhasesOnce(res.phases_json);
+      // ★ [T-423-pc] T-418 的 `/phases` 端点目前只返完整 phases_json（不返 segments_json）
+      //   ⇒ 段骨架沿用首屏那份（thinking 全文按 thinkingIndex 从这份 phases 取）。
+      //   若服务端将来补了 segments_json，这里也会优先用它（按完整 phases 下标）。
+      const persistedSegments = parseSegmentsOnce(res.segments_json);
       setPhasesDetailCache((prev) => ({
         ...prev,
         [messageId]: {
           phases: parsed.phases ?? [],
           richEvents: parsed.richEvents ?? [],
+          segments: persistedSegments ?? prev[messageId]?.segments ?? [],
         },
       }));
     } catch (e) {
@@ -1103,6 +1117,49 @@ export function ChatDetail() {
   } | null>(null);
 
   /**
+   * ★ [T-423-pc] 段骨架的**形状摘要**（不读正文全文，长消息 O(段数)）。
+   *   只用于判断 `phasesDetailCache` 是否给这一行带来了可见变化：
+   *   T-416 要求「diff 后无变化不更新」，不能因为重复点开就把旧模型换成新对象。
+   */
+  function segmentShapeOf(segments?: StreamSegment[] | null): string {
+    if (!Array.isArray(segments) || segments.length === 0) return "";
+    return segments
+      .map((s) =>
+        [
+          s.kind,
+          typeof s.text === "string" ? s.text.length : -1,
+          s.thinkingIndex ?? "",
+          s.phaseRef ?? "",
+        ].join(":"),
+      )
+      .join(";");
+  }
+
+  /**
+   * ★ [T-423-pc] 明细缓存是否让这一行**真的变了**。
+   *
+   *   - phases / richEvents：引用不同就算变（它们由 detailCache 一次性替换）；
+   *   - segments：只在「更长」或「等长但形状不同」时算变；短骨架不覆盖已有段。
+   */
+  function phasedDetailChangesModel(
+    detail: {
+      phases: ExecutionPhase[];
+      richEvents: RichEventBase[];
+      segments?: StreamSegment[];
+    },
+    prev: ChatMessageModel,
+  ): boolean {
+    if (detail.phases !== prev.phases) return true;
+    if (detail.richEvents !== prev.richEvents) return true;
+    const nextLen = detail.segments?.length ?? 0;
+    const prevLen = prev.segments?.length ?? 0;
+    if (nextLen > prevLen) return true;
+    if (nextLen !== prevLen) return false;
+    return segmentShapeOf(detail.segments) !== segmentShapeOf(prev.segments);
+  }
+  // ── end T-423 detail comparator ──
+
+  /**
    * ★ [T-416-pc] `baseMessages` 的上一版映射结果。
    *   `diffHistory` 判定「服务端行未变」时直接复用这里的 `ChatMessageModel`，
    *   跳过整段字段 map —— 否则即使 diff 命中，map 也会重新建对象，引用相等白做。
@@ -1138,7 +1195,24 @@ export function ChatDetail() {
       // ★ [T-416-pc] 服务端行未变 ⇒ 复用上一版对象；注意 olderMessages 在前，
       //   偏移要按 prepend 后的下标算（服务端行从 raw.length - mappedRows.length 开始）。
       const serverIdx = idx - (raw.length - mappedRows.length);
-      if (serverIdx >= 0 && reused[serverIdx]) return reused[serverIdx]!;
+      if (serverIdx >= 0 && reused[serverIdx]) {
+        // ★ [T-423-pc] phasesDetailCache 是**端侧新状态**（不在 diff 签名里）：
+        //   点开拉到完整 phases 后必须把新明细透传进模型，否则 `phases` /
+        //   `segments` 仍是旧的 ⇒ 用户点开找不到思考全文（T-180 同类 bug）。
+        //   ⚠️ 无缓存时用原引用（T-416 零重渲染不破坏）；有缓存才换那一条。
+        const detail = phasesDetailCache[m.id];
+        const prevModel = reused[serverIdx]!;
+        if (!detail || !phasedDetailChangesModel(detail, prevModel)) return prevModel;
+        return {
+          ...prevModel,
+          phases: detail.phases,
+          richEvents: detail.richEvents,
+          segments:
+            (detail.segments?.length ?? 0) > (prevModel.segments?.length ?? 0)
+              ? detail.segments
+              : prevModel.segments,
+        };
+      }
       const timing =
         (m.turnKey ? turnTimingRef.current.get(m.turnKey) : undefined) ??
         (idx === lastAssistantIdx &&
@@ -1196,6 +1270,12 @@ export function ChatDetail() {
         //     `m.serverId`（= 本行 m.id，见上面的 `serverId: m.id`）；
         //     `ChatMessageModel.id` 对注入行却是合成 id `supplement:<inbox_id>` ⇒ 不能用它查缓存。
         phases: phasesDetailCache[m.id]?.phases ?? m.phases,
+        // ★ [T-423-pc] 段骨架：首屏那份（无 thinking 全文）直接用；
+        //   点开拉到完整段（含 thinking/tool 引用）⇒ 取**更全那份**，与上面的 phases 同源。
+        segments:
+          (phasesDetailCache[m.id]?.segments?.length ?? 0) > (m.segments?.length ?? 0)
+            ? phasesDetailCache[m.id]?.segments
+            : m.segments,
         // ★ 任务书 P-4 —— 历史消息的**富事件** (工具卡片 / 文件 / 图片 / 审批回执)
         //   也得还原出来, 否则刷新后历史里的工具卡片全没了。
         //   api.getHistory 已按 web 定稿版口径从 phases_json 里解析 (只认 type==="tool")。
@@ -1360,6 +1440,12 @@ export function ChatDetail() {
     content: string;
     richEvents: RichEventBase[];
     phases: ExecutionPhase[];
+    /**
+     * ★ [T-423-pc] 冻结行随流式段一起冻结 ⇒ 终态后屏幕上换冻结行时，不会
+     *   因本地缓存没段而「啪」地掉回折叠形态（T-416 正常路径不刷 history）。
+     *   注意：这里放段本身不是从 phases 反推；段只是按帧累积的副本。
+     */
+    segments?: StreamSegment[] | null;
     turnKey: string | null;
     startedAt: number | null;
     finishedAt: number | null;
@@ -1486,10 +1572,10 @@ export function ChatDetail() {
   // 发通知 (C4-08) 必须走 ref 镜像.
   const streamingContentRef = useRef<string>("");
   const streamingPhasesRef = useRef<ExecutionPhase[]>([]);
-  // ★ [T-405-pc] 流式交错段的累积器（**只在渲染层用**：思考 / 正文 / 工具按帧到达顺序）。
+  // ★ [T-405-pc → T-423-pc] 流式交错段的累积器（**只在渲染层用**：思考 / 正文 / 工具按帧到达顺序）。
   //   · 帧到达只写 ref（与 content / phases 同一套 rAF 提交闸门）；
   //   · `null` = 没有可用的交错视图（没开始流 / 正文被整份替换过）⇒ 气泡回落折叠形态；
-  //   · ⛔ 不进 `ChatMessageModel`、不进 mergeKey、不落库 —— 刷新后历史仍是折叠形态。
+  //   · ⛔ 不进 mergeKey；历史回放的段来自服务端 `segments_json`（T-418），不是这里的 ref。
   const streamingSegmentsRef = useRef<StreamSegmentState>(EMPTY_SEGMENT_STATE);
   const streamingSegmentsPending = useRef(false);
   const [streamingSegments, setStreamingSegments] = useState<
@@ -2128,6 +2214,8 @@ export function ChatDetail() {
       richEvents: liveRow.richEvents,
       // A2-D4-02 · 思考 / 工具时间线随消息下传 → ExecutionTimeline
       phases: liveRow.phases,
+      // ★ [T-423-pc] 冻结行已带本地段快照（与 content 同源）⇒ 终态后仍走交错视图。
+      segments: (liveRow as { segments?: StreamSegment[] | null }).segments,
       // ★ RC-5 + [T-399]: 续传接不回来 ⇒ 这一行只到中断前 ⇒ 气泡上标「未收到服务端回复」。
       //   ⛔ 与 `terminalReason` **不是一回事** (安卓同款 `messages_local.stalled`)。
       //   冻结行也带上 stalled ⇒ 收尾撤流式行后标记不消失。
@@ -2212,10 +2300,8 @@ export function ChatDetail() {
         );
       });
       if (sameTurn) {
-        streamingMsg.content =
-          sameTurn.content.length > streamingMsg.content.length
-            ? sameTurn.content
-            : streamingMsg.content;
+        const serverWins = sameTurn.content.length > streamingMsg.content.length;
+        streamingMsg.content = serverWins ? sameTurn.content : streamingMsg.content;
         streamingMsg.richEvents =
           (sameTurn.richEvents?.length ?? 0) > (streamingMsg.richEvents?.length ?? 0)
             ? sameTurn.richEvents
@@ -2224,6 +2310,9 @@ export function ChatDetail() {
           (sameTurn.phases?.length ?? 0) > (streamingMsg.phases?.length ?? 0)
             ? sameTurn.phases
             : streamingMsg.phases;
+        // ★ [T-423-pc] 段必须跟正文**同源**：正文取了服务端那份 ⇒ 段也取服务端那份，
+        //   否则「段正文 == 行正文」闸失败 ⇒ 无故回落折叠形态（本地段比服务端短）。
+        if (serverWins) streamingMsg.segments = sameTurn.segments;
         return finish(
           orderByTurnSegment([
             ...withCutRows.filter((m) => m !== sameTurn),
@@ -2572,6 +2661,8 @@ export function ChatDetail() {
         // ★ [PC-20261207-10] 身份判据的一部分（mergeKeyOf 要求 role === "assistant"）。
         role: "assistant" as const,
         content,
+        // ★ [T-423-pc] 冻结行随段一起快照（冻结发生在 clearLocalRow **之前** ⇒ ref 还活着）。
+        segments: streamingSegmentsRef.current.segments.slice(),
         richEvents: streamingEventsRef.current,
         phases: streamingPhasesRef.current,
         turnKey: streamingTurnKeyRef.current,
@@ -2593,6 +2684,7 @@ export function ChatDetail() {
         content: streamingContentRef.current,
         richEvents: next.richEvents,
         phases: next.phases,
+        segments: next.segments,
         turnKey: next.turnKey,
         startedAt: next.startedAt,
         finishedAt: next.finishedAt,
@@ -3202,6 +3294,10 @@ export function ChatDetail() {
               turnKey: frozen.turnKey,
               richEvents: frozen.richEvents,
               phases: frozen.phases,
+              // ★ [T-423-pc] 本地段随冻结行一起转正（已在 freezeLocalRow 中随段内容
+              //   一起快照，不再受 clearLocalRow 清 ref 的影响）⇒ 流结束走交错视图时
+              //   不会因 history 缓存里没段而「啪」地掉回折叠形态（T-416 无刷新配套）。
+              segments: frozen.segments?.length ? frozen.segments : undefined,
               terminalReason: frozen.terminalReason,
               emptyReply: frozen.emptyReply,
               stalled: frozen.stalled,
@@ -6065,7 +6161,7 @@ export function ChatDetail() {
             // ★ [T-175] 切会话判据 —— 首帧「瞬时钉底」只在换会话时做一次。
             chatId={chatId ?? null}
             streamingAssistantId={streamingAssistantId}
-            // ★ [T-405-pc] 流式期间的交错段（历史回放不传 ⇒ 折叠形态不变）。
+            // ★ [T-405-pc → T-423-pc] 流式行的交错段（历史行走模型里的 segments）。
             streamSegments={visibleStreamSegments}
             onMessageAction={handleMessageAction}
             stripImageUrls={userImageUrls}
