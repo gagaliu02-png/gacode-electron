@@ -241,8 +241,10 @@ import { parseDeletedDeliverables } from "../lib/chat-sse";
 //   ⛔ 别处不许再写第二套「正文相等」的猜法。
 //   注：`mergeContentNoRegress` / `planSettle` / `SETTLE_TIMEOUT_MS` 是纯函数与单测契约，
 //   本阶段**未接进 ChatDetail**（终态撤行仍走既有 T-114/T-138 认亲+递增重试），
-//   仅为未来收敛保留；此处只 import 实际接线用的 mergeKeyOf，避免死引用。
-import { mergeKeyOf } from "../lib/optimistic-merge";
+//   仅为未来收敛保留；此处只 import 实际接线用的 mergeKeyOf / upsertHistoryRow，避免死引用。
+//   ★ [T-426-pc] `upsertHistoryRow` —— history 缓存按身份就地上的位置语义（user 行排在
+//     本轮 assistant 行前面，不再一律 append 末尾）。
+import { mergeKeyOf, upsertHistoryRow, promoteTurnToHistory } from "../lib/optimistic-merge";
 // ★ [T-416-pc] history 增量合并：未变行复用旧对象引用（React.memo 才能真正跳过重渲染）。
 import { diffHistory } from "../lib/history-diff";
 // ★ [PC-20261207-12] **本地行的稳定 id**（对齐安卓 `stableOptimisticId`）。
@@ -1619,6 +1621,16 @@ export function ChatDetail() {
     attachedFileNames?: Array<{ fileId: string; name: string }>;
     createdAt: string;
   } | null>(null);
+  // ★ [T-426-pc · 2026-12-21] `pendingUserMsg` 的 **ref 镜像**（必须在每处 setter 同步写）。
+  //
+  //   ## 病根（T-416 回归 · 真机「新会话用户气泡显示在 Cody 回复下方，退出重进自愈」）
+  //
+  //     常驻订阅 effect 的依赖只有 `[chatId]` ⇒ 注册的是**挂载时**那一版
+  //     `handleUserRowCreated` 闭包（当时 `pendingUserMsg=null`）⇒ `mine` 恒 false
+  //     ⇒ `user_row_created` 被静默忽略 ⇒ user 行永远不进 history 缓存
+  //     ⇒ 渲染层 `withPendingUser` 把乐观行拼在末尾（assistant 之后）⇒ 气泡倒挂。
+  //   ⇒ handler 只读 ref（永远是最新值）；ref 在每处 setter 同步写（含切会话 reset）。
+  const pendingUserMsgRef = useRef<typeof pendingUserMsg>(null);
   // ★ [T-114 · 2026-11-23] **乐观行的「已认亲」标记**（一次性）。
   //
   //   ## 病根（生产实证 · PC 端 diag.log 2026-11-23 00:51）
@@ -1870,6 +1882,8 @@ export function ChatDetail() {
 
     // ── 乐观上屏 / 队列 / 重试上下文: 只属于当前会话 ──
     setPendingUserMsg(null);
+    // ★ [T-426-pc] ref 镜像同步置 null（切会话后旧会话的乐观行不许再被 handler 认领）。
+    pendingUserMsgRef.current = null;
     // ★ [T-114 · 2026-11-23] **冻结标记也要复位**（跨会话残留）。
     //
     //   ## 病根（生产实证 · PC 端 diag.log 2026-11-23 00:51）
@@ -3285,6 +3299,7 @@ export function ChatDetail() {
         //   服务端随后刷新回来时按 `mergeKeyOf`（turnKey / cid / supp）认亲、逐条 patch。
         {
           const frozen = frozenAssistantRowRef.current;
+          const pendingUser = pendingUserMsgRef.current;
           if (frozen) {
             const localHistoryRow: ChatMessage = {
               id: frozen.id,
@@ -3304,20 +3319,37 @@ export function ChatDetail() {
               thinkingCount: frozen.thinkingCount,
               toolCallCount: frozen.toolCallCount,
             };
+            // ★ [T-426-pc] 本轮 user 行也一起转正（若缓存里还没有）——
+            //   旧实现只写 assistant 行 ⇒ user 行只剩渲染层 `withPendingUser` 拼在末尾
+            //   ⇒ 气泡倒挂 [assistant, user]。⇒ 走纯函数 `promoteTurnToHistory`：
+            //   user 行写在本轮 assistant 行**前面**；已有同身份行则不重复。
+            //   ⚠️ 没有 pendingUserMsg（服务端起轮 ⇒ 服务端自己写了 user 行）⇒ 只写 assistant。
+            const localUserRow: ChatMessage | null = pendingUser
+              ? {
+                  id: pendingUser.id,
+                  role: "user",
+                  content: pendingUser.content,
+                  createdAt: pendingUser.createdAt,
+                  clientMsgId: pendingUser.clientMsgId ?? null,
+                  imageUrls: pendingUser.imageUrls,
+                  attachedFileIds: pendingUser.attachedFileIds,
+                  attachedFileNames: pendingUser.attachedFileNames,
+                }
+              : null;
             queryClient.setQueryData<{ messages: ChatMessage[] }>(
               ["history", chatId],
               (old) => {
                 const list = old?.messages ?? [];
-                // 已有同身份行 ⇒ 不再插（服务端真值已经落库）。
-                if (
-                  frozen.turnKey &&
-                  list.some((m) => m.turnKey === frozen.turnKey && m.role === "assistant")
-                ) {
-                  return old;
-                }
-                return { ...(old ?? {}), messages: [...list, localHistoryRow] };
+                const next = promoteTurnToHistory(list, {
+                  userRow: localUserRow,
+                  assistantRow: localHistoryRow,
+                });
+                if (next === list) return old;
+                return { ...(old ?? {}), messages: next };
               },
             );
+            // 本地乐观行退休（缓存里已有同身份 user 行 ⇒ 不再拼乐观行）。
+            if (pendingUser) setPendingUserAdopted(true);
           }
         }
         // ★ [T-138 · B → T-416-pc] 递增重试改为**只撤冻结行的本地状态推进**：
@@ -3578,7 +3610,9 @@ export function ChatDetail() {
 
       // ★ [批 G8] 乐观上屏 —— 立刻把**本轮用户消息**插进列表 (不等服务端 history)。
       //   附件名从 attachments 里取 (与 web 的 attachedFileNames 同口径)。
-      setPendingUserMsg({
+      // ★ [T-426-pc] 写 state 的同时**同步写 ref 镜像**（handleUserRowCreated 只读 ref ⇒
+      //   不再因常驻订阅 effect 的闭包滞后而丢掉 user_row_created）。
+      const nextPendingUser = {
         // ★ [PC-20261207-12] 稳定 id（原来是 `pending-user-${Date.now()}`，
         //   每次重算都不同 ⇒ 与行 id 稳定化的目标冲突）。
         id: stableLocalRowId(chatId, "user", turnUserAnchor),
@@ -3595,6 +3629,10 @@ export function ChatDetail() {
               }))
             : undefined,
         createdAt: new Date(turnUserAnchor).toISOString(),
+      };
+      pendingUserMsgRef.current = nextPendingUser;
+      setPendingUserMsg({
+        ...nextPendingUser,
       });
 
       // M3 3B: 知识库引用 id 列表 — 合并来源 (跟 web chat/[id]/page.tsx:759-774 同款):
@@ -4919,18 +4957,45 @@ export function ChatDetail() {
       const cid = (ev?.clientMsgId ?? "").trim();
       const serverId = (ev?.serverId ?? "").trim();
       if (!serverId || !chatId) return;
+      // ★ [T-426-pc] 读 **ref 镜像**（不读闭包 state）——
+      //   常驻订阅 effect 依赖只有 [chatId] ⇒ 它注册的是挂载时那一版闭包（当时
+      //   pendingUserMsg=null）⇒ 读 state 会让 `mine` 恒 false ⇒ 事件被静默丢掉。
+      //   ref 在每处 setter 同步写 ⇒ 永远是最新值。
+      const pending = pendingUserMsgRef.current;
       // 只有「就是我这条乐观行」才认（别的端发的 / 系统注记行 ⇒ 交给 history）。
       const mine =
-        !!cid && !!pendingUserMsg?.clientMsgId && pendingUserMsg.clientMsgId === cid;
+        !!cid && !!pending?.clientMsgId && pending.clientMsgId === cid;
       if (!mine) return;
       // ① 本地行确认 ⇒ 退休（服务端行才是真值）。
       setPendingUserAdopted(true);
+      // 本轮 turnKey（辅助定位 assistant 行，用于「user 插在 assistant 前」）。
+      const evTurnKey =
+        (ev?.turnKey ?? "").trim() || streamingTurnKeyRef.current || null;
       // ② 按身份精准拉那一行 ⇒ 真值立刻上屏（不等整表重拉）。
       void (async () => {
         try {
-          const row = await getMessageByClientMsgId(chatId, cid);
+          const fetched = await getMessageByClientMsgId(chatId, cid);
+          // 拉不到（网络抖 / 老服务端没这接口）⇒ 用乐观行兜底构造一条本地 user 行，
+          // 仍然按身份 upsert 进缓存（⛔ 不能静默丢 —— 丢了 user 行就不在缓存里 ⇒ 倒挂）。
+          const row: ChatMessage | null =
+            fetched ??
+            (pending
+              ? {
+                  id: serverId,
+                  role: "user",
+                  content: pending.content,
+                  createdAt: ev?.createdAt ?? pending.createdAt,
+                  clientMsgId: cid,
+                  imageUrls: pending.imageUrls,
+                  attachedFileIds: pending.attachedFileIds,
+                  attachedFileNames: pending.attachedFileNames,
+                }
+              : null);
           if (!row) return;
-          // 把服务端行**并进** history 缓存（按 id 去重；已有同 id 则替换）。
+          // ★ [T-426-pc] 把 user 行按身份**就地 upsert** 进 history 缓存：
+          //   · 已有同 clientMsgId 行 ⇒ 原地替换（不重复）；
+          //   · 本轮 assistant 行已在缓存（同 turnKey 基键）⇒ 插在它**前面**；
+          //   · 否则追加末尾（老行为；稍后 done 分支转正 assistant 时按同 cid 排在它后面）。
           queryClient.setQueryData<{
             messages: ChatMessage[];
             nextCursor: string | null;
@@ -4938,22 +5003,21 @@ export function ChatDetail() {
           }>(["history", chatId], (prev) => {
             if (!prev) return prev;
             const existing = prev.messages ?? [];
-            const idx = existing.findIndex((m) => m.id === row.id);
-            if (idx >= 0) {
-              if (existing[idx] === row) return prev;
-              const next = existing.slice();
-              next[idx] = row;
-              return { ...prev, messages: next };
-            }
-            // 服务端行比乐观行更权威 ⇒ 追加到末尾（乐观行随后退休）。
-            return { ...prev, messages: [...existing, row] };
+            const nextMessages = upsertHistoryRow(existing, row, {
+              turnKey: evTurnKey,
+              clientMsgId: cid,
+            });
+            if (nextMessages === existing) return prev;
+            return { ...prev, messages: nextMessages };
           });
         } catch {
           /* 静默：history 认亲兜底照常生效（老服务端没这接口也不影响） */
         }
       })();
     },
-    [chatId, pendingUserMsg?.clientMsgId, queryClient],
+    // ★ [T-426-pc] 不再依赖 `pendingUserMsg?.clientMsgId` ⇒ 回调引用稳定，
+    //   消费方（常驻订阅 / 发起流 / 接入流）不会拿到过期闭包。
+    [chatId, queryClient],
   );
 
   /**
@@ -5082,7 +5146,8 @@ export function ChatDetail() {
       //     ⇒ 收掉乐观队列行，改成一条**用户气泡**（消息一条都不许少）。
       if (res.disposition === "started") {
         setLocalQueue((prev) => prev.filter((l) => l.id !== localId));
-        setPendingUserMsg({
+        // ★ [T-426-pc] 同步写 ref 镜像（同 startStream 那一处）。
+        const nextPendingUser = {
           id: `pending-user-${Date.now()}`,
           role: "user" as const, // ★ [T-399] 同上：cid 认亲的前提
           content: text,
@@ -5097,6 +5162,10 @@ export function ChatDetail() {
               }))
             : undefined,
           createdAt: new Date().toISOString(),
+        };
+        pendingUserMsgRef.current = nextPendingUser;
+        setPendingUserMsg({
+          ...nextPendingUser,
         });
         void refreshInbox();
         return;
