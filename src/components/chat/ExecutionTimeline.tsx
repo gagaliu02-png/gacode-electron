@@ -300,7 +300,19 @@ export function ExecutionTimeline({
   // ★ [T-430-pc] `summaryOnly`（交错视图下的「共执行 X 秒」那一行）⇒ 一律算作**不可展开**
   //   ⇒ 走下面那个「同一行纯文字」支：没按钮、没箭头、没 loading、不挂明细区。
   //   ⚠️ 这一行仍保留 `{hasExpandable ? (` 的两支形状（见 pc-turn-process-row R3）。
-  const hasExpandable = !summaryOnly && (hasPhases || hasCounts);
+  const hasProcesses = hasPhases || hasCounts;
+  const hasExpandable = !summaryOnly && hasProcesses;
+  // ★ [T-430-pc · 订正 2026-12-21 用户报「pc 端执行和秒表也没有了」]
+  //   `summaryOnly` 时这一行**没有折叠按钮**，但「共执行/已执行 N 秒」文字 + 横杠
+  //   这条展示行**必须还在**（与安卓 `ExecutionInfoContainer.summaryOnly` 同口径）。
+  //   根因：老判据是 `!hasExpandable && (!showWhenEmpty || hideSummary)`，而历史行
+  //   （服务端回来 / 重开 app）没有本地 timing（`startedAt/elapsedMs` 只在内存
+  //   `turnTimingRef` 里）⇒ `showWhenEmpty=false` ⇒ 整行 return null ⇒ 秒表和横杠
+  //   在「有思考/工具但没本地计时」的轮次上直接消失（T-430 之前这条走的是
+  //   hasExpandable=true 的按钮支，会以「已执行」兜底文字出现）。
+  //   ⇒ summaryOnly 且有过程内容时，即使没有 timing 也渲染（标签退回 `turnProcessLabel`
+  //   的「已执行」，老行为）。
+  const showSummaryOnlyRow = summaryOnly && hasProcesses;
 
   // ★ [T-299] **所有 hook 都跑完了** ⇒ 这里才允许提前 return。
   //   ⛔ 绝不能把任何 hook 挪到这个判断之后（那就是 #310 的成因）。
@@ -308,7 +320,7 @@ export function ExecutionTimeline({
   //     · 有可展开内容 ⇒ 一定渲染（哪怕没有计时，标题也退回「已执行」）；
   //     · 没有可展开内容 ⇒ 只有 `showWhenEmpty`（这一轮有计时 / 还在跑）才渲染时间行；
   //     · `hideSummary` ⇒ 不足 1 秒且没内容，整行不渲染（MiniMax 同款）。
-  if (!hasExpandable && (!showWhenEmpty || hideSummary)) return null;
+  if (!hasExpandable && !showSummaryOnlyRow && (!showWhenEmpty || hideSummary)) return null;
 
   /**
    * ★ [T-175] 点 header ⇒ 展开/收起；**展开时**先触发 `onExpand`（按需拉明细）。

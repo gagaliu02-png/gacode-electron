@@ -275,8 +275,19 @@ test("G7 交错视图下「共执行 X 秒」不再展开：MessageBubble 传 su
 
   const tl = src(TIMELINE);
   assert.match(tl, /summaryOnly\?: boolean;/, "ExecutionTimeline 要有 summaryOnly prop");
-  assert.match(tl, /const hasExpandable = !summaryOnly && \(hasPhases \|\| hasCounts\);/,
+  assert.match(tl, /const hasProcesses = hasPhases \|\| hasCounts;/,
+    "★ 过程内容判据收成 hasProcesses");
+  assert.match(tl, /const hasExpandable = !summaryOnly && hasProcesses;/,
     "★ summaryOnly ⇒ 一律按「不可展开」处理（没按钮 / 没箭头）");
+  // ★ [T-430-pc · 订正 2026-12-21] summaryOnly 且有过程内容 ⇒ 即使没有本地 timing
+  //   （历史行 / 重开 app）也渲染「共执行/已执行 N 秒」文字 + 横杠，不许整行 return null。
+  assert.match(tl, /const showSummaryOnlyRow = summaryOnly && hasProcesses;/,
+    "summaryOnly 行判据必须存在（时间文字 + 横杠在无本地计时时也要显示）");
+  assert.match(
+    tl,
+    /if \(!hasExpandable && !showSummaryOnlyRow && \(!showWhenEmpty \|\| hideSummary\)\) return null;/,
+    "summaryOnly 行不因缺 timing 被 hideSummary/showWhenEmpty 吞掉",
+  );
   assert.match(tl, /data-testid="turn-process-summary-only"/, "纯文字那一支给稳定 hook");
   // 明细区仍只在 expanded 时挂载；summaryOnly 下 expanded 恒 false（没人能点开）
   assert.match(tl, /\{expanded && loading \?/);

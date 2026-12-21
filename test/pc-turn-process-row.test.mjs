@@ -156,11 +156,15 @@ test("R5 明细仍然懒挂载 + 208px 限高可滚动", () => {
   assert.ok(c.includes("border-l border-border/40"), "展开区应有左侧细竖线体现层级");
 });
 
-test("R6 没有可展开内容、也没有计时 ⇒ 整行不渲染", () => {
+test("R6 没有可展开内容、也没有计时 ⇒ 整行不渲染（summaryOnly 行除外）", () => {
   const c = code(TIMELINE);
   assert.ok(
-    /if \(!hasExpandable && \(!showWhenEmpty \|\| hideSummary\)\) return null;/.test(c),
-    "判据必须是「有可展开内容 或 showWhenEmpty」且没被 hideSummary 判掉",
+    /if \(!hasExpandable && !showSummaryOnlyRow && \(!showWhenEmpty \|\| hideSummary\)\) return null;/.test(c),
+    "判据必须是「有可展开内容 或 showWhenEmpty」且没被 hideSummary 判掉（summaryOnly 行除外）",
+  );
+  assert.ok(
+    /const showSummaryOnlyRow = summaryOnly && hasProcesses;/.test(c),
+    "★ [T-430 订正] summaryOnly 且有过程内容 ⇒ 没有本地 timing 也保留「共执行/已执行 N 秒」+ 横杠",
   );
 });
 
