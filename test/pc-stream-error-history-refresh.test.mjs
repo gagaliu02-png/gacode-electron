@@ -48,23 +48,22 @@ test("T157-PC-1 常驻订阅 onError 必须补拉 history（且延迟等服务�
   );
 });
 
-test("T157-PC-2 正常 done 分支的延迟刷 history 仍在（T-121/T-138 不许回退）", () => {
+test("T157-PC-2 正常 done 分支保留递增定时器 + 冻结行转正（T-416 起不再刷 history）", () => {
   assert.match(code, /isTerminalDone\(chunk\)/, "done 分支还在");
-  const delays = code.match(/const delays = \[[^\]]+\]/);
-  assert.ok(delays, "T-138 的递增延迟刷新还在");
-  // ★ [PC-20261207-19] 锚点加 `if (` —— 迟到帧判据里也调了 `isTerminalDone(chunk)`
-  //   （在内容累积分支，位置更靠前），裸函数名会先命中最前面那次 ⇒ 窗口落错地方。
-  //   这里要的是 **done 分支的开头**。
+  const delays = code.match(/const delays = \[3000, 6000, 12000\]/);
+  assert.ok(delays, "T-138 的递增延迟定时器还在（改为只撤冻结行的本地状态推进）");
+  // ★ [T-416-pc] 新口径：正常完成路径不刷 history。
+  //   T-121/T-138 原本靠 2s/3s 刷 history 把服务端行捞回来 ⇒
+  //   现在改成冻结行通过 setQueryData 转正为本地历史，异常路径刷新回来后走 diff 合并。
   const doneTail = code.slice(code.indexOf("if (isTerminalDone(chunk)) {"));
-  // ★ [T-175] 窗口从 3000 放宽到 6000 ——
-  //   终态那一刻**立刻**刷 history 那次被去掉了（服务端还没落库 ⇒ 必然拉到旧数据
-  //   ⇒ 长会话 = 白白全量重渲染一遍）。
-  //   ⚠️ **保护意图不变**：done 分支**仍然**要刷 history ——
-  //   由「递增重试」(3s/6s/12s) + 「延迟刷新」(2s) 两处承担。
   assert.match(
     doneTail.slice(0, 6000),
-    /invalidateQueries\(\{\s*queryKey:\s*\["history",\s*chatId\]/,
-    "done 分支仍然刷 history",
+    /setQueryData<\{ messages: ChatMessage\[\] \}>\(\s*\["history",\s*chatId\]/,
+    "done 分支必须把冻结行转正为本地历史（替代 history 刷新）",
+  );
+  assert.ok(
+    !/invalidateQueries\(\{\s*queryKey:\s*\["history",\s*chatId\]/.test(doneTail.slice(0, 6000)),
+    "done 分支不许再刷 history（T-416 排版跳动根因）",
   );
 });
 

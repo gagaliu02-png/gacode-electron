@@ -44,16 +44,17 @@ test('T138-UI-3 · 与服务端同 turnKey 行「取较长正文」（安卓同�
   );
 });
 
-test('T138-UI-4 · 递增重试 3s/6s/12s，取代固定 2000ms 单次刷新', () => {
+test('T138-UI-4 · 递增定时器 3s/6s/12s，改为只撤冻结行的本地状态推进（T-416 不刷 history）', () => {
   // ★ [T-175] 原 [1000,3000,6000,10000] → [3000,6000,12000]：
   //   服务端正文**实测 2279ms** 才到 ⇒ 1s 那一次**必然踩空**（白拉一次全量 history
   //   ⇒ 长会话 = 全量重渲染一遍 ⇒ 卡顿/黑屏主因之一）。
   //   ⇒ 第一枪挪到 3s（覆盖 2279ms），次数 4 → 3（6s/12s 兜底网络抖 / 老服务端）。
-  //   ⚠️ 保护意图不变：**递增重试**（不是固定单次），且必须刷 history。
+  // ★ [T-416-pc] 保护意图不变：**递增定时器**（不是固定单次），但不刷 history ——
+  //   冻结行已在本地转正为历史，定时器只撤「临时冻结」标记。
   assert.ok(/const delays = \[3000, 6000, 12000\]/.test(src),
-    '★ 必须是递增重试，且第一枪不早于 2279ms（服务端正文实测 2279ms 才到，1s/2s 单次必然踩空）');
-  assert.ok(src.includes('invalidateQueries({ queryKey: ["history", chatId] })'),
-    '★ 重试必须刷 history');
+    '★ 必须是递增定时器，且第一枪不早于 2279ms（服务端正文实测 2279ms 才到，1s/2s 单次必然踩空）');
+  assert.ok(src.includes('setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur))'),
+    '★ 重试必须撤冻结行（本地状态推进，不再刷 history）');
 });
 
 test('T138-UI-5 · 正文到齐才撤冻结行 + 最终兜底', () => {
@@ -69,8 +70,8 @@ test('T138-UI-5 · 正文到齐才撤冻结行 + 最终兜底', () => {
   //     · 服务端给了 terminalReason ⇒ 撤（服务端明确说结束了）；
   //     · ⛔ 不许再出现「非空就撤」那种写法。
   assert.ok(
-    /serverLen >= frozenLen/.test(src),
-    '★ 撤除判据必须是「服务端正文长度 ≥ 冻结行长度」（对齐 T-138 的设计意图）',
+    /frozen\.content\.trim\(\)\.length >= frozenLen/.test(src),
+    '★ 新口径（T-416）：冻结行本地转正后，用本地正文长度 ≥ 基准作为撤除判据（不需要拉服务端 history）',
   );
   assert.ok(
     /frozenLen/.test(src),
@@ -82,10 +83,11 @@ test('T138-UI-5 · 正文到齐才撤冻结行 + 最终兜底', () => {
   );
   assert.ok(src.includes('setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur))'),
     '★ 正文到齐（或最终兜底）时必须撤掉冻结行');
-  // 最后一拍兜底：只有服务端确实有正文才撤（服务端一行都没有时撤 = 回复直接消失）。
+  // ★ [T-416-pc] 新兜底：冻结行本地转正后，最后一拍仍有本地正文 ⇒ 撤掉「临时冻结」标记
+  //   （正文留在 history 缓存里，不会像旧口径那样凭空消失）。
   assert.ok(
-    /if \(serverRow && serverLen > 0\)/.test(src),
-    '★ 12s 兜底那一拍也要求服务端有正文，否则撤掉冻结行 = 回复凭空消失',
+    /delays\.map\(\(ms\) =>/.test(src),
+    '★ 12s 兜底由递增定时器的最后一拍承担（不再依赖 serverRow 查询）',
   );
 });
 

@@ -71,14 +71,19 @@ test("T121-PC-1 · 存在「终态帧的延迟刷新」定时器", () => {
   assert.ok(block.includes("chatsRefreshTimerRef"), "★ 认不出这是延迟刷新那段");
 });
 
-test("T121-PC-2 · 延迟刷新同时刷 ['history', chatId]（本 bug 的直接死因）", () => {
+test("T121-PC-2 · 延迟定时器保留（history 不再刷，改由冻结行转正 + diff 增量合并）", () => {
   const block = extractDelayedRefresh(code);
   assert.ok(block, "★ 找不到延迟刷新定时器");
   assert.ok(
-    /invalidateQueries\(\{\s*queryKey:\s*\[\s*"history"\s*,\s*chatId\s*\]\s*\}\)/.test(block),
-    "★ 延迟刷新必须刷 `['history', chatId]` —— "
-      + "原来只刷 ['chats'] ⇒ 服务端那一行永远不进 PC 的 history ⇒ "
-      + "认亲冻结 + 服务端行没来 ⇒ 气泡凭空消失",
+    block.includes("chatsRefreshTimerRef"),
+    "★ 延迟刷新定时器仍在（刷 chats 更新标题）",
+  );
+  // ★ [T-416-pc] 新口径：正常完成路径不刷 history。
+  //   冻结行已通过 `setQueryData` 转正为本地历史，异常降级路径刷新回来后
+  //   由 `diffHistory` 逐条合并 ⇒ 气泡不会消失（T-121 原 bug 仍被覆盖）。
+  assert.ok(
+    !/invalidateQueries\(\{\s*queryKey:\s*\[\s*"history"\s*,\s*chatId\s*\]\s*\}\)/.test(block),
+    "★ T-416 正常完成路径的延迟定时器不许再刷 history（会触发全量重渲染/排版跳动）",
   );
 });
 
