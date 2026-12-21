@@ -116,17 +116,16 @@ test("T-175-BS4 日志合并成批写 + 轮转检查降频", () => {
 // ③ 终态后 history 刷新次数收敛（长会话每次刷新 = 全量重渲染）
 // ===========================================================================
 
-test("T-175-BS5 终态后 history 刷新收敛（原来 6 次 → 4 次）", () => {
+test("T-175-BS5 终态后 history 刷新收敛（T-416 起正常路径 0 次）", () => {
   const code = clean(DETAIL);
   assert.ok(
     /const delays = \[3000, 6000, 12000\]/.test(code),
-    "★ T-138 的递增重试必须是 [3000,6000,12000] —— " +
-      "第一枪不能早于 2279ms（服务端正文实测值，1s/2s 都必然踩空 ⇒ 白拉一次全量）",
+    "★ T-138 的递增定时器必须是 [3000,6000,12000] —— " +
+      "第一枪不能早于 2279ms（服务端正文实测值，1s/2s 都必然踩空）",
   );
-  // 终态那一刻**不再**刷 history ⇒ 6 次里的第 1 次去掉 ⇒ 剩 4 次
-  // （2s 延迟刷新 + 3s/6s/12s 递增重试）。
+  // ★ [T-416-pc] 正常完成路径**完全不刷 history**（冻结行本地转正 + diff 合并）。
   const lines = repoSrc(DETAIL).split(/\r?\n/);
-  const i = lines.findIndex((l) => l.includes("刷新 chats (server 落库后 title 改了)"));
+  const i = lines.findIndex((l) => l.includes("正常完成路径**不刷 history**"));
   assert.ok(i >= 0, "抠不到终态刷新段");
   const seg = stripComments(lines.slice(i, i + 12).join("\n"), DETAIL);
   assert.ok(
@@ -137,11 +136,10 @@ test("T-175-BS5 终态后 history 刷新收敛（原来 6 次 → 4 次）", () 
 
 test("T-175-BS6 终态那一刻不再刷 history（必然拉到旧数据）", () => {
   const src = repoSrc(DETAIL);
-  // 直接看「刷新 chats」那一行**之后**到下一个语句之间有没有 history invalidate。
+  // ★ [T-416-pc] 锚点改成新注释（旧锚点已被方案替换）。
   const lines = src.split(/\r?\n/);
-  const i = lines.findIndex((l) => l.includes("刷新 chats (server 落库后 title 改了)"));
+  const i = lines.findIndex((l) => l.includes("正常完成路径**不刷 history**"));
   assert.ok(i >= 0, "抠不到终态刷新段");
-  // 往后找 12 行（那段只有注释 + 一句 chats invalidate + 注释）
   const seg = lines.slice(i, i + 12).join("\n");
   const codeOnly = stripComments(seg, DETAIL);
   assert.ok(

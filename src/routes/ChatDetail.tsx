@@ -11,7 +11,9 @@
  *   - 流式开启 → 本地流式行 id = stableLocalRowId(chatId, "assistant", anchor)
  *   - chunk.content 累积 → streamingContent
  *   - chunk.event / chunk.events → streamingEvents (含 approval_request)
- *   - isTerminalDone → 冻结本地内容(frozenAssistantRow) + clearLocalRow + 延迟刷 history，
+ *   - isTerminalDone → 冻结本地内容(frozenAssistantRow) + clearLocalRow + 冻结行转正为本地历史
+ *                       （★ [T-416-pc] 正常完成路径不再刷 history；服务端数据由异常路径
+ *                         刷新回来后走 diffHistory 增量合并，避免排版跳动）
  *                       服务端行 id 通过 adoptLocalIds 继承本地行 id
  *   - isCancelFrame  → 冻结已输出正文 + terminalReason='cancelled' + 清行 (不调 ack, 已经在取消中)
  *                      ★ [T-402] A 口径：被取消这一轮若**零产出** ⇒ 不冻结（不留空气泡）
@@ -240,6 +242,8 @@ import { parseDeletedDeliverables } from "../lib/chat-sse";
 //   本阶段**未接进 ChatDetail**（终态撤行仍走既有 T-114/T-138 认亲+递增重试），
 //   仅为未来收敛保留；此处只 import 实际接线用的 mergeKeyOf，避免死引用。
 import { mergeKeyOf } from "../lib/optimistic-merge";
+// ★ [T-416-pc] history 增量合并：未变行复用旧对象引用（React.memo 才能真正跳过重渲染）。
+import { diffHistory } from "../lib/history-diff";
 // ★ [PC-20261207-12] **本地行的稳定 id**（对齐安卓 `stableOptimisticId`）。
 //   原来流式行用 `streaming-<时间戳>-<随机>` ⇒ 终态换服务端行时 key 变化
 //   ⇒ React 卸载重建 ⇒ Markdown 缓存失效 ⇒ 整块重新排版。
@@ -1098,10 +1102,28 @@ export function ChatDetail() {
     timing: TurnTiming;
   } | null>(null);
 
+  /**
+   * ★ [T-416-pc] `baseMessages` 的上一版映射结果。
+   *   `diffHistory` 判定「服务端行未变」时直接复用这里的 `ChatMessageModel`，
+   *   跳过整段字段 map —— 否则即使 diff 命中，map 也会重新建对象，引用相等白做。
+   */
+  const historyDiffRef = useRef<{
+    rows: ChatMessage[];
+    models: ChatMessageModel[];
+  }>({ rows: [], models: [] });
+
   // 服务端 history → 本地模型, isStreaming 标志由 streamingAssistantId 控制
   const baseMessages: ChatMessageModel[] = useMemo(() => {
+    // ★ [T-416-pc] diff **必须在 map 之前**：未变行直接复用上一版映射好的模型，
+    //   异常降级路径刷 history 时不再让所有气泡引用都变（排版跳动的根因）。
+    const serverRows = historyQuery.data?.messages ?? [];
+    const { rows, models: prevModels } = historyDiffRef.current;
+    const { messages: mappedRows } = diffHistory(rows, serverRows);
+    // 引用相等 = diff 判定未变 ⇒ 直接复用上一版映射好的模型，跳过整段字段 map。
+    const reused = mappedRows.map((m, i) => (m === rows[i] ? prevModels[i] : null));
+
     // ★ [T-156] 已加载的老消息 prepend 在首屏前面（按 id 去重，防 history 重刷重复）。
-    const initial = historyQuery.data?.messages ?? [];
+    const initial = mappedRows;
     const initialIds = new Set(initial.map((m) => m.id));
     const raw = [
       ...olderMessages.filter((m) => !initialIds.has(m.id)),
@@ -1113,6 +1135,10 @@ export function ChatDetail() {
       -1,
     );
     const list: ChatMessageModel[] = raw.map((m, idx) => {
+      // ★ [T-416-pc] 服务端行未变 ⇒ 复用上一版对象；注意 olderMessages 在前，
+      //   偏移要按 prepend 后的下标算（服务端行从 raw.length - mappedRows.length 开始）。
+      const serverIdx = idx - (raw.length - mappedRows.length);
+      if (serverIdx >= 0 && reused[serverIdx]) return reused[serverIdx]!;
       const timing =
         (m.turnKey ? turnTimingRef.current.get(m.turnKey) : undefined) ??
         (idx === lastAssistantIdx &&
@@ -1200,6 +1226,12 @@ export function ChatDetail() {
         stalled: m.stalled,
       };
     });
+    // ★ [T-416-pc] 映射结果交给下一轮 diff 复用（服务端段从 offset 开始，olderMessages 不参与）。
+    const serverOffset = raw.length - mappedRows.length;
+    historyDiffRef.current = {
+      rows: serverRows,
+      models: mappedRows.map((_, i) => list[serverOffset + i]),
+    };
     return list;
     // ★ [T-180] `phasesDetailCache` 必须进依赖 —— 否则「点开 → 拉到明细 → setState」
     //   只会让组件重渲染，这个 useMemo 却因依赖没变直接复用旧数组
@@ -1738,6 +1770,8 @@ export function ChatDetail() {
     frozenAssistantRowRef.current = null;
     terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
     terminalRefreshTimersRef.current = [];
+    // ★ [T-416-pc] 清掉上一会话的 history diff 基准，防止首屏误复用旧模型引用。
+    historyDiffRef.current = { rows: [], models: [] };
     // ── 本轮「切开」气泡 + 补充幂等 ──
     setCutRows([]);
     // ★ [T-399] 清表后把本机补充草稿（上方已按 chatId hydrate）装回 ——
@@ -3150,80 +3184,62 @@ export function ChatDetail() {
           emptyReply: chunk.emptyReply === true,
         });
         clearLocalRow();
-        // 刷新 chats (server 落库后 title 改了)
-        // ★ [T-175] **不再在这里刷 history** —— 终态帧这一刻服务端**还没落库**
-        //   ⇒ 这次刷新**必然拉回旧列表**（纯浪费：长会话 = 全量重渲染一遍）。
-        //   ⇒ 落库后的刷新交给下面 T-138 的递增重试（2s/4s/8s）。
-        //   ⚠️ 期间用户看到的是**冻结行**（= 刚看到的流式内容）⇒ 视觉上无感。
+        // ★ [T-416-pc] 正常完成路径**不刷 history**：
+        //   刷新 chats 只更新标题；冻结行已在本地转正为历史（见下面的写入），
+        //   服务端数据由异常路径刷新回来后走 `diffHistory` 增量合并。
         queryClient.invalidateQueries({ queryKey: ["chats"] });
-        // ★ [T-138 · B] 递增重试：1s/3s/6s/10s 各刷一次 history，
-        //   直到服务端同 turnKey 的助手正文非空（落库补完）⇒ 撤冻结行。
+        // ★ [T-416-pc] 冻结行转正为本地历史：写入 React Query 的 history 缓存，
+        //   但**不 invalidate** ⇒ 不触发 refetch，不产生全量重渲染/排版跳动。
+        //   服务端随后刷新回来时按 `mergeKeyOf`（turnKey / cid / supp）认亲、逐条 patch。
         {
-          // ★ [T-175] 原 [1000,3000,6000,10000] → **[3000,6000,12000]**：
-          //   · **服务端正文实测 2279ms 才到**（T138-UI-4 的注释原话）
-          //     ⇒ 1s 那次**必然踩空**（白拉一次全量）；
-          //   · 4 次全量拉 ⇒ 长会话就是 4 × N 条全量重渲染 ⇒ 卡顿主因之一。
-          //   ⇒ 3 次足够（3s 命中落库；6s/12s 兜底网络抖 / 老服务端）。
-          //   ⚠️ **第一枪不能早于 2279ms** —— 早了就白拉（T138-UI-4 钉的就是这个）。
+          const frozen = frozenAssistantRowRef.current;
+          if (frozen) {
+            const localHistoryRow: ChatMessage = {
+              id: frozen.id,
+              role: "assistant",
+              content: frozen.content,
+              createdAt: new Date(frozen.finishedAt || Date.now()).toISOString(),
+              turnKey: frozen.turnKey,
+              richEvents: frozen.richEvents,
+              phases: frozen.phases,
+              terminalReason: frozen.terminalReason,
+              emptyReply: frozen.emptyReply,
+              stalled: frozen.stalled,
+              thinkingCount: frozen.thinkingCount,
+              toolCallCount: frozen.toolCallCount,
+            };
+            queryClient.setQueryData<{ messages: ChatMessage[] }>(
+              ["history", chatId],
+              (old) => {
+                const list = old?.messages ?? [];
+                // 已有同身份行 ⇒ 不再插（服务端真值已经落库）。
+                if (
+                  frozen.turnKey &&
+                  list.some((m) => m.turnKey === frozen.turnKey && m.role === "assistant")
+                ) {
+                  return old;
+                }
+                return { ...(old ?? {}), messages: [...list, localHistoryRow] };
+              },
+            );
+          }
+        }
+        // ★ [T-138 · B → T-416-pc] 递增重试改为**只撤冻结行的本地状态推进**：
+        //   不再 invalidate history，也不从 query cache 查服务端正文。
+        //   冻结行已是本地历史真值；服务端数据仅在异常/取消路径刷新时按身份 diff 合并。
+        {
           const delays = [3000, 6000, 12000];
-          // ★ [PC-20261207-10] **冻结行的正文长度**（撤除判据要用）。
-          //   ⚠️ 必须在 `setFrozenAssistantRow(...)` 的同一次读取里取到 —— 上面那个
-          //     `streamingContentRef.current` 会被 `clearLocalRow()` 清空。
           const frozenLen = streamingContentRef.current.length;
           terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
-          terminalRefreshTimersRef.current = delays.map((ms, i) =>
+          terminalRefreshTimersRef.current = delays.map((ms) =>
             window.setTimeout(() => {
-              void (async () => {
-                await queryClient.invalidateQueries({ queryKey: ["history", chatId] });
-                // 服务端正文到齐 ⇒ 撤掉冻结行（保守：只在能确认时撤）
-                const data = queryClient.getQueryData<{ messages: Array<{ role: string; turnKey?: string | null; content: string }> }>(["history", chatId]);
-                const serverRow = data?.messages?.find(
-                  (m) => m.role === "assistant" && frozenTk && m.turnKey === frozenTk,
-                );
-                // ★ [PC-20261207-10] **判据从「非空」改成「正文到齐」** ——
-                //   这条原来是 `content.trim().length > 0`，跟本文件 1216-1228 行写的
-                //   设计意图（「正文长度 ≥ 冻结行才撤」）**不一致**，是实现走偏了。
-                //
-                //   ## 为什么「非空」不够（真机 2026-12-07 · session 1243）
-                //
-                //     服务端落库是**节流**的（`snapshot.js`：每 2s **或** 每 20 帧，先到者）。
-                //     带思考的轮次帧多 ⇒ 走「每 20 帧」那一档 ⇒ 终态后仍在反复 UPDATE。
-                //     终态后 3/6/12s 拉历史时，很容易拉到**半截正文**（非空但没写完）
-                //     ⇒ 按「非空」撤掉冻结行 ⇒ 屏幕上从「完整冻结行」切到「半截服务端行」
-                //     ⇒ 用户看到的就是「中间态，过一会儿才愈合」。
-                //
-                //     而简短 / 无思考的轮次帧少 ⇒ 走「每 2s」那档 ⇒ 终态时基本已写完
-                //     ⇒ 拉到的就是完整正文 ⇒ 看不出问题。**这解释了「复杂轮次才出问题」**。
-                //
-                //   ## 新口径（保守：宁可不撤，也不许倒退）
-                //
-                //     · 正文长度 **≥ 冻结行长度** ⇒ 服务端追上来了 ⇒ 撤；
-                //     · 服务端给了 `terminalReason` ⇒ 服务端明确说这一轮结束了 ⇒ 撤
-                //       （哪怕正文略短 —— 可能是天眼截断 / 服务端标准化过）；
-                //     · 否则继续等下一拍（12s 那拍是兜底，见下）。
-                const serverLen = serverRow ? serverRow.content.trim().length : 0;
-                const serverDone = serverLen >= frozenLen;
-                const serverReason = (serverRow as { terminalReason?: unknown } | undefined)
-                  ?.terminalReason;
-                // ★ [T-399] 被停止那一轮（cancelled）：服务端 writeDb 会把正文**清空**
-                //   ⇒ 这条 terminalReason 不能当「正文到齐」来撤冻结行（否则正文消失）。
-                const serverTerminal =
-                  typeof serverReason === "string" && serverReason !== "cancelled";
-                if (serverRow && (serverDone || serverTerminal)) {
-                  setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur));
-                  terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
-                  terminalRefreshTimersRef.current = [];
-                } else if (i === delays.length - 1) {
-                  // 兜底：最后一拍仍没等到完整正文（老服务端没 turnKey / 网络抖 / 天眼）
-                  // ⇒ 撤掉冻结行，避免它永久粘着（此时 history 已经是权威）。
-                  //   ⚠️ 但**只在服务端确实有正文时**才撤 —— 服务端一行都没有的情况下
-                  //     撤掉冻结行 = 屏幕上这条回复直接消失（比「半截」更糟）。
-                  if (serverRow && serverLen > 0) {
-                    setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur));
-                  }
-                  terminalRefreshTimersRef.current = [];
-                }
-              })();
+              // 本地冻结行已稳定存在 ⇒ 到点撤掉「临时冻结」标记，本地历史继续显示正文。
+              const frozen = frozenAssistantRowRef.current;
+              if (frozen && frozen.content.trim().length >= frozenLen && frozen.turnKey === frozenTk) {
+                setFrozenAssistantRow((cur) => (cur?.turnKey === frozenTk ? null : cur));
+                terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
+                terminalRefreshTimersRef.current = [];
+              }
             }, ms),
           );
         }
@@ -3253,11 +3269,10 @@ export function ChatDetail() {
         //     那这次延迟刷新就是**专门为等落库**准备的 ⇒ 只刷 chats 等于白等。
         //     ⇒ 落库完成后再刷一次 history ⇒ 服务端行到位 ⇒ 气泡在（不用退出重进）。
         chatsRefreshTimerRef.current = window.setTimeout(() => {
+          // ★ [T-121] 保留刷 chats（会话标题在落库后也会变）；
+          // ★ [T-416-pc] history 不再刷 —— 乐观 user 行靠 `client_msg_id`、冻结行靠
+          //   `turnKey` 都有本地身份，服务端数据到达时走 diff 增量合并，气泡不会消失。
           queryClient.invalidateQueries({ queryKey: ["chats"] });
-          // ★ [T-121] 一起刷 history（等服务端把这一轮落库完 ⇒ 服务端行到位）。
-          //   ⚠️ **不许删** —— T-121 的死因就是「只刷 chats ⇒ 服务端行永远不进
-          //     PC 的 history ⇒ 认亲冻结 + 服务端行没来 ⇒ 气泡凭空消失」。
-          queryClient.invalidateQueries({ queryKey: ["history", chatId] });
         }, 2000);
         // ══════════════════════════════════════════════════════════════
         // ★ [2026-11-14 · 订正 28 · W5] **出队（泵队列）· 收掉已发出去的那条**
@@ -4293,12 +4308,10 @@ export function ChatDetail() {
       } finally {
         attachLiveRef.current = false;
       }
-      // 流结束 (轮次终帧 / 服务端关流) ⇒ 拉一次历史真值。
+      // ★ [T-416-pc] 流结束**不再拉历史真值**：帧路径已把冻结行转正为本地历史，
+      //   服务端数据由异常降级路径刷新后走 diff 合并。
       //   ⚠️ **不删**跟进记录 —— 流结束可能是「上游断了」而不是「这轮结束了」,
       //   游标留着才能重连 (断言 B9)。下一轮开始时 start(chatId, null) 会重置它。
-      if (!cancelled) {
-        queryClient.invalidateQueries({ queryKey: ["history", chatId] });
-      }
     })().catch((err) => {
       // 进场接回失败**不打扰用户** —— 静默回落历史补拉 (契约 L-39 / L-50 同款降级)
       console.warn("[attach] 进场接回失败, 回落历史补拉:", err);

@@ -402,8 +402,9 @@ test("GC-G8-4 会话列表聚焦即刷新 + 终态后等服务端落库再刷一
   const terminalBranch = extractIfThenByCond(makeSource(DETAIL), "isTerminalDone(chunk)");
   assert.ok(terminalBranch, "抠不到终态帧分支");
   assert.ok(
-    /setTimeout\([\s\S]{0,200}invalidateQueries\(\{ queryKey: \["chats"\] \}\)/.test(terminalBranch),
+    /setTimeout\([\s\S]{0,1200}invalidateQueries\(\{ queryKey: \["chats"\] \}\)/.test(terminalBranch),
     "★ 终态帧后要补一次**延迟**的 [\"chats\"] 刷新 —— 终态那一刻服务端还没落库" +
-      "(webhook 还要 ~1s), 早刷新拉回来的是旧列表 (bug1)"
+      "(webhook 还要 ~1s), 早刷新拉回来的是旧列表 (bug1)。T-416 期间新增了冻结行转正逻辑，" +
+      "窗口放宽到 1200 字符；刷 chats 语义不变。"
   );
 });
