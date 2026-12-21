@@ -54,9 +54,14 @@ import { QuoteReplyBlock } from "./QuoteReplyBlock";
 import { TtsButton } from "./TtsButton";
 import { ExecutionTimeline, type ExecutionPhase } from "./ExecutionTimeline";
 import { CallTreeCard, type CallTreeNode } from "./CallTreeCard";
-import { BrainIcon, FileIcon } from "../ui/Glyphs";
+import { BrainIcon, ChevronRightIcon, FileIcon } from "../ui/Glyphs";
 // ★ [T-405-pc] 交错段的纯函数在 lib/（零 import，可单测）；这里是渲染分支。
 import type { StreamSegment } from "../../lib/stream-segments";
+// ★ [T-430-pc] 交错段按「正文为轮次」归组（（思考＋工具）→ 正文 → …）的纯函数 + 单测。
+import {
+  formatProcessGroupLabel,
+  groupSegmentsByContent,
+} from "../../lib/segment-groups";
 // ★ [T-423-pc] 交错视图的思考行复用 ExecutionTimeline 的渲染策略（80 字 / bucket / 尾部限量）。
 import { bucketOf, tailForRender } from "../../lib/thinking-render";
 // ★ [批 G9] 归一层 —— 与 ExecutionTimeline / 正文同口径（死类型 / 未知类型跳过）。
@@ -746,22 +751,31 @@ function SegmentThinkingRow({
 }
 
 /**
- * StreamSegmentsView —— 把「帧到达顺序」画出来：思考 → 正文 → 工具 → 正文。
+ * StreamSegmentsView —— 把「帧到达顺序」画出来，★ [T-430-pc] 按**正文为轮次**归组。
  *
- * ★ [T-423-pc] **默认折叠**（用户明确报的 bug）：thinking / tool 都先画一行摘要，
- *   点击段头才展开；折叠态不挂载全文 DOM（tool 不创建 `RichEventBubble`），
- *   与老样式 `ExecutionTimeline` 一致。折叠态不持久化（刷新即收起）。
+ * ## 形态（用户 2026-12-20 原话）
  *
- * 判据不在这里 —— 段的切分 / 合并全在 `lib/stream-segments.ts`（纯函数 + 单测）：
- *   · thinking 段：段号（`thinkingIndex`，端侧不另算次数）+ ≤80 字预览；
- *     展开时走 `tailForRender` + `bucketOf`，并从 `phases` 按需补全文；
- *   · tool 段：折叠画一行摘要，展开才挂 `RichEventBubble`（过同一层归一）；
- *   · content 段：交给 `Markdown`，pulse 光标只挂在**最后一段**上。
+ *   「…下面的排序应该是（思考＋工具）—正文——（思考＋工具）正文，每一次的思考和工具
+ *    都应该被折叠起来哈，类似思考 X 次，工具调用 X 次，用户要看的时候才展开…」
+ *
+ *   ⇒ 归组判据只有一处（`lib/segment-groups.ts` 的 `groupSegmentsByContent`，纯函数 + 单测），
+ *     这里只负责按块渲染：
+ *       · 过程组（相邻非 content 段任意混合）⇒ **折叠成一行** `思考 N 次 · 工具调用 M 次 ›`，
+ *         默认收起；展开后才按原顺序列组内每条 thinking（`SegmentThinkingRow`）与
+ *         每条 tool 卡（`RichEventBubble`，过归一层）—— 折叠态不挂载任何明细 DOM；
+ *       · content 段 ⇒ 交给 `Markdown`，pulse 光标只挂在**最后一个段下标**上（逐字沿用旧判据）；
+ *       · 组里没有可显示的段 ⇒ `groupSegmentsByContent` 根本不会产块（不会出现空组）。
+ *
+ * ## 折叠状态
+ *
+ *   · `openSegments: Set<string>` —— 组件 local state，**不持久化**（刷新即收起）；
+ *   · key 只用**段下标**（`seg-<i>` / `grp-<i>`）：段只往尾部追加、不重排 ⇒ 流式期稳定，
+ *     不会出现「点开马上合上」（旧判据，沿用）。
+ *   · 展开过程组 / 行时照旧触发 `onExpandPhases`（历史行首屏可能被剥了 thinking 明细，T-175 链路）。
  */
 function StreamSegmentsView({
   segments,
   phases,
-  toolCallCount,
   showCursor,
   stripImageUrls,
   onExpandPhases,
@@ -769,7 +783,6 @@ function StreamSegmentsView({
 }: {
   segments: StreamSegment[];
   phases?: ExecutionPhase[];
-  toolCallCount?: number | null;
   showCursor: boolean;
   stripImageUrls?: string[];
   onExpandPhases?: (() => void) | null;
@@ -783,9 +796,6 @@ function StreamSegmentsView({
       else next.add(key);
       return next;
     });
-  // ★ [T-423-pc] tool 段**展开前不创建 RichEventBubble** —— 这里只备忘归一结果，
-  //   `RichEventBubble` 本体挂在 `SegmentToolRow`（折叠态根本不挂载该组件）。
-  //   ⚠️ 不在 map 里直接放 JSX ⇒ 测试/审查都能看出「折叠不创建 DOM」。
 
   // ★ 历史骨架里 thinking 只留引用 ⇒ 展开时按 thinkingIndex 从（已按需拉到的）
   //   phases 里找同序号的 thinking 原文。流式段自带 text ⇒ 直接走缓存的那份。
@@ -795,86 +805,144 @@ function StreamSegmentsView({
     return out;
   }, [phases]);
 
+  // ★ [T-430-pc] 以**正文**为轮次归组：（过程组）→ 正文 →（过程组）→ 正文 …
+  //   组内计数（思考段数 / 逻辑工具调用次数）也在纯函数里算好；`eventOf` 与渲染取
+  //   tool 事件同一份判据（流式段自带 event；历史骨架按 phaseRef 查 phases）。
+  const blocks = useMemo(
+    () =>
+      groupSegmentsByContent(segments, {
+        eventOf: (seg) =>
+          seg.event ??
+          (typeof seg.phaseRef === "number"
+            ? phases?.[seg.phaseRef]?.event
+            : undefined),
+      }),
+    [segments, phases],
+  );
+
   const lastIdx = segments.length - 1;
   return (
     <div data-testid="stream-segments" className="space-y-1">
-      {segments.map((seg, i) => {
-        const key = segmentKeyOf(i);
+      {blocks.map((block) => {
+        const key = block.key;
         const expanded = openSegments.has(key);
-        if (seg.kind === "thinking") {
-          // 历史骨架没有 thinking 全文（服务端 T-418 只存 phaseRef）⇒ 从 phases 补；
-          // 首屏 include_phases=0 剥了 thinking ⇒ 没拉明细前 text="" ⇒ 不画预览。
-          const text =
-            seg.text.length > 0
-              ? seg.text
-              : (thinkingTexts[(seg.thinkingIndex ?? i + 1) - 1] ?? "");
+        if (block.kind === "content") {
+          const seg = block.seg;
           return (
-            <SegmentThinkingRow
-              key={key}
-              thinkingIndex={seg.thinkingIndex ?? 1}
-              text={text}
-              hasText={text.length > 0}
-              isOpen={expanded}
-              loading={!!phasesLoading}
-              canExpand={!!onExpandPhases}
-              onToggle={() => {
-                toggle(key);
-                if (!expanded && onExpandPhases) onExpandPhases();
-              }}
-              onExpandPhases={onExpandPhases ?? null}
-            />
-          );
-        }
-        if (seg.kind === "tool") {
-          // 折叠态只画一行摘要；展开才挂载 RichEventBubble（折叠不创建 DOM）。
-          // 过归一层：死类型 / 未知类型跳过（与 ExecutionTimeline 同口径，不渲 JSON 字面）。
-          const raw =
-            seg.event ??
-            (typeof seg.phaseRef === "number" ? phases?.[seg.phaseRef]?.event : undefined);
-          const norm = normalizeRichEvent(raw);
-          if (!norm.event) return null;
-          return (
-            <div
-              key={key}
-              data-testid="stream-segment-tool"
-              data-expanded={expanded ? "1" : "0"}
-              className="px-2.5 py-1 text-xs text-fg-muted"
-            >
-              <button
-                type="button"
-                aria-expanded={expanded}
-                onClick={() => {
-                  toggle(key);
-                  // ★ 与老样式一致：展开时才触发按需补拉（首屏 phases 可能没全文）。
-                  if (!expanded && onExpandPhases) onExpandPhases();
-                }}
-                className="w-full flex items-center gap-1.5 text-left hover:opacity-80"
-              >
-                <span className="font-medium">工具 · {toolSummaryOf(norm.event)}</span>
-                {/* 工具次数用**服务端权威值**（有才显示）—— 端侧不数帧。 */}
-                {typeof toolCallCount === "number" && toolCallCount > 0 ? (
-                  <span className="opacity-70">调用 {toolCallCount} 次</span>
-                ) : null}
-              </button>
-              {/* ★ 折叠不创建 DOM —— RichEventBubble 只在 isOpen 时挂载。 */}
-              {expanded ? (
-                <div className="mt-1" data-testid="stream-segment-tool-body">
-                  <RichEventBubble event={norm.event} />
-                </div>
+            <div key={key} data-testid="stream-segment-content">
+              <Markdown streaming={showCursor}>
+                {stripReferencedImageUrls(seg.text, stripImageUrls ?? [])}
+              </Markdown>
+              {showCursor && block.index === lastIdx ? (
+                <span
+                  aria-hidden="true"
+                  className="inline-block w-2 h-3 bg-current animate-pulse rounded-sm"
+                />
               ) : null}
             </div>
           );
         }
+        // ── 过程组：折叠成一行「思考 N 次 · 工具调用 M 次 ›」（有哪个显示哪个）─────────
         return (
-          <div key={key} data-testid="stream-segment-content">
-            <Markdown streaming={showCursor}>
-              {stripReferencedImageUrls(seg.text, stripImageUrls ?? [])}
-            </Markdown>
-            {showCursor && i === lastIdx ? (
+          <div
+            key={key}
+            data-testid="stream-process-group"
+            data-expanded={expanded ? "1" : "0"}
+            className="text-xs text-fg-muted"
+          >
+            <button
+              type="button"
+              aria-expanded={expanded}
+              onClick={() => {
+                toggle(key);
+                // ★ 历史行首屏可能被剥了 thinking 明细 ⇒ 展开时按需补拉（T-175 链路）。
+                if (!expanded && onExpandPhases) onExpandPhases();
+              }}
+              className="group/turn-process max-w-full px-0 py-1 flex items-center gap-1 text-left text-fg-muted hover:text-fg transition-colors"
+            >
+              <span className="font-medium">{formatProcessGroupLabel(block)}</span>
+              {expanded && phasesLoading ? (
+                <span className="opacity-70">（加载中…）</span>
+              ) : null}
               <span
-                aria-hidden="true"
-                className="inline-block w-2 h-3 bg-current animate-pulse rounded-sm"
-              />
+                className={`-ml-1 inline-flex h-4 w-4 shrink-0 items-center justify-center transition-transform duration-200 ease-out ${expanded ? "rotate-90" : ""}`}
+              >
+                <ChevronRightIcon className="w-4 h-4" />
+              </span>
+            </button>
+            {/* ★ 折叠不创建 DOM —— 组内 thinking 行 / RichEventBubble 只在 expanded 时挂载。 */}
+            {expanded ? (
+              <div
+                data-testid="stream-process-group-body"
+                className="ml-1.5 pl-2.5 border-l border-border/40"
+              >
+                {block.indices.map((i) => {
+                  const seg = segments[i];
+                  if (!seg) return null;
+                  const rowKey = segmentKeyOf(i);
+                  const rowOpen = openSegments.has(rowKey);
+                  if (seg.kind === "thinking") {
+                    // 历史骨架没有 thinking 全文（服务端 T-418 只存 phaseRef）⇒ 从 phases 补；
+                    // 首屏 include_phases=0 剥了 thinking ⇒ 没拉明细前 text="" ⇒ 不画预览。
+                    const text =
+                      seg.text.length > 0
+                        ? seg.text
+                        : (thinkingTexts[(seg.thinkingIndex ?? i + 1) - 1] ?? "");
+                    return (
+                      <SegmentThinkingRow
+                        key={rowKey}
+                        thinkingIndex={seg.thinkingIndex ?? 1}
+                        text={text}
+                        hasText={text.length > 0}
+                        isOpen={rowOpen}
+                        loading={!!phasesLoading}
+                        canExpand={!!onExpandPhases}
+                        onToggle={() => {
+                          toggle(rowKey);
+                          if (!rowOpen && onExpandPhases) onExpandPhases();
+                        }}
+                        onExpandPhases={onExpandPhases ?? null}
+                      />
+                    );
+                  }
+                  if (seg.kind !== "tool") return null;
+                  // 行内折叠态只画一行摘要；展开才挂载 RichEventBubble（折叠不创建 DOM）。
+                  // 过归一层：死类型 / 未知类型跳过（与 ExecutionTimeline 同口径，不渲 JSON 字面）。
+                  const raw =
+                    seg.event ??
+                    (typeof seg.phaseRef === "number"
+                      ? phases?.[seg.phaseRef]?.event
+                      : undefined);
+                  const norm = normalizeRichEvent(raw);
+                  if (!norm.event) return null;
+                  return (
+                    <div
+                      key={rowKey}
+                      data-testid="stream-segment-tool"
+                      data-expanded={rowOpen ? "1" : "0"}
+                      className="px-2.5 py-1 text-xs text-fg-muted"
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={rowOpen}
+                        onClick={() => {
+                          toggle(rowKey);
+                          // ★ 与老样式一致：展开时才触发按需补拉（首屏 phases 可能没全文）。
+                          if (!rowOpen && onExpandPhases) onExpandPhases();
+                        }}
+                        className="w-full flex items-center gap-1.5 text-left hover:opacity-80"
+                      >
+                        <span className="font-medium">工具 · {toolSummaryOf(norm.event)}</span>
+                      </button>
+                      {rowOpen ? (
+                        <div className="mt-1" data-testid="stream-segment-tool-body">
+                          <RichEventBubble event={norm.event} />
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
             ) : null}
           </div>
         );
@@ -1103,7 +1171,12 @@ function AssistantBubble({
             {/* A2-D4-02: 思考 / 工具时间线 (正文**上方**, 对齐 web MessageBubble.tsx:396-398).
                 ★ [PC-20261207-07] 标题行现在是**执行时间**（MiniMax 同款），由 `turnRow` 传进来；
                   没有思考 / 工具时也照挂这一行（`showWhenEmpty`）⇒ 格式统一。
-                ★ [T-405-pc] 过程行仍挂在正文上方、**结构不变** —— 交错段只替换它下面的正文区。 */}
+                ★ [T-405-pc] 过程行仍挂在正文上方、**结构不变** —— 交错段只替换它下面的正文区。
+                ★ [T-430-pc] 交错视图生效时（`showInterleaved`）只留「共执行 X 秒」那一行
+                  **纯文字**（`summaryOnly`：无按钮 / 无箭头 / 不展开明细）—— 用户 2026-12-20：
+                  「每个正文直接都有一次这种折叠，**共执行 x 秒那里的展开就不用了**」。
+                  ⚠️ 非交错视图 / 历史老消息 / 没有段的普通消息 ⇒ `showInterleaved=false`
+                     ⇒ 这一支逐字不变（照样可展开）。 */}
             <ExecutionTimeline
               phases={phases ?? []}
               toolCallCount={toolCallCount}
@@ -1114,13 +1187,14 @@ function AssistantBubble({
               summaryLabel={turnRow}
               showWhenEmpty={showTurnRow}
               hideSummary={hideTurnRow}
+              summaryOnly={showInterleaved}
             />
             {showInterleaved ? (
-              /* ★ [T-405-pc] 流式期间：思考 / 正文 / 工具按帧到达顺序交错显示。 */
+              /* ★ [T-405-pc → T-430-pc] 以**正文为轮次**：（思考＋工具）→ 正文 →（思考＋工具）→ 正文 …，
+                 每个过程组默认折叠成一行「思考 N 次 · 工具调用 M 次 ›」。 */
               <StreamSegmentsView
                 segments={streamSegments!}
                 phases={phases}
-                toolCallCount={toolCallCount}
                 showCursor={showCursor}
                 stripImageUrls={stripImageUrls}
                 // ★ [T-423-pc] 历史骨架里 thinking 只留引用 ⇒ 点开时按需补拉全文。
@@ -1158,7 +1232,7 @@ function AssistantBubble({
                 ⇒ 改成：把缺 phases 的富事件**构造成 phases** 交给
                   ExecutionTimeline ⇒ 统一走折叠区（默认收起，点开才看）。
                 ⚠️ 只在 `hasRichEvents && !hasPhases` 时才合成，正常路径逐字不变。 */}
-            {hasRichEvents && !hasPhases ? (
+            {hasRichEvents && !hasPhases && !showInterleaved ? (
               <ExecutionTimeline
                 phases={richEventsToFallbackPhases(richEvents!)}
                 toolCallCount={null}

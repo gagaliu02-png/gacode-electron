@@ -123,6 +123,26 @@ export interface ExecutionTimelineProps {
    * ★ [PC-20261207-07] 整行不渲染（MiniMax 同款判据：不足 1 秒且没有可展开内容）。
    */
   hideSummary?: boolean;
+  /**
+   * ★ [T-430-pc] **只要那一行「共执行 X 秒」** —— 不折叠、不出箭头、不展开明细。
+   *
+   *   用户 2026-12-20 原话：「…每个正文直接都有一次这种折叠，**共执行 x 秒那里的展开
+   *   就不用了**。我这个说的是 pc 侧哈」。
+   *
+   *   ## 为什么复用本组件而不是另写一个
+   *
+   *     交错视图生效时（`showInterleaved`）过程明细已经按「正文轮次」拆进各组折叠行了
+   *     ⇒ 正文上方那行「共执行 X 秒」只剩**计时**一个用途 ⇒ 展开区是重复的。
+   *     复用本组件 ⇒ 文案口径（`turnProcessLabel`）/ 隐藏判据（`hideSummary`）/
+   *     细横线样式全都不用再抄一份。
+   *
+   *   ## 语义（⚠️ 只改「有 summaryOnly 时」那一支，其它调用方逐字不变）
+   *
+   *     · 有没有可展开内容都渲染同一行**纯文字**（按钮 + 箭头都不挂）；
+   *     · `loading` 提示 / 展开区 / 明细全都不渲染（也就不会触发 `onExpand`）；
+   *     · `showWhenEmpty` 的判定退化成「这一轮有没有计时」—— 由调用方用 `hideSummary` 表达。
+   */
+  summaryOnly?: boolean;
 }
 
 /**
@@ -228,6 +248,7 @@ export function ExecutionTimeline({
   summaryLabel = null,
   showWhenEmpty = false,
   hideSummary = false,
+  summaryOnly = false,
 }: ExecutionTimelineProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [openThinkingIdx, setOpenThinkingIdx] = useState<number | null>(null);
@@ -276,7 +297,10 @@ export function ExecutionTimeline({
   //   折叠态现在**什么都不算**：既不 `renderPhases`，也不数帧。
   // ★ [PC-20261207-07] 有没有「可展开内容」= 有 phases **或** 服务端给了计数。
   //   决定这一行是「按钮 + 箭头」还是「纯文字」（MiniMax 同款：有内容才可点）。
-  const hasExpandable = hasPhases || hasCounts;
+  // ★ [T-430-pc] `summaryOnly`（交错视图下的「共执行 X 秒」那一行）⇒ 一律算作**不可展开**
+  //   ⇒ 走下面那个「同一行纯文字」支：没按钮、没箭头、没 loading、不挂明细区。
+  //   ⚠️ 这一行仍保留 `{hasExpandable ? (` 的两支形状（见 pc-turn-process-row R3）。
+  const hasExpandable = !summaryOnly && (hasPhases || hasCounts);
 
   // ★ [T-299] **所有 hook 都跑完了** ⇒ 这里才允许提前 return。
   //   ⛔ 绝不能把任何 hook 挪到这个判断之后（那就是 #310 的成因）。
@@ -330,7 +354,10 @@ export function ExecutionTimeline({
             </span>
           </button>
         ) : (
-          <span className="max-w-full px-0 py-1 flex items-center gap-2 text-fg-muted">
+          <span
+            data-testid="turn-process-summary-only"
+            className="max-w-full px-0 py-1 flex items-center gap-2 text-fg-muted"
+          >
             <span className="truncate">{summaryLabel ?? "已执行"}</span>
           </span>
         )}
