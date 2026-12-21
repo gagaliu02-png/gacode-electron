@@ -42,6 +42,8 @@ import type { ExecutionPhase } from "../components/chat/ExecutionTimeline";
 //   `lib/rich-events.ts` 形成循环 import (那个文件零 import)。
 import type { RichEventBase } from "./rich-events";
 import { normalizeRichEvent } from "./rich-events";
+// ★ [T-423-pc] 段骨架的端侧形状 —— 类型导入（编译期擦除，零运行时依赖）。
+import type { StreamSegment } from "./stream-segments";
 // ★ [2026-11-18 · T-039] 401 续期的**唯一单飞实现**（本文件与 SSE 路径共用一份）
 //   ⚠️ `auth-refresh.ts` 不 import 本文件 ⇒ 无循环依赖。
 import { tryRefreshAccessToken } from "./auth-refresh";
@@ -539,6 +541,16 @@ export interface ChatMessage {
    */
   phases?: ExecutionPhase[];
   /**
+   * ★ [T-423-pc] 服务端持久化的**交错段骨架**（`segments_json` 原样保留）。
+   *   ⚠️ 只给「按需展开 thinking / tool」时查引用用；端侧不改、不落库。
+   */
+  segmentsJson?: string | null;
+  /**
+   * ★ [T-423-pc] `segmentsJson` 的**一次解析**结果（同 `parsePhasesOnce` 口径）。
+   *   老消息 / 脏数据 ⇒ undefined ⇒ 气泡回落折叠形态。
+   */
+  segments?: StreamSegment[];
+  /**
    * 2026-10-28 · 任务书 04 P-4 · **历史恢复要产出 richEvents**。
    *
    *   之前 PC 的历史路径只产出 `phases` (执行时间线), 富事件 (`file` / `image` /
@@ -794,6 +806,68 @@ export function parsePhasesOnce(
 }
 
 /**
+ * ★ [T-423-pc] `segments_json` 的**一次解析**（同 `parsePhasesOnce` 单行缓存口径）。
+ *
+ *   · 服务端 T-418 存的是骨架：thinking/tool 只有 `phaseRef`（指向**收到的那份**
+ *     phases_json 的下标，已按出参重映射），content 自带切片 text；
+ *   · 逐条按 kind 校验：只认 `thinking` / `tool` / `content`，坏条目**只丢那一条**；
+ *   · 字段缺失 / null / 空串 / 非法 JSON / 非数组 ⇒ undefined（不抛、不渲空容器）；
+ *   · 不做任何正文换算 —— `thinking.text` 保持空串，展开时从 phases 懒加载。
+ *
+ *   ⚠️ 只缓存最后一次输入（两条消息之间不复用）—— 与 `parsePhasesOnce` 一致。
+ */
+let lastSegmentsInput: string | null | undefined;
+let lastSegmentsParsed: StreamSegment[] | undefined;
+
+export function parseSegmentsOnce(
+  segmentsJson: string | null | undefined,
+): StreamSegment[] | undefined {
+  if (lastSegmentsParsed !== undefined && segmentsJson === lastSegmentsInput) {
+    return lastSegmentsParsed;
+  }
+  lastSegmentsInput = segmentsJson;
+  lastSegmentsParsed = undefined;
+  if (!segmentsJson) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(segmentsJson);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parsed)) return undefined;
+  const out: StreamSegment[] = [];
+  for (const raw of parsed) {
+    if (!raw || typeof raw !== "object") continue;
+    const s = raw as Record<string, unknown>;
+    const ts = typeof s.ts === "number" && Number.isFinite(s.ts) ? s.ts : undefined;
+    // ⚠️ phaseRef 必须按**收到的那份 phases_json 下标**查（服务端已重映射；非法就当没引用）。
+    const phaseRef =
+      typeof s.phaseRef === "number" && Number.isInteger(s.phaseRef) && s.phaseRef >= 0
+        ? s.phaseRef
+        : undefined;
+    if (s.kind === "thinking") {
+      // thinkingIndex 服务端已给；没有就用「本段是第几条 thinking」兜底（与流式同口径）。
+      const thinkingIndex =
+        typeof s.thinkingIndex === "number" && Number.isFinite(s.thinkingIndex)
+          ? Math.floor(s.thinkingIndex)
+          : out.filter((x) => x.kind === "thinking").length + 1;
+      out.push({ kind: "thinking", text: "", thinkingIndex, ...(phaseRef !== undefined ? { phaseRef } : {}), ...(ts !== undefined ? { ts } : {}) });
+    } else if (s.kind === "tool") {
+      // event 字段是历史脏数据形态；正常骨架只有 phaseRef ⇒ 展开时从 phases[phaseRef] 取。
+      const event =
+        s.event && typeof s.event === "object"
+          ? (s.event as Record<string, unknown>)
+          : undefined;
+      out.push({ kind: "tool", text: "", ...(event ? { event } : {}), ...(phaseRef !== undefined ? { phaseRef } : {}), ...(ts !== undefined ? { ts } : {}) });
+    } else if (s.kind === "content" && typeof s.text === "string") {
+      out.push({ kind: "content", text: s.text, ...(ts !== undefined ? { ts } : {}) });
+    }
+  }
+  lastSegmentsParsed = out.length > 0 ? out : undefined;
+  return lastSegmentsParsed;
+}
+
+/**
  * A2-D4-02 · 解析 server 落库的 `phases_json` → `ExecutionPhase[]`.
  *
  * 数据源 (跟 web 同端点同字段): `GET /yinian/sessions/:id/messages` 返回体里
@@ -956,6 +1030,11 @@ type HistoryRow = {
   created_at: string;
   /** A2-D4-02 · 思考 / 工具时间线原始数据 (JSON 字符串, 解析见 parsePhasesJson) */
   phases_json?: string | null;
+  /**
+   * ★ [T-423-pc / T-418-api] 段骨架原始 JSON 字符串（老消息 null / 缺失）。
+   *   解析在 `mapHistoryRows` 里**每行一次**，与 `phases_json` 同款静默降级。
+   */
+  segments_json?: string | null;
   metadata?: string | Record<string, unknown> | null;
   recalled?: boolean;
   recalled_at?: string | null;
@@ -1013,6 +1092,11 @@ export async function fetchMessagePhases(
   tool_call_count?: number | null;
   thinkingCount?: number | null;
   toolCallCount?: number | null;
+  /**
+   * ★ [T-423-pc] T-418 服务端 `/phases` 端点当前**不返回**这个字段 ⇒ 端侧
+   *   用首屏段的 thinkingIndex 作为稳定 key，从这次拉到的完整 phases 取全文。
+   */
+  segments_json?: string | null;
 }> {
   return request<{
     phases_json: string | null;
@@ -1020,6 +1104,7 @@ export async function fetchMessagePhases(
     tool_call_count?: number | null;
     thinkingCount?: number | null;
     toolCallCount?: number | null;
+    segments_json?: string | null;
   }>(`/yinian/messages/${encodeURIComponent(messageId)}/phases`);
 }
 
@@ -1174,6 +1259,8 @@ function mapHistoryRows(rawRows: HistoryRow[]): ChatMessage[] {
     //   ⇒ 仍然解析（为了派生 `richEvents` = 交付物卡片 —— 剥 thinking 不影响它）。
     //   ⚠️ 思考**明细**（正文）等用户点开折叠区时另拉（`fetchMessagePhases`）。
     const parsedPhases = parsePhasesOnce(m.phases_json);
+    // ★ [T-423-pc] 段骨架一行只解析一次（同 parsePhasesOnce 口径）；老消息 null ⇒ undefined。
+    const segments = parseSegmentsOnce(m.segments_json);
     // ★ [T-175] 折叠态要显示的计数（服务端从 phases_json 数好给的）。
     //   ★ [T-181] 服务端实际吐 camelCase（thinkingCount / toolCallCount），
     //     注释/契约却写 snake_case ⇒ 两个都读，谁有值用谁；否则折叠区计数恒 0
@@ -1304,6 +1391,11 @@ function mapHistoryRows(rawRows: HistoryRow[]): ChatMessage[] {
       //   ★ [T-175] PC 首屏拿到的 phases_json **已剥掉 thinking 段**（服务端剥的）
       //   ⇒ 这里解析出来的只有 tool 段 ⇒ 思考明细等点开时另拉（fetchMessagePhases）。
       phases: parsedPhases.phases,
+      // ★ [T-423-pc] 段骨架（一次解析）—— 老消息 / 脏数据 undefined ⇒ 折叠形态不变。
+      segmentsJson: m.segments_json ?? null,
+      // ⚠️ 首屏 `include_phases=0` 时服务端**剥掉 thinking 段**；thinking 全文要等
+      //    `loadPhasesFor` 拉完整 phases 时按 thinkingIndex/phaseRef 从那里补。
+      segments,
       // 任务书 04 P-4 · 富事件 —— 没有它，刷新后交付物卡片全丢。
       //   ★ [T-156] 由 `parsePhasesOnce` 同一次解析派生（不二次 JSON.parse）。
       //   ★ [T-175] 富事件来自 **tool 段** ⇒ 剥 thinking 不影响它 ⇒ 交付物卡片照常显示。

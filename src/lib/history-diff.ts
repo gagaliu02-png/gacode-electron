@@ -34,10 +34,20 @@ export interface HistoryDiffResult<T extends HistoryRow = HistoryRow> {
 
 /**
  * 参与内容签名的字段（施工图改动 3 的口径）。
- * `segments` 留待线 B（PC 段持久化 / 折叠）加入；这里先按当前 PC 模型固定签名。
+ * ★ [T-423-pc] 线 B 加入 `segments`：段变化（服务端首次落库/补全骨架）⇒ 换对象，
+ *   否则会复用旧模型、交错视图永远拿不到新段。只签「形状摘要」（kind + 文本长度 +
+ *   引用下标），不整段复制 content 文本 —— 长消息也能 O(段数) 算完。
  */
 function signatureOf(row: HistoryRow): string {
   const len = (v: unknown): number => (Array.isArray(v) ? v.length : -1);
+  const segs = Array.isArray(row.segments)
+    ? row.segments.map((s) => [
+        s.kind,
+        typeof s.text === "string" ? s.text.length : -1,
+        s.thinkingIndex ?? null,
+        s.phaseRef ?? null,
+      ])
+    : null;
   return JSON.stringify([
     typeof row.content === "string" ? row.content : "",
     len(row.phases),
@@ -46,6 +56,7 @@ function signatureOf(row: HistoryRow): string {
     row.recalled === true,
     row.thinkingCount ?? null,
     row.toolCallCount ?? null,
+    segs,
   ]);
 }
 

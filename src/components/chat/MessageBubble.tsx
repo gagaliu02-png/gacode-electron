@@ -37,7 +37,7 @@
  * 父组件拿到 recalled=true 时**不传 menu** — 这个组件再卡一道防误调.
  */
 
-import { memo, type ReactNode } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 import { formatDistanceToNow } from "date-fns";
 import { zhCN } from "date-fns/locale";
 // ★ [PC-20261207-05 · 阶段 5] 秒表时间改由父层统一心跳下发（全局 1 个定时器）。
@@ -57,6 +57,8 @@ import { CallTreeCard, type CallTreeNode } from "./CallTreeCard";
 import { BrainIcon, FileIcon } from "../ui/Glyphs";
 // ★ [T-405-pc] 交错段的纯函数在 lib/（零 import，可单测）；这里是渲染分支。
 import type { StreamSegment } from "../../lib/stream-segments";
+// ★ [T-423-pc] 交错视图的思考行复用 ExecutionTimeline 的渲染策略（80 字 / bucket / 尾部限量）。
+import { bucketOf, tailForRender } from "../../lib/thinking-render";
 // ★ [批 G9] 归一层 —— 与 ExecutionTimeline / 正文同口径（死类型 / 未知类型跳过）。
 import { normalizeRichEvent } from "../../lib/rich-events";
 // ★ [T-288 · 2026-12-01] **机器回报信的渲染条**（按 notice_kind 选图标 / 显示服务端抬头）。
@@ -264,12 +266,12 @@ export interface MessageBubbleProps {
    */
   phases?: ExecutionPhase[];
   /**
-   * ★ [T-405-pc] **流式期间**的交错段（思考 → 正文 → 工具 → 正文，按帧到达顺序）。
+   * ★ [T-405-pc → T-423-pc] 交错段（思考 → 正文 → 工具 → 正文，按帧到达顺序）。
    *
-   *   · 只在**这一行正在流**时传（`isStreaming` 为真且父层确认段的正文与本行正文
-   *     逐字一致）；不传 / null ⇒ 走原来的「过程行 + 整段正文」渲染，逐字不变。
-   *   · 段是**渲染层概念**：不带 id、不进 mergeKey、不落库；刷新后历史回放仍是
-   *     折叠形态（判据见 `lib/stream-segments.ts`）。
+   *   · 流式行用端侧按帧累积的段；历史行用服务端 `segments_json` 恢复的骨架
+   *     （父层 `MessageList` 已过「段正文 == 行正文」逐字一致性闸）。
+   *   · 不传 / null ⇒ 走原来的「过程行 + 整段正文」渲染，逐字不变（老消息无段）。
+   *   · 段是**渲染层概念**：不带 id、不进 mergeKey。
    */
   streamSegments?: StreamSegment[] | null;
   /**
@@ -612,89 +614,259 @@ function ExecutionTimer(props: ExecutionTimerProps) {
 }
 
 // ────────────────────────────────────────────────────────────
-// ★ [T-405-pc] 流式期间的交错段视图
+// ★ [T-405-pc → T-423-pc] 交错段视图（思考 → 正文 → 工具 → 正文）
 // ────────────────────────────────────────────────────────────
 /**
  * 思考预览的**长度上限** —— 超过就不画预览（只画「思考 N 次」）。
  *
  *   理由：思考正文可能是 MB 级（安卓 ANR 现场 1.98 MB / 10794 帧）⇒ 每帧展开
  *   一遍字符串是 O(n) 的纯浪费（`String.length` 是 O(1)，不展开）。全文仍在
- *   上面的折叠区里（点开才拉）。
+ *   服务端 `phases_json` 里（点开按需拉）。
  */
 const THINKING_PREVIEW_MAX_CHARS = 2000;
 
 /**
+ * ★ [T-423-pc] 段的**稳定展开 key** —— 用段下标，不用 `text.length`。
+ *
+ *   流式期每帧正文都在变 ⇒ 用长度当 key 会「点开马上合上」（安卓
+ *   `remember(chunk.text.length)` 踩过同一个坑）。段只往尾部追加、不重排
+ *   ⇒ 下标全程稳定；历史骨架的段序也由服务端定稿。
+ */
+const segmentKeyOf = (index: number): string => `seg-${index}`;
+
+/** 工具段的折叠摘要（一行）——不碰参数正文。 */
+function toolSummaryOf(event: RichEvent): string {
+  if (event.type === "tool_start" || event.type === "tool_done" || event.type === "tool_fail") {
+    return event.tool ?? event.type;
+  }
+  return event.type;
+}
+
+/**
+ * ★ [T-423-pc] 交错视图的单条思考 —— 形态对齐 `ExecutionTimeline` 的 `ThinkingPhaseRow`：
+ *   · 折叠态：一行「思考 N 次 · ≤80 字预览」（>2000 字不画预览）；
+ *   · 展开态：`tailForRender` 尾部 8000 字 + `bucketOf` 节流；
+ *   · 历史骨架没有 thinking 全文（只存引用）⇒ 点开时按需补拉（`onExpandPhases`）。
+ *
+ * ⚠️ 单独成组件（不是 map 里 inline）⇒ hook（useMemo 节流）数量恒定，不踩 React #310。
+ */
+function SegmentThinkingRow({
+  thinkingIndex,
+  text,
+  hasText,
+  isOpen,
+  loading,
+  canExpand,
+  onToggle,
+  onExpandPhases,
+}: {
+  thinkingIndex: number;
+  /** 已经能拿到的思考原文（流式段自带；历史骨架展开后从 phases 补）。 */
+  text: string;
+  /** 有没有拿到全文（false ⇒ 展开态给「加载中/暂不可用」占位）。 */
+  hasText: boolean;
+  isOpen: boolean;
+  loading: boolean;
+  canExpand: boolean;
+  onToggle: () => void;
+  onExpandPhases?: (() => void) | null;
+}) {
+  // 折叠态只要 80 字预览（跟 ThinkingPhaseRow 同款，不走限量/节流）。
+  const oneLine = useMemo(() => {
+    const t = text.trim();
+    return t.length > 80 ? `${t.slice(0, 80)}…` : t;
+  }, [text]);
+  // ★ 节流的桶号：`text.length` 分桶（不用内容当 key —— 内容每帧都变，等于没节流）。
+  const bucket = bucketOf(text);
+  // ★ 展开态才做尾部限量 + 节流；折叠态直接 ""（省掉这活）。
+  const preview = useMemo(
+    () => (isOpen ? tailForRender(text).trim() : ""),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isOpen, bucket],
+  );
+  const truncated = isOpen && hasText && text.length > preview.length;
+  const showPreview = text.length <= THINKING_PREVIEW_MAX_CHARS;
+
+  return (
+    <div
+      data-testid="stream-segment-thinking"
+      data-expanded={isOpen ? "1" : "0"}
+      className="px-2.5 py-1 text-xs text-fg-muted"
+    >
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={isOpen}
+        className="w-full flex items-start gap-1.5 text-left hover:opacity-80"
+      >
+        <BrainIcon className="w-3 h-3 mt-0.5 shrink-0 opacity-70" />
+        <span className="min-w-0 flex-1 line-clamp-1">
+          <span className="font-medium">思考 {thinkingIndex} 次</span>
+          {!isOpen && showPreview && oneLine ? (
+            <span className="opacity-70">{" · "}{oneLine}</span>
+          ) : null}
+          {loading ? <span className="opacity-70">（加载中…）</span> : null}
+        </span>
+      </button>
+      {isOpen ? (
+        hasText && preview ? (
+          <pre
+            data-testid="thinking-body"
+            data-truncated={truncated ? "1" : "0"}
+            className="mt-1.5 ml-4 p-2 rounded bg-bg-base border border-border/40 text-[11px] whitespace-pre-wrap font-mono max-h-48 overflow-y-auto"
+          >
+            {preview}
+          </pre>
+        ) : (
+          <div
+            data-testid="thinking-empty"
+            className="mt-1 ml-4 text-[11px] opacity-70"
+          >
+            {loading
+              ? "正在加载思考明细…"
+              : canExpand
+                ? "点击段头按需加载思考明细…"
+                : "此消息没有可加载的思考明细"}
+          </div>
+        )
+      ) : null}
+      {/* ★ [T-423-pc] 历史行的 thinking 全文不在首屏 ⇒ 点开时补拉（与老样式同链路）。 */}
+      {isOpen && !hasText && canExpand && onExpandPhases ? (
+        <button
+          type="button"
+          onClick={onExpandPhases}
+          data-testid="thinking-load-more"
+          className="mt-1 ml-4 text-[11px] text-fg-muted hover:text-fg underline"
+        >
+          加载完整思考
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/**
  * StreamSegmentsView —— 把「帧到达顺序」画出来：思考 → 正文 → 工具 → 正文。
  *
- * 只在 `isStreaming` 且父层传了 segments 时渲染（见 `AssistantBubble` 的
- * `showInterleaved`）；历史回放不传 ⇒ 保持「过程行 + 整段正文」的折叠形态。
+ * ★ [T-423-pc] **默认折叠**（用户明确报的 bug）：thinking / tool 都先画一行摘要，
+ *   点击段头才展开；折叠态不挂载全文 DOM（tool 不创建 `RichEventBubble`），
+ *   与老样式 `ExecutionTimeline` 一致。折叠态不持久化（刷新即收起）。
  *
  * 判据不在这里 —— 段的切分 / 合并全在 `lib/stream-segments.ts`（纯函数 + 单测）：
- *   · thinking 段：显示服务端段号（`thinkingIndex`，端侧不另算次数）+ 80 字预览；
- *   · tool 段：交给 `RichEventBubble`（与折叠区同一张卡），过同一层归一；
+ *   · thinking 段：段号（`thinkingIndex`，端侧不另算次数）+ ≤80 字预览；
+ *     展开时走 `tailForRender` + `bucketOf`，并从 `phases` 按需补全文；
+ *   · tool 段：折叠画一行摘要，展开才挂 `RichEventBubble`（过同一层归一）；
  *   · content 段：交给 `Markdown`，pulse 光标只挂在**最后一段**上。
- * ⛔ 段不带 id、不落库；key 用下标（段只增不重排，追加到末尾）。
  */
 function StreamSegmentsView({
   segments,
+  phases,
   toolCallCount,
   showCursor,
   stripImageUrls,
+  onExpandPhases,
+  phasesLoading,
 }: {
   segments: StreamSegment[];
+  phases?: ExecutionPhase[];
   toolCallCount?: number | null;
   showCursor: boolean;
   stripImageUrls?: string[];
+  onExpandPhases?: (() => void) | null;
+  phasesLoading?: boolean;
 }) {
+  const [openSegments, setOpenSegments] = useState<Set<string>>(() => new Set());
+  const toggle = (key: string) =>
+    setOpenSegments((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  // ★ [T-423-pc] tool 段**展开前不创建 RichEventBubble** —— 这里只备忘归一结果，
+  //   `RichEventBubble` 本体挂在 `SegmentToolRow`（折叠态根本不挂载该组件）。
+  //   ⚠️ 不在 map 里直接放 JSX ⇒ 测试/审查都能看出「折叠不创建 DOM」。
+
+  // ★ 历史骨架里 thinking 只留引用 ⇒ 展开时按 thinkingIndex 从（已按需拉到的）
+  //   phases 里找同序号的 thinking 原文。流式段自带 text ⇒ 直接走缓存的那份。
+  const thinkingTexts = useMemo(() => {
+    const out: string[] = [];
+    for (const p of phases ?? []) if (p.type === "thinking") out.push(p.text ?? "");
+    return out;
+  }, [phases]);
+
   const lastIdx = segments.length - 1;
   return (
     <div data-testid="stream-segments" className="space-y-1">
       {segments.map((seg, i) => {
+        const key = segmentKeyOf(i);
+        const expanded = openSegments.has(key);
         if (seg.kind === "thinking") {
-          // ★ [T-405-pc] 预览只画**短**思考 —— 思考正文可能是 MB 级（安卓 ANR 现场：
-          //   1.98 MB / 10794 帧）⇒ 长文本不碰字符（`length` 是 O(1)，不展开字符串），
-          //   只显示「思考 N 次」，全文仍在上面的折叠区里。
-          const preview =
-            seg.text.length <= THINKING_PREVIEW_MAX_CHARS ? seg.text.trim() : "";
+          // 历史骨架没有 thinking 全文（服务端 T-418 只存 phaseRef）⇒ 从 phases 补；
+          // 首屏 include_phases=0 剥了 thinking ⇒ 没拉明细前 text="" ⇒ 不画预览。
+          const text =
+            seg.text.length > 0
+              ? seg.text
+              : (thinkingTexts[(seg.thinkingIndex ?? i + 1) - 1] ?? "");
           return (
-            <div
-              key={`seg-${i}`}
-              data-testid="stream-segment-thinking"
-              className="flex items-start gap-1.5 px-2.5 py-1 text-xs text-fg-muted"
-            >
-              <BrainIcon className="w-3 h-3 mt-0.5 shrink-0 opacity-70" />
-              <span className="min-w-0 flex-1 line-clamp-1">
-                <span className="font-medium">思考 {seg.thinkingIndex ?? 1} 次</span>
-                {preview ? (
-                  <span className="opacity-70">
-                    {" · "}
-                    {preview.length > 80 ? `${preview.slice(0, 80)}…` : preview}
-                  </span>
-                ) : null}
-              </span>
-            </div>
+            <SegmentThinkingRow
+              key={key}
+              thinkingIndex={seg.thinkingIndex ?? 1}
+              text={text}
+              hasText={text.length > 0}
+              isOpen={expanded}
+              loading={!!phasesLoading}
+              canExpand={!!onExpandPhases}
+              onToggle={() => {
+                toggle(key);
+                if (!expanded && onExpandPhases) onExpandPhases();
+              }}
+              onExpandPhases={onExpandPhases ?? null}
+            />
           );
         }
         if (seg.kind === "tool") {
+          // 折叠态只画一行摘要；展开才挂载 RichEventBubble（折叠不创建 DOM）。
           // 过归一层：死类型 / 未知类型跳过（与 ExecutionTimeline 同口径，不渲 JSON 字面）。
-          const norm = normalizeRichEvent(seg.event);
+          const raw =
+            seg.event ??
+            (typeof seg.phaseRef === "number" ? phases?.[seg.phaseRef]?.event : undefined);
+          const norm = normalizeRichEvent(raw);
           if (!norm.event) return null;
           return (
             <div
-              key={`seg-${i}`}
+              key={key}
               data-testid="stream-segment-tool"
-              className="px-2.5 py-1"
+              data-expanded={expanded ? "1" : "0"}
+              className="px-2.5 py-1 text-xs text-fg-muted"
             >
-              {/* 工具次数用**服务端权威值**（有才显示）—— 端侧不数帧。 */}
-              {typeof toolCallCount === "number" && toolCallCount > 0 ? (
-                <div className="text-xs text-fg-muted">工具调用 {toolCallCount} 次</div>
+              <button
+                type="button"
+                aria-expanded={expanded}
+                onClick={() => {
+                  toggle(key);
+                  // ★ 与老样式一致：展开时才触发按需补拉（首屏 phases 可能没全文）。
+                  if (!expanded && onExpandPhases) onExpandPhases();
+                }}
+                className="w-full flex items-center gap-1.5 text-left hover:opacity-80"
+              >
+                <span className="font-medium">工具 · {toolSummaryOf(norm.event)}</span>
+                {/* 工具次数用**服务端权威值**（有才显示）—— 端侧不数帧。 */}
+                {typeof toolCallCount === "number" && toolCallCount > 0 ? (
+                  <span className="opacity-70">调用 {toolCallCount} 次</span>
+                ) : null}
+              </button>
+              {/* ★ 折叠不创建 DOM —— RichEventBubble 只在 isOpen 时挂载。 */}
+              {expanded ? (
+                <div className="mt-1" data-testid="stream-segment-tool-body">
+                  <RichEventBubble event={norm.event} />
+                </div>
               ) : null}
-              <RichEventBubble event={norm.event} />
             </div>
           );
         }
         return (
-          <div key={`seg-${i}`} data-testid="stream-segment-content">
+          <div key={key} data-testid="stream-segment-content">
             <Markdown streaming={showCursor}>
               {stripReferencedImageUrls(seg.text, stripImageUrls ?? [])}
             </Markdown>
@@ -841,11 +1013,10 @@ function AssistantBubble({
   // A2-D4-06: 渲染前剥掉 user 已上传过的图引用 (不改原始 content)
   const markdownContent = stripReferencedImageUrls(content, stripImageUrls ?? []);
 
-  // ★ [T-405-pc] **只在流式期间**走交错段视图（思考 → 正文 → 工具 → 正文，按帧到达顺序）。
-  //   · 父层只在「本行正在流 + 段的正文与本行正文逐字一致」时才传 segments；
-  //   · 历史回放 / 冻结行 / 终态后 ⇒ 不传 ⇒ 走原来的整段正文渲染，逐字不变。
-  const showInterleaved =
-    showCursor && !!streamSegments && streamSegments.length > 0;
+  // ★ [T-405-pc → T-423-pc] 有段且通过父层一致性闸就走交错视图
+  //   （思考 → 正文 → 工具 → 正文，按帧到达顺序）。历史行有持久化段时也传；
+  //   老消息 / 段正文不一致 ⇒ 不传 ⇒ 走原来的整段正文渲染，逐字不变。
+  const showInterleaved = !!streamSegments && streamSegments.length > 0;
 
   if (recalled) {
     return (
@@ -948,9 +1119,13 @@ function AssistantBubble({
               /* ★ [T-405-pc] 流式期间：思考 / 正文 / 工具按帧到达顺序交错显示。 */
               <StreamSegmentsView
                 segments={streamSegments!}
+                phases={phases}
                 toolCallCount={toolCallCount}
                 showCursor={showCursor}
                 stripImageUrls={stripImageUrls}
+                // ★ [T-423-pc] 历史骨架里 thinking 只留引用 ⇒ 点开时按需补拉全文。
+                onExpandPhases={onExpandPhases ?? null}
+                phasesLoading={phasesLoading ?? false}
               />
             ) : hasContent ? (
               <>
@@ -1158,7 +1333,7 @@ export const MessageBubble = memo(function MessageBubble(props: MessageBubblePro
     quotedMessageId,
     quotedContent,
     phases,
-    // ★ [T-405-pc] 交错段只给 assistant 用 ⇒ 从 rest 里摘出来（user 气泡不接）。
+    // ★ [T-405-pc → T-423-pc] 交错段只给 assistant 用（流式 / 历史段共用这一条）⇒ user 气泡不接。
     streamSegments,
     stripImageUrls,
     callTree,

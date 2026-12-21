@@ -150,6 +150,11 @@ export interface ChatMessageModel {
    * 数据源 = `routes/ChatDetail.tsx` 流式累积的 `chunk.reasoning` + tool 事件.
    */
   phases?: ExecutionPhase[];
+  /**
+   * ★ [T-423-pc] 服务端持久化的交错段骨架（历史回放也走交错视图）。
+   *   仍**不进身份 / mergeKey**：只作渲染层的显示顺序，判据见 `renderBubble` 的闸。
+   */
+  segments?: StreamSegment[] | null;
   /** chat-id-12: call tree 节点 (parent 从 chunk.events 解析) */
   callTree?: CallTreeNode[];
   // ====== 重构轮 R2-web · 四要素的**服务端权威值** (T-15 / T-16 / T-17) ======
@@ -190,11 +195,12 @@ interface Props {
   /** 当前正在流式的 assistant message id (本地临时 id), 用于 pulse 光标 + typing dots. */
   streamingAssistantId?: string | null;
   /**
-   * ★ [T-405-pc] **流式期间**的交错段（思考 → 正文 → 工具 → 正文，按帧到达顺序）。
+   * ★ [T-405-pc → T-423-pc] **流式交错段**（思考 → 正文 → 工具 → 正文，按帧到达顺序）。
    *
-   *   只给 `streamingAssistantId` 那一行用，且要通过「段的正文 == 该行正文」的一致性闸
-   *   （见 `renderBubble`）⇒ 正文被整份替换 / 与服务端同轮行合成了更长的正文时，
-   *   自动回落折叠形态，**不会显示少一截的正文**。不传 ⇒ 老行为逐字不变。
+   *   只给 `streamingAssistantId` 那一行用；历史行的段走 `ChatMessageModel.segments`
+   *   （服务端 `segments_json` 恢复）。两条路都要过「段的正文 == 该行正文」的一致性闸
+   *   （见 `renderBubble`）⇒ 正文被整份替换 / 合成更长正文时回落折叠形态，
+   *   **绝不显示少一截的正文**。
    */
   streamSegments?: StreamSegment[] | null;
   /**
@@ -570,16 +576,20 @@ export function MessageList({
       m.role === "assistant" &&
       // ★ RC-5: `stalled` 的行**不是**在流式 ⇒ 不打 pulse 光标、不挂秒表
       m.stalled !== true;
-    // ★ [T-405-pc] 交错段只给**正在流的这一行**，且要过一致性闸：
-    //   「段的正文」必须与这一行实际要显示的正文**逐字相等** —— 正文被整份替换
-    //   （attach 快照 / 续传失败快照 / 天眼撤正文）或与服务端同轮行合成了更长的正文时，
-    //   段对不上 ⇒ 传 undefined ⇒ 气泡回落「过程行 + 整段正文」的折叠形态。
+    // ★ [T-405-pc → T-423-pc] 交错段闸（放宽 streaming 硬要求，保留逐字校验）：
+    //   · 正在流的那一行用顶层 `streamSegments`（端侧按帧累积）；
+    //   · 历史行用 `m.segments`（服务端 `segments_json` 恢复的骨架）；
+    //   · 两条路都要求「段正文 == 该行正文」—— 正文被整份替换 / 与服务端同轮行合成
+    //     更长正文时，段对不上 ⇒ 回落「过程行 + 整段正文」折叠形态。
+    //   ⚠️ 空正文行（服务端先写空行、段也为空）不算可交错 ⇒ 老样式逐字不变。
+    const candidateSegments = rowStreaming ? streamSegments : m.segments;
     const rowSegments =
-      rowStreaming &&
-      streamSegments &&
-      streamSegments.length > 0 &&
-      interleavedContentOf(streamSegments) === m.content
-        ? streamSegments
+      m.role === "assistant" &&
+      candidateSegments &&
+      candidateSegments.length > 0 &&
+      m.content.length > 0 &&
+      interleavedContentOf(candidateSegments) === m.content
+        ? candidateSegments
         : undefined;
     return (
     <div data-msg-id={m.id} key={m.id}>
@@ -595,7 +605,7 @@ export function MessageList({
         attachedFileIds={m.attachedFileIds}
         attachedFileNames={m.attachedFileNames}
         isStreaming={rowStreaming}
-        // ★ [T-405-pc] 流式期间才传（历史回放 ⇒ undefined ⇒ 折叠形态不变）。
+        // ★ [T-405-pc → T-423-pc] 流式/历史段通过闸后才传（否则折叠形态）。
         streamSegments={rowSegments}
         createdAt={m.createdAt}
         recalled={m.recalled}
