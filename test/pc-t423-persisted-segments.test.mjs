@@ -124,8 +124,12 @@ test("C1 StreamSegmentsView 里 thinking / tool 默认折叠，展开态才有 D
   assert.match(body, /data-expanded=\{expanded \? "1" : "0"\}/);
   assert.match(body, /thinkingIndex=\{seg\.thinkingIndex \?\? 1\}/, "thinking 用服务端段号");
   assert.match(body, /<RichEventBubble event=\{norm\.event\} \/>/, "工具卡由交错视图渲染");
-  assert.ok(/\{expanded \? \([\s\S]{0,300}<RichEventBubble/.test(body),
-    "★ RichEventBubble 必须挂在 expanded 分支里（折叠不创建 DOM）");
+  // ★ [T-430-pc] 新结构：tool 行挂在**过程组**的展开区里，行本身再有一层展开态
+  //   （`rowOpen`）。两级都折叠 ⇒ RichEventBubble 仍只在展开分支里（折叠不创建 DOM）。
+  assert.match(body, /\{expanded \? \([\s\S]{0,1500}data-testid="stream-process-group-body"/,
+    "★ 组内明细必须挂在过程组展开分支里（折叠不创建 DOM）");
+  assert.ok(/\{rowOpen \? \([\s\S]{0,300}<RichEventBubble/.test(body),
+    "★ RichEventBubble 必须挂在行展开分支里（折叠不创建 DOM）");
   assert.match(body, /toolSummaryOf\(norm\.event\)/, "折叠态只画一行工具摘要");
 });
 
