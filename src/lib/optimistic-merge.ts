@@ -173,3 +173,227 @@ export function planSettle({ serverRowFound, elapsedMs, timeoutMs }: SettleInput
 
 /** 默认兜底超时：2s（服务端落库实测 ~1s，留一倍余量）。 */
 export const SETTLE_TIMEOUT_MS = 2000;
+
+// =========================================================================
+// ★ [T-426-pc · 2026-12-21] **history 缓存按身份就地 upsert**（纯函数）
+// =========================================================================
+//
+// ## 解决什么（T-416 回归：新会话 user 气泡显示在 assistant 下方）
+//
+//   T-416 之后正常完成路径不再 invalidate history ⇒ 终态后每一行（user + assistant）
+//   都得**本地写进 `["history", chatId]` 缓存**。旧实现有两个断点：
+//     · done 分支只把冻结的 assistant 行 append 到缓存末尾 ⇒ user 行不在缓存里
+//       ⇒ 渲染层 `withPendingUser` 把乐观 user 行拼在末尾 ⇒ [assistant, user] 倒挂；
+//     · `user_row_created` 回调拿到服务端行后也 append 到末尾（同样不含位置语义）。
+//
+//   ⇒ 把「往 history 缓存里放一行」的**位置语义**收成唯一一份纯函数：
+//     · 已有同身份（`mergeKeyOf` 相等，或同 id）⇒ **原地替换**（不重复、不动位置）；
+//     · 没有 ⇒ 插入位置按**本轮身份**定：
+//         - user 行：本轮 assistant 行（同 turnKey 基键）已在缓存 ⇒ **插在它前面**；
+//         - assistant 行：本轮 user 行（同 clientMsgId）已在缓存 ⇒ **插在它后面**；
+//         - 都没有锚点 ⇒ 追加末尾（老行为逐字不变）。
+//
+//   ⚠️ 身份判据只用 `mergeKeyOf` + `turnKey` 基键，绝不拿正文猜。
+//   ⚠️ turnKey 基键 = 去掉 `#N` 后缀（同轮各段共用基键；规则与共享层排序一致）。
+// =========================================================================
+
+/** 参与 history 缓存 upsert 的最小行形状（`ChatMessage` 满足它）。 */
+export interface CacheRow extends MergeableRow {
+  id: string;
+  role?: "user" | "assistant" | string;
+  content: string;
+  turnKey?: string | null;
+  clientMsgId?: string | null;
+  inboxId?: string | null;
+  createdAt?: string;
+}
+
+/** turnKey 基键（去掉段后缀 `#N`）—— 同轮各段共用。空 ⇒ null。 */
+export function turnBaseKeyOf(turnKey: string | null | undefined): string | null {
+  const tk = normalizeId(turnKey);
+  if (!tk) return null;
+  const hash = tk.lastIndexOf("#");
+  if (hash < 0) return tk;
+  const suffix = tk.slice(hash + 1);
+  return /^\d+$/.test(suffix) ? tk.slice(0, hash) : tk;
+}
+
+/** 两条 turnKey 是否属于同一轮（同基键；任一方无 turnKey ⇒ false）。 */
+function sameTurnBase(a: string | null | undefined, b: string | null | undefined): boolean {
+  const ba = turnBaseKeyOf(a);
+  const bb = turnBaseKeyOf(b);
+  return !!ba && !!bb && ba === bb;
+}
+
+/** 在行数组里找「本轮 assistant 行」下标（没有 ⇒ -1）。只认 turnKey 基键，不猜。 */
+function indexOfTurnAssistant(
+  rows: readonly CacheRow[],
+  turnKey: string | null | undefined,
+): number {
+  if (!turnBaseKeyOf(turnKey)) return -1;
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (row?.role === "assistant" && sameTurnBase(row.turnKey, turnKey)) return i;
+  }
+  return -1;
+}
+
+/** 在行数组里找「本轮 user 行」下标（按 clientMsgId 身份；没有 ⇒ -1）。 */
+function indexOfTurnUser(rows: readonly CacheRow[], clientMsgId: string | null | undefined): number {
+  const cid = normalizeId(clientMsgId);
+  if (!cid) return -1;
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
+    if (row?.role === "user" && normalizeId(row.clientMsgId) === cid) return i;
+  }
+  return -1;
+}
+
+/**
+ * 往 history 缓存数组里**按身份 upsert** 一行（纯函数；返回新数组）。
+ *
+ * @param list 现有缓存数组（`["history", chatId].messages`）
+ * @param row  要写进去的行（服务端行 / 本地转正行 / 本地乐观 user 行）
+ * @param opts 本轮位置上下文（不传则退回用 `row` 自身的 turnKey / clientMsgId）：
+ *             - `turnKey`    本轮轮次身份（user 行插在它前面用）；
+ *             - `clientMsgId` 本轮客户端身份（assistant 行插在 user 行后面用）。
+ *
+ * 行为（顺序即优先级）：
+ *   1. 已有同身份（`mergeKeyOf` 相等）或同 id ⇒ 原地替换（引用未变 ⇒ 原数组返回）；
+ *   2. user 行且本轮 assistant 已在 ⇒ 插在它**前面**（⛔ 不许 append 到末尾）；
+ *   3. assistant 行且本轮 user 已在 ⇒ 插在它**后面**；
+ *   4. 其它 ⇒ 追加末尾（老行为逐字不变，无身份的老数据走这条）。
+ *
+ * ⚠️ 不修改入参（React Query 需要新数组引用才会通知订阅者）。
+ */
+export function upsertHistoryRow<T extends CacheRow>(
+  list: readonly T[],
+  row: T,
+  opts?: { turnKey?: string | null; clientMsgId?: string | null },
+): T[] {
+  const rows = Array.isArray(list) ? list : [];
+
+  // ① 已有同身份 / 同 id ⇒ 原地替换（不重复）。
+  const rowKey = mergeKeyOf(row);
+  let existingIdx = -1;
+  if (rowKey) existingIdx = rows.findIndex((m) => mergeKeyOf(m) === rowKey);
+  if (existingIdx < 0) existingIdx = rows.findIndex((m) => m?.id === row.id);
+  if (existingIdx >= 0) {
+    if (rows[existingIdx] === row) return rows as T[];
+    const next = rows.slice();
+    next[existingIdx] = row;
+    return next;
+  }
+
+  const turnKey = opts?.turnKey ?? row.turnKey ?? null;
+  const clientMsgId = opts?.clientMsgId ?? row.clientMsgId ?? null;
+
+  // ② user 行：本轮 assistant 已在 ⇒ 插在它前面（T-426 倒挂根因）。
+  if (row.role === "user") {
+    const asstIdx = indexOfTurnAssistant(rows, turnKey);
+    if (asstIdx >= 0) {
+      const next = rows.slice();
+      next.splice(asstIdx, 0, row);
+      return next;
+    }
+    return [...rows, row];
+  }
+
+  // ③ assistant 行：本轮 user 已在 ⇒ 插在它后面。
+  if (row.role === "assistant") {
+    const userIdx = indexOfTurnUser(rows, clientMsgId);
+    if (userIdx >= 0) {
+      const next = rows.slice();
+      next.splice(userIdx + 1, 0, row);
+      return next;
+    }
+    return [...rows, row];
+  }
+
+  return [...rows, row];
+}
+
+/**
+ * ★ [T-426-pc] **done 分支：一轮（user + assistant）本地转正进 history 缓存**。
+ *
+ * 输入现有缓存与「本轮的本地 user 行（可为 null） / 冻结 assistant 行」，
+ * 输出新的 messages 数组（未变 ⇒ 返回原数组引用）。
+ *
+ * 规则（纯函数，行为可由 node --test 直接断言）：
+ *   1. assistant 行：已有同 turnKey 的 assistant 行 ⇒ 不重复插；
+ *   2. user 行（非 null 时）：
+ *        · 缓存里已有同身份（`mergeKeyOf` 相等）⇒ 不重复插，交给 upsert 原位替换；
+ *        · 否则 ⇒ 按 `upsertHistoryRow` 插在**本轮 assistant 行前面**；
+ *   3. 顺序恒为 `[…, user, assistant]`（先写 user，再写 assistant 排在它后面）。
+ *
+ * ⚠️ user 行优先带 `turnKey: assistantRow.turnKey`，让排序层（turnKey 同基键
+ *   「user 在 assistant 前」的规则）也认它为同一轮。
+ * ⚠️ `userRow` 为 null（服务端起轮 / 没有乐观行）⇒ 只写 assistant 行（不补 user 行）。
+ */
+export function promoteTurnToHistory<T extends CacheRow>(
+  list: readonly T[],
+  input: {
+    userRow: T | null | undefined;
+    assistantRow: T;
+  },
+): T[] {
+  const rows = Array.isArray(list) ? list : [];
+  const { userRow, assistantRow } = input;
+  const turnKey = assistantRow.turnKey ?? null;
+  let next: T[] = rows as T[];
+
+  const hasAssistant =
+    !!turnKey &&
+    rows.some(
+      (m) => m?.role === "assistant" && m.turnKey != null && sameTurnBase(m.turnKey, turnKey),
+    );
+
+  if (userRow) {
+    const userKey = mergeKeyOf(userRow);
+    const existingUser =
+      userKey ? next.find((m) => mergeKeyOf(m) === userKey) : undefined;
+    // 缓存里已有同身份 user 行（如 user_row_created 先到）⇒ 保留它（保住服务端 id /
+    // 字段更新鲜），不重复插、也不改它；否则用本地乐观行转正。
+    // ⚠️ ⛔ 不给 user 行盖 `turnKey`（api.mapHistoryRows 明确不给 user 行 turnKey：
+    //   盖了会被当同一轮的两份副本合进 assistant 行 / 被切开段过滤误删）。
+    //   顺序靠数组位置保证（插在本轮 assistant 前面）。
+    if (!existingUser) {
+      next = upsertHistoryRow(next, userRow, {
+        turnKey,
+        clientMsgId: userRow.clientMsgId ?? null,
+      });
+    } else {
+      // 已有 user 行 ⇒ 不动内容，只在它被排到本轮 assistant 后面时挪回前面（收尾归一）。
+      next = upsertHistoryRow(next, existingUser, {
+        turnKey,
+        clientMsgId: existingUser.clientMsgId ?? null,
+      });
+    }
+  }
+
+  if (!hasAssistant) {
+    next = upsertHistoryRow(next, assistantRow, {
+      turnKey,
+      clientMsgId: userRow?.clientMsgId ?? null,
+    });
+  }
+
+  // 收尾归一：若本轮 user 行被排到了本轮 assistant 行后面（旧缓存残留 / 乱序），
+  //   把 user 挪回 assistant 前面（⛔ 倒挂是 T-426 的 bug 本体）。
+  const asstIdx = indexOfTurnAssistant(next, turnKey);
+  if (asstIdx >= 0) {
+    const userIdx = indexOfTurnUser(next, userRow?.clientMsgId ?? null);
+    if (userIdx > asstIdx) {
+      const moved = next.slice();
+      const [u] = moved.splice(userIdx, 1);
+      moved.splice(asstIdx, 0, u);
+      next = moved;
+    }
+  }
+
+  // 没变 ⇒ 返回原数组引用（React Query 订阅者不必被通知）。
+  if (next.length === rows.length && next.every((r, i) => r === rows[i])) {
+    return rows as T[];
+  }
+  return next;
+}
