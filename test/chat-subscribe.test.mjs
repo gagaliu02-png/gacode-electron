@@ -51,7 +51,44 @@ writeModule(
 writeModule(
   dir,
   "notifications-sse",
-  `export class SseFrameParser { push() { return []; } flush() { return null; } }`,
+  // 忠实的最小 SSE 解析器（与 notifications-sse.ts 的 SseFrameParser 同语义）——
+  // T-447 行为用例要真的读帧（subscribed 控制帧 / 内容帧）。
+  `export class SseFrameParser {
+  constructor() { this.buffer = ""; }
+  push(chunk) {
+    this.buffer += chunk;
+    const frames = [];
+    let sep = this.buffer.indexOf("\\n\\n");
+    while (sep !== -1) {
+      const raw = this.buffer.slice(0, sep);
+      this.buffer = this.buffer.slice(sep + 2);
+      const frame = parseSseFrame(raw);
+      if (frame) frames.push(frame);
+      sep = this.buffer.indexOf("\\n\\n");
+    }
+    return frames;
+  }
+  flush() {
+    const raw = this.buffer.trim();
+    this.buffer = "";
+    return raw ? parseSseFrame(raw) : null;
+  }
+}
+function parseSseFrame(raw) {
+  let id = null;
+  const dataLines = [];
+  for (const line of raw.split("\\n")) {
+    const trimmed = line.replace(/\\r$/, "");
+    if (!trimmed || trimmed.startsWith(":")) continue;
+    const colon = trimmed.indexOf(":");
+    const field = colon === -1 ? trimmed : trimmed.slice(0, colon);
+    const value = colon === -1 ? "" : trimmed.slice(colon + 1).replace(/^ /, "");
+    if (field === "id") id = value;
+    else if (field === "data") dataLines.push(value);
+  }
+  if (id === null && dataLines.length === 0) return null;
+  return { id, data: dataLines.join("\\n") };
+}`,
 );
 writeModule(
   dir,
@@ -189,4 +226,190 @@ test("S9 chat-subscribe 是纯新文件 (老文件不被它改坏)", () => {
   // 常驻订阅不该碰老文件里那些契约常量
   assert.ok(!code.subscribe.includes("STREAM_PATH"), "订阅文件不该引用发起流路径");
   assert.ok(!code.subscribe.includes("ATTACH_PATH"), "订阅文件不该引用 attach 路径");
+});
+
+// ---------------------------------------------------------------------------
+// ★ [T-447] 订阅瞬断可恢复 —— 行为级用例（真跑 usePersistentSubscribe().start）
+// ---------------------------------------------------------------------------
+// 桩掉 React（只需要 useCallback/useRef/useState 的最小子集），真实加载
+// chat-subscribe.ts + chat-sse.ts + auth-retry.ts + sse-reconnect.ts。
+writeModule(
+  dir,
+  "react-shim",
+  `export function useCallback(fn) { return fn; }
+export function useRef(v) { return { current: v }; }
+export function useState(v) { return [v, () => {}]; }
+export function useEffect() {}`,
+);
+writeModule(dir, "auth-retry", repoSrc("src/lib/auth-retry.ts"));
+writeModule(dir, "client-capabilities", repoSrc("src/lib/client-capabilities.ts"));
+writeModule(dir, "session-events", repoSrc("src/lib/session-events.ts"));
+writeModule(dir, "sse-reconnect", repoSrc("src/lib/sse-reconnect.ts"));
+// 看门狗开关全关（只记 warn 不掐流）⇒ 行为用例只验证重连预算本身。
+writeModule(
+  dir,
+  "p2-features",
+  `export function readP2Flags() {
+  return { watchdogGraded: false, watchdogSleepSuppression: false, watchdogJudgeDead: false };
+}`,
+);
+const subscribeUrl = writeModule(dir, "chat-subscribe", repoSrc(SUBSCRIBE_FILE), {
+  rewriteImports: [
+    ["react", "./react-shim.mjs"],
+    ["./auth-retry", "./auth-retry.mjs"],
+    ["./chat-sse", "./chat-sse.mjs"],
+    ["./sse/client-id", "./client-id.mjs"],
+    ["./client-capabilities", "./client-capabilities.mjs"],
+    ["./session-events", "./session-events.mjs"],
+    ["./sse-reconnect", "./sse-reconnect.mjs"],
+    ["./p2-features", "./p2-features.mjs"],
+  ],
+});
+const SUB = await import(subscribeUrl);
+
+const enc = new TextEncoder();
+/** 造一个只发这些 SSE 文本然后 EOF 的 200 响应。 */
+function sseResponse(frames) {
+  const body = new ReadableStream({
+    start(c) {
+      for (const f of frames) c.enqueue(enc.encode(f));
+      c.close();
+    },
+  });
+  return { ok: true, status: 200, body };
+}
+const SUBSCRIBED_FRAME = 'data: {"type":"subscribed"}\n\n';
+
+/** 挂 fetch 桩 + 假定时器；`plan[i]` 依次控制第 i 次 fetch 的行为。 */
+function setupSubscribe(t, plan) {
+  const calls = [];
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const i = calls.length;
+    calls.push({ url: String(url), init });
+    const step = plan[Math.min(i, plan.length - 1)];
+    if (step === "throw") throw new TypeError("Failed to fetch");
+    return step;
+  };
+  t.after(() => {
+    globalThis.fetch = oldFetch;
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.reset());
+  const { start, abort } = SUB.usePersistentSubscribe();
+  const errors = [];
+  const opened = [];
+  const ac = new AbortController();
+  const run = start({
+    sessionId: "s1",
+    signal: ac.signal,
+    onChunk: () => {},
+    onOpen: () => opened.push(Date.now()),
+    onError: (e) => errors.push(e),
+  });
+  return { calls, errors, opened, abort, run, ac };
+}
+
+/** 推进假时钟 + 排空微任务（await 链）。 */
+async function tick(t, ms) {
+  if (ms > 0) t.mock.timers.tick(ms);
+  for (let i = 0; i < 50; i += 1) await Promise.resolve();
+  await new Promise((r) => setImmediate(r));
+}
+
+const BACKOFF = "nextSubscribeBackoffMs";
+
+test("S10 [T-447] 退避序列 1s→2s→4s→8s→16s→30s 封顶，窗口 ≥ 2 分钟", () => {
+  const seq = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((a) => SUB[BACKOFF](a));
+  assert.deepEqual(seq.slice(0, 6), [1000, 2000, 4000, 8000, 16000, 30000]);
+  assert.equal(seq[9], 30000, "封顶 30s");
+  // 总窗口（每次失败后的等待之和）= 1+2+4+8+16+30*4 = 151s ≥ 2 分钟
+  const totalWindowMs = seq
+    .slice(0, SUB.SUBSCRIBE_MAX_FAILURES)
+    .reduce((a, b) => a + b, 0);
+  assert.ok(totalWindowMs >= 120_000, `总重试窗口要 ≥ 2 分钟（实际 ${totalWindowMs}ms）`);
+  assert.equal(SUB.shouldGiveUpReconnect(0), false);
+  assert.equal(SUB.shouldGiveUpReconnect(SUB.SUBSCRIBE_MAX_FAILURES - 1), true);
+});
+
+test("S11 [T-447] 连续失败 4 次（超过旧预算 3）仍在窗口内重试，不 onError", async (t) => {
+  const s = setupSubscribe(t, ["throw"]);
+  // 第 1 次 fetch 失败（同步发生）⇒ 等 1s 再试
+  await tick(t, 0);
+  assert.equal(s.calls.length, 1);
+  await tick(t, 1000);
+  assert.equal(s.calls.length, 2, "1s 后重试");
+  await tick(t, 2000);
+  assert.equal(s.calls.length, 3, "2s 后重试");
+  await tick(t, 4000);
+  assert.equal(s.calls.length, 4, "4s 后重试");
+  await tick(t, 8000);
+  assert.equal(s.calls.length, 5, "8s 后重试（已超过旧的 3 次预算）");
+  assert.equal(s.errors.length, 0, "瞬时失败 4 次不该判死");
+  s.ac.abort();
+  await tick(t, 16000);
+});
+
+test("S12 [T-447] 失败 2 次 → 成功连接(subscribed) ⇒ attempt 清零 ⇒ 再失败 2 次不 onError", async (t) => {
+  const s = setupSubscribe(t, [
+    "throw",
+    "throw",
+    sseResponse([SUBSCRIBED_FRAME]),
+    "throw",
+    "throw",
+  ]);
+  await tick(t, 0);
+  assert.equal(s.calls.length, 1);
+  await tick(t, 1000);
+  assert.equal(s.calls.length, 2);
+  await tick(t, 2000);
+  assert.equal(s.calls.length, 3, "第三次成功连接");
+  assert.equal(s.errors.length, 0);
+  // 成功收到 subscribed ⇒ onOpen
+  assert.equal(s.opened.length, 1, "subscribed 帧触发 onOpen");
+  // EOF ⇒ 重连（attempt 已清零 ⇒ 退避回到 1s）
+  await tick(t, 1000);
+  assert.equal(s.calls.length, 4, "EOF 后 1s 重连（attempt 已清零）");
+  await tick(t, 2000);
+  assert.equal(s.calls.length, 5, "再失败一次 ⇒ 2s 后重试");
+  await tick(t, 4000);
+  assert.equal(s.calls.length, 6, "第二次失败 ⇒ 4s 后重试");
+  assert.equal(s.errors.length, 0, "★ 失败2→成功→失败2 不应触发 onError（旧口径成功不清零会误判）");
+  s.ac.abort();
+  await tick(t, 8000);
+});
+
+test("S13 [T-447] 404 / 409 仍然立刻 onError + 不重试", async (t) => {
+  for (const status of [404, 409]) {
+    await t.test(`HTTP ${status}`, async (tt) => {
+      const s = setupSubscribe(tt, [{ ok: false, status }]);
+      await tick(tt, 0);
+      assert.equal(s.calls.length, 1, `HTTP ${status} 只发一次`);
+      assert.equal(s.errors.length, 1, `HTTP ${status} 立刻 onError`);
+      assert.match(String(s.errors[0]?.message), /回落老路径/, "带降级文案");
+      await tick(tt, 60_000);
+      assert.equal(s.calls.length, 1, `HTTP ${status} 不重试`);
+    });
+  }
+});
+
+test("S14 [T-447] 401 续期失败仍然立刻 onError（不重试）", async (t) => {
+  const s = setupSubscribe(t, [{ ok: false, status: 401 }]);
+  await tick(t, 0);
+  assert.equal(s.calls.length, 1);
+  assert.equal(s.errors.length, 1, "401 续期失败立刻 onError");
+  assert.equal(s.errors[0]?.name, "AuthExpiredError");
+  await tick(t, 60_000);
+  assert.equal(s.calls.length, 1, "AuthExpired 不重试");
+});
+
+test("S15 [T-447] abort 后不再重连（不 onError）", async (t) => {
+  const s = setupSubscribe(t, ["throw"]);
+  await tick(t, 0);
+  assert.equal(s.calls.length, 1);
+  s.ac.abort();
+  s.abort("navigate");
+  await tick(t, 30_000);
+  assert.equal(s.calls.length, 1, "abort 后不再发请求");
+  assert.equal(s.errors.length, 0, "abort 不触发 onError");
 });

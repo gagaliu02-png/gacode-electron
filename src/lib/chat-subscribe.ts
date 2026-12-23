@@ -105,8 +105,37 @@ export interface UsePersistentSubscribeResult {
   abort: (reason?: "user" | "navigate") => void;
 }
 
-/** 常驻订阅默认最多重连次数（退避 1s→2s→4s，3 次）。 */
-const MAX_RECONNECT = 3;
+/**
+ * ★ [T-447] 瞬断重连预算（**仅在「连续失败且从未连上」期间累计**）。
+ *
+ *   · 退避：1s → 2s → 4s → 8s → 16s → 30s（封顶）；
+ *     每次失败累加，成功连上（收到 subscribed / 首次成功读流字节）后 **attempt 清零**
+ *     ⇒ 「断一次网就永久判死」的病根去掉（旧口径：MAX_RECONNECT=3、≈14s、成功不清零）。
+ *   · 确定性拒绝（HTTP 404/409 = 服务端不支持、401 续期失败）**不重试**，立刻 onError。
+ *   · `ac.signal.aborted` 仍然直接 return 不重连。
+ *
+ *   ⚠️ 抽成纯函数（`nextSubscribeBackoffMs` / `shouldGiveUpReconnect`）⇒ node 测试可直接跑。
+ */
+export const SUBSCRIBE_BACKOFF_INITIAL_MS = 1000;
+export const SUBSCRIBE_BACKOFF_MAX_MS = 30_000;
+/**
+ * 连续失败（从未连着）的重试预算：最多连续失败这么多次后放弃（onError）。
+ * 退避序列 1,2,4,8,16,30,30,30,30 s ⇒ 总窗口 ≈ 151s（≈2.5 分钟）。
+ */
+export const SUBSCRIBE_MAX_FAILURES = 10;
+
+/**
+ * 第 `attempt` 次失败（0 起）后的退避时长（ms）。
+ * `attempt=0 ⇒ 1s, 1 ⇒ 2s, 2 ⇒ 4s, 3 ⇒ 8s, 4 ⇒ 16s, 5+ ⇒ 30s`（封顶）。
+ */
+export function nextSubscribeBackoffMs(attempt: number): number {
+  return Math.min(SUBSCRIBE_BACKOFF_MAX_MS, 1000 * 2 ** attempt);
+}
+
+/** 连续失败 `attempt` 次（0 起）后是否放弃重连。 */
+export function shouldGiveUpReconnect(attempt: number): boolean {
+  return attempt >= SUBSCRIBE_MAX_FAILURES - 1;
+}
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -244,14 +273,15 @@ export function usePersistentSubscribe(): UsePersistentSubscribeResult {
           } catch (err) {
             if (ac.signal.aborted) return;
             if (err instanceof AuthExpiredError) {
+              // ⛔ 401 续期失败 = 确定性拒绝 ⇒ 立刻 onError，不重试。
               opts.onError?.(err);
               return;
             }
-            if (attempt >= MAX_RECONNECT) {
+            if (shouldGiveUpReconnect(attempt)) {
               opts.onError?.(err instanceof Error ? err : new Error(String(err)));
               return;
             }
-            await delay(1000 * 2 ** attempt);
+            await delay(nextSubscribeBackoffMs(attempt));
             attempt += 1;
             continue;
           }
@@ -267,11 +297,11 @@ export function usePersistentSubscribe(): UsePersistentSubscribeResult {
             return;
           }
           if (!res.ok || !res.body) {
-            if (attempt >= MAX_RECONNECT) {
+            if (shouldGiveUpReconnect(attempt)) {
               opts.onError?.(new Error(`subscribe HTTP ${res.status}`));
               return;
             }
-            await delay(1000 * 2 ** attempt);
+            await delay(nextSubscribeBackoffMs(attempt));
             attempt += 1;
             continue;
           }
@@ -287,6 +317,9 @@ export function usePersistentSubscribe(): UsePersistentSubscribeResult {
             readResult = await readChatSse(res.body, {
               onData: (payload, cur) => {
                 if (!payload || typeof payload !== "object") return;
+                // ★ [T-447] 收到了帧 ⇒ 这条连接**真的通了** ⇒ 连续失败计数清零
+                //   （断一次网 14 秒就永久判死的老口径病根）。subscribed 控制帧也从这里进来。
+                attempt = 0;
                 if (cur) cursor = cur;
                 // ★ [P2-2] **双发 ack 必须在归一之前读** ——
                 //   `user_message_processed` 不是富事件 ⇒ 归一层的「未知 type 跳过」
@@ -341,13 +374,13 @@ export function usePersistentSubscribe(): UsePersistentSubscribeResult {
           } catch (err) {
             if (ac.signal.aborted) return;
             console.warn("[订正32] 常驻订阅读流出错 ⇒ 退避重连:", err);
-            if (attempt >= MAX_RECONNECT) {
+            if (shouldGiveUpReconnect(attempt)) {
               opts.onError?.(
                 err instanceof Error ? err : new Error(String(err)),
               );
               return;
             }
-            await delay(1000 * 2 ** (attempt + 1));
+            await delay(nextSubscribeBackoffMs(attempt));
             attempt += 1;
             continue;
           }
@@ -356,11 +389,11 @@ export function usePersistentSubscribe(): UsePersistentSubscribeResult {
 
           // 用户退出 / 组件卸载 ⇒ 不重连。
           if (ac.signal.aborted) return;
-          if (attempt >= MAX_RECONNECT) {
+          if (shouldGiveUpReconnect(attempt)) {
             opts.onError?.(new Error("subscribe 连接多次中断，已停止重连"));
             return;
           }
-          await delay(1000 * 2 ** (attempt + 1));
+          await delay(nextSubscribeBackoffMs(attempt));
           attempt += 1;
         }
       } finally {
