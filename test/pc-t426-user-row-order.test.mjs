@@ -211,8 +211,11 @@ test("B5 handleUserRowCreated 写缓存走 upsertHistoryRow（带 turnKey + clie
 test("B6 done 分支转正走 promoteTurnToHistory（user 行取 ref 里的 pendingUserMsg）", () => {
   const doneAt = code.indexOf("if (isTerminalDone(chunk)) {");
   assert.ok(doneAt > 0);
-  const tail = code.slice(doneAt, doneAt + 6000);
-  assert.match(tail, /const pendingUser = pendingUserMsgRef\.current;/);
+  // 窗口覆盖整个终态分支（T-451 之后分支里多了「本轮轮次归属」判定 ⇒ 窗口调大）。
+  const tail = code.slice(doneAt, doneAt + 9000);
+  // ★ [T-451-pc] 判据从「无条件取 pendingUser」收窄为「**本端发起的轮**才取」
+  //   （别端 / 服务端起的轮拿本端**上一条**乐观行当本轮 user 行 ⇒ 顺序错乱）。
+  assert.match(tail, /const pendingUser = (ownTurn \? )?pendingUserMsgRef\.current/);
   assert.match(tail, /promoteTurnToHistory\(\s*list\s*,\s*\{/);
   assert.match(tail, /userRow:\s*localUserRow/);
   assert.match(tail, /assistantRow:\s*localHistoryRow/);

@@ -226,12 +226,25 @@ test("L5 判据是「两个条件同时成立」", () => {
 
 test("L6 chat-stream / ChatDetail 真的接了这道闸", () => {
   const c = code(DETAIL);
-  assert.ok(c.includes("decideLateFrame("), "★ ChatDetail 必须用迟到帧判据");
-  assert.ok(c.includes('import { decideLateFrame }'), "★ 必须 import");
+  // ★ [T-451-pc] 判据仍在共享层 `lib/sse/late-frame.ts`；PC 端多包了一层
+  //   `lib/foreign-turn.ts` 的 `decideSubscribedFrameWrite`（新轮首帧不算迟到帧）。
+  //   ⇒ ChatDetail 走的是那层包装，包装内部**必须**仍然调共享层的 `decideLateFrame`。
+  const wrapper = code("src/lib/foreign-turn.ts");
+  assert.ok(
+    wrapper.includes("decideLateFrame("),
+    "★ 包装层内部必须调共享层的迟到帧判据（判据只有一份）",
+  );
+  assert.ok(
+    c.includes("decideSubscribedFrameWrite(") || c.includes("decideLateFrame("),
+    "★ ChatDetail 必须用迟到帧判据",
+  );
   // 内容写之前必须过闸
   const idx = c.indexOf("if (chunk.content) {");
   assert.ok(idx > 0, "找不到内容累积分支");
-  const body = c.slice(idx, idx + 900);
-  assert.ok(body.includes("decideLateFrame("), "★ 内容累积前必须过迟到帧闸");
+  const body = c.slice(idx, idx + 1200);
+  assert.ok(
+    body.includes("decideSubscribedFrameWrite(") || body.includes("decideLateFrame("),
+    "★ 内容累积前必须过迟到帧闸",
+  );
   assert.ok(body.includes("if (!late.writeContent) return;"), "★ 不写正文时直接 return");
 });
