@@ -61,6 +61,8 @@ import {
 } from "../../lib/stream-segments";
 // ★ [B9] `card_ref` 真渲染所需的缓存类型（纯逻辑层，零 import 可单测）。
 import type { CardRefMap, CardRefEventLike } from "../../lib/card-ref";
+// ★ [T-452-pc] 「按需拉思考明细」的请求闸口：只有服务端真 id 才发那个请求。
+import { canFetchMessagePhases } from "../../lib/phases-request";
 
 export interface ChatMessageModel {
   id: string;
@@ -630,8 +632,14 @@ export function MessageList({
         toolCallCount={m.toolCallCount}
         thinkingCount={m.thinkingCount}
         // ★ [T-175] 展开时按需拉明细（首屏不下载思考正文）。
+        // ★ [T-452-pc] 只有**服务端真 id**才挂这个回调：本地行（`local-assistant-…`）
+        //   还没落库 ⇒ 拿它去请求 ⇒ 服务端 BigInt(:id) 抛 SyntaxError ⇒ 500
+        //   （2026-12-23 真机事故）。⇒ 闸口见 lib/phases-request.ts（口径只有一处）。
+        //   ⚠️ 本地行的思考正文本来就在本地（流式期已累积）⇒ 不挂回调不丢东西。
         onExpandPhases={
-          onExpandPhases && m.serverId ? () => onExpandPhases(m.serverId!) : null
+          onExpandPhases && m.serverId && canFetchMessagePhases(m.serverId)
+            ? () => onExpandPhases(m.serverId!)
+            : null
         }
         phasesLoading={
           !!(phasesLoadingIds && m.serverId && phasesLoadingIds.has(m.serverId))
