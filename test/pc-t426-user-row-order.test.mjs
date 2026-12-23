@@ -205,14 +205,23 @@ test("B5 handleUserRowCreated 写缓存走 upsertHistoryRow（带 turnKey + clie
   assert.match(body, /turnKey:\s*evTurnKey/);
   assert.match(body, /clientMsgId:\s*cid/);
   // 拉不到服务端行时也要用乐观行兜底写进缓存（不许静默丢）
-  assert.match(body, /fetched\s*\?\?/);
+  // ★ [T-451-pc · L1] 原来的 `fetched ?? (… ? … : …)` 嵌套三元已拆成 if/else
+  //   （规则禁止嵌套三元）⇒ 判据改成「兜底分支还在」。
+  assert.match(
+    body,
+    /if \(!row && pending && mine\) \{/,
+    "★ 拉不到服务端行时也要用乐观行兜底写进缓存（不许静默丢）",
+  );
 });
 
 test("B6 done 分支转正走 promoteTurnToHistory（user 行取 ref 里的 pendingUserMsg）", () => {
   const doneAt = code.indexOf("if (isTerminalDone(chunk)) {");
   assert.ok(doneAt > 0);
-  const tail = code.slice(doneAt, doneAt + 6000);
-  assert.match(tail, /const pendingUser = pendingUserMsgRef\.current;/);
+  // 窗口覆盖整个终态分支（T-451 之后分支里多了「本轮轮次归属」判定 ⇒ 窗口调大）。
+  const tail = code.slice(doneAt, doneAt + 9000);
+  // ★ [T-451-pc] 判据从「无条件取 pendingUser」收窄为「**本端发起的轮**才取」
+  //   （别端 / 服务端起的轮拿本端**上一条**乐观行当本轮 user 行 ⇒ 顺序错乱）。
+  assert.match(tail, /const pendingUser = (ownTurn \? )?pendingUserMsgRef\.current/);
   assert.match(tail, /promoteTurnToHistory\(\s*list\s*,\s*\{/);
   assert.match(tail, /userRow:\s*localUserRow/);
   assert.match(tail, /assistantRow:\s*localHistoryRow/);

@@ -65,8 +65,14 @@ const hintCode = repoCode(HINT);
 const shellCode = repoCode(SHELL);
 const shellComponent = extractFunction(shellCode, "AppShell", SHELL) ?? "";
 const shellListPanel = extractFunction(shellCode, "ChatListPanel", SHELL) ?? "";
+// ★ [T-452-pc] 「当前会话 id」的解析在**组件外**的纯函数里
+//   （2026-12-08 刻意抽出去：留在组件体内 ⇒ 「agent 开了浏览器 tab」那个 effect
+//    挂载时捕获的作用域引用不到后面才定义的 currentChatId ⇒ 运行期 ReferenceError）。
+//   ⇒ decode 的断言要落在**这个 helper**上，而不是组件体内。
+const shellChatIdReader = extractFunction(shellCode, "readChatIdFromPathname", SHELL) ?? "";
 assert.ok(shellComponent, "抠不出 AppShell 组件");
 assert.ok(shellListPanel, "抠不出 ChatListPanel 组件");
+assert.ok(shellChatIdReader, "抠不出 readChatIdFromPathname（当前会话 id 的解析函数）");
 // 提示那条路 = 提示模块 + AppShell 组件本体 + 会话列表面板（红点那行在这）。
 const hintPath = [hintCode, shellComponent, shellListPanel].join("\n");
 
@@ -273,9 +279,23 @@ test("GC-P30-H4d 同一条信号被重发（通知流重连）⇒ 不重复弹",
     /hintedSignalKeysRef\.current\.has\(signalKey\)/.test(shellComponent),
     "★ 同一条信号（sessionId|inboxId）重发 ⇒ 不许重复弹 Toast",
   );
+  // ★ [T-452-pc] 订正：decode **不在组件体内**（2026-12-08 刻意抽成组件外的纯函数
+  //   `readChatIdFromPathname` ⇒ 留在组件体内会让「agent 开了浏览器 tab」那个 effect
+  //   引用不到后面才定义的 currentChatId ⇒ 运行期 ReferenceError）。
+  //   ⇒ 原断言「decode 必须在 AppShell 组件体内」是**位置**上的陈旧要求，
+  //   行为要求没变：**当前会话 id 必须是 decode 过的**，且这条 id 得喂到
+  //   「当前正看着的会话」那个判据上（viewingChatIdRef）。
   assert.ok(
-    /decodeURIComponent\(raw\)/.test(shellComponent),
+    /decodeURIComponent\(raw\)/.test(shellChatIdReader),
     "★ 当前会话 id 必须 decode（URL 里是编码过的 ⇒ 不 decode 会误判「不是当前会话」）",
+  );
+  assert.ok(
+    /readChatIdFromPathname\(location\.pathname\)/.test(shellComponent),
+    "★ AppShell 必须用 readChatIdFromPathname 派生当前会话 id（decode 在那个 helper 里）",
+  );
+  assert.ok(
+    /viewingChatIdRef\.current = currentChatId/.test(shellComponent),
+    "★ 当前会话 id（已 decode）必须喂给 viewingChatIdRef —— 提示判据用它判「是不是当前会话」",
   );
 });
 

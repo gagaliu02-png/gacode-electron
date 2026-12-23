@@ -143,7 +143,18 @@ import { orderByTurnSegmentForPC as orderByTurnSegment } from "../lib/turn-segme
 import { parseTurnSegment } from "../lib/sse/merge-history";
 // ★ [PC-20261207-19] **迟到帧闸**（对齐安卓 `decideLateFrame` / T-036）：
 //   已收尾的行不许再被迟到内容帧写正文，但终态帧的收尾照常执行。
-import { decideLateFrame } from "../lib/sse/late-frame";
+//   （判据在 `lib/sse/late-frame.ts`；★ [T-451-pc] 新轮首帧的例外在 `lib/foreign-turn.ts`。）
+// ★ [T-451-pc] **「别的端发起的轮」的两个判据**（纯函数 · 可离线单测）：
+//   · `shouldResetSubscribedTurn` —— 常驻订阅切轮时要不要复位 per-turn 渲染态；
+//   · `decideSubscribedFrameWrite` —— 新轮第一帧不许被「迟到帧闸」整帧吞掉。
+import {
+  decideSubscribedFrameWrite,
+  findTurnCid,
+  sameTurnIdentity,
+  setHasTurnIdentity,
+  shouldResetSubscribedTurn,
+  turnIdentityOf,
+} from "../lib/foreign-turn";
 // ★ [T-402] 「本轮有没有已产出内容」的判据（A 口径：点停止时没产出 ⇒ 不留空气泡）。
 //   判据住在 lib（纯函数、可离线单测）⇒ 这里只接线。
 import { shouldDropEmptyCancelledTurn } from "../lib/turn-output";
@@ -258,6 +269,8 @@ import { diffHistory } from "../lib/history-diff";
 //   原来流式行用 `streaming-<时间戳>-<随机>` ⇒ 终态换服务端行时 key 变化
 //   ⇒ React 卸载重建 ⇒ Markdown 缓存失效 ⇒ 整块重新排版。
 import { stableLocalRowId, assistantAnchorAfter, isLocalRowId } from "../lib/row-identity";
+// ★ [T-452-pc] 「按需拉思考明细」的请求闸口（纯函数）：只有服务端真 id 才发那个请求。
+import { canFetchMessagePhases } from "../lib/phases-request";
 // ★ [PC-20261207-08 · P0] **同 id 只留一条** —— 列表身份的最后一道闸（对齐安卓
 //   `MessageMerger.dedupeByIdKeepingRicher`：那边不兜会崩，React 不兜是两条气泡）。
 import { dedupeByIdKeepingRicher } from "../lib/dedupe-by-id";
@@ -957,7 +970,13 @@ export function ChatDetail() {
    * · 失败**静默**（不弹错）—— 明细拉不到不影响聊天（跟队列条同款降级）。
    */
   const loadPhasesFor = useCallback(async (messageId: string) => {
-    if (!messageId) return;
+    // ★ [T-452-pc] **请求闸口**：只有**服务端真 id**才发这个请求。
+    //   本地行（`local-assistant-…`）还没落库 ⇒ 拿它去请求 ⇒ 服务端把 :id 当
+    //   BigInt 解析 ⇒ `SyntaxError: Cannot convert … to a BigInt` ⇒ 500
+    //   （2026-12-23 真机事故：diag.log 三条 `[T-175] 拉思考明细失败`）。
+    //   ⇒ 这里**静默**返回：不发请求、不重试、不弹错（明细拉不到不影响聊天）。
+    //   ⚠️ 闸口在缓存读**之前** ⇒ 不合法的 id 既不进缓存也不进 loading 集合。
+    if (!canFetchMessagePhases(messageId)) return;
     if (phasesDetailCache[messageId]) return;                 // 已拉过
     if (phasesLoadingIds.has(messageId)) return;              // 正在拉
     setPhasesLoadingIds((prev) => {
@@ -1623,6 +1642,16 @@ export function ChatDetail() {
   );
   // 计时 state 的 ref 镜像（onChunk 闭包里拿到的是旧 state ⇒ 必须走 ref）。
   const streamingTimingRef = useRef<TurnTiming | null>(null);
+  /**
+   * ★ [T-451-pc] **「常驻订阅刚切到一轮新轮」的一次性标记**。
+   *
+   *   切轮（`beginSubscribedTurn()`）与该帧的处理在**同一个 tick** ⇒ React state
+   *   还没 flush ⇒ `handleStreamChunk` 闭包里的 `isStreaming` / `streamingTiming`
+   *   仍是**上一轮**的值（上一轮收尾后 `finishedAt != null` 且没有流式行）
+   *   ⇒ 迟到帧闸会把**新轮的第一帧正文整帧吞掉** ⇒ 新回复缺开头。
+   *   ⇒ 切轮那一帧同步置 true ⇒ 该帧不做迟到帧判（下一帧自动恢复原口径）。
+   */
+  const subscribedTurnFreshRef = useRef(false);
   // C4-08: 通知标题 = 会话标题 (取不到 → 「新对话」), 同样走 ref.
   const chatTitleRef = useRef<string>("新对话");
   useEffect(() => {
@@ -1659,6 +1688,25 @@ export function ChatDetail() {
   //     ⇒ 渲染层 `withPendingUser` 把乐观行拼在末尾（assistant 之后）⇒ 气泡倒挂。
   //   ⇒ handler 只读 ref（永远是最新值）；ref 在每处 setter 同步写（含切会话 reset）。
   const pendingUserMsgRef = useRef<typeof pendingUserMsg>(null);
+  /**
+   * ★ [T-451-pc] **「这一轮的 user 行是哪个 cid」**（turnKey → clientMsgId）。
+   *
+   * 终态转正 assistant 行时用它定位「插在哪条 user 行后面」：
+   *   · 本端自己的轮 ⇒ 用 `pendingUserMsgRef`（本端乐观行）；
+   *   · **别的端发起的轮** ⇒ 本端没有乐观行 ⇒ 只能靠 `user_row_created` 事件记下的这一对。
+   * ⚠️ 原来终态一律拿 `pendingUserMsgRef.current`（可能是**上一条**本端消息）⇒
+   *   新回复被插到旧 user 行后面 ⇒ 顺序错乱（真机 2026-12-23）。
+   * 只存内存；切会话清空（见 reset effect）。
+   */
+  const turnUserCidRef = useRef<Map<string, string>>(new Map());
+  /**
+   * ★ [T-451-pc] **「本端当前这条乐观行属于哪一轮」**（turnKey）。
+   *
+   * 终态转正时要判「这一轮是不是本端发起的」⇒ 除了 `ownTurnKeysRef`（本端建过的轮），
+   * 还要认「这条乐观行就是这一轮发的」⇒ 老服务端建轮应答不带 turnKey、帧里带时也能认。
+   * 只存内存；切会话清空（见 reset effect）。
+   */
+  const pendingUserTurnKeyRef = useRef<string | null>(null);
   // ★ [T-114 · 2026-11-23] **乐观行的「已认亲」标记**（一次性）。
   //
   //   ## 病根（生产实证 · PC 端 diag.log 2026-11-23 00:51）
@@ -1932,6 +1980,12 @@ export function ChatDetail() {
     setPendingUserMsg(null);
     // ★ [T-426-pc] ref 镜像同步置 null（切会话后旧会话的乐观行不许再被 handler 认领）。
     pendingUserMsgRef.current = null;
+    // ★ [T-451-pc] 「轮次 → user 行 cid」映射也只属于当前会话。
+    turnUserCidRef.current.clear();
+    // ★ [T-451-pc] 「这条乐观行属于哪一轮」也只属于当前会话。
+    pendingUserTurnKeyRef.current = null;
+    // ★ [T-451-pc] 「刚切到新轮」的一次性标记也复位（跨会话不许继承）。
+    subscribedTurnFreshRef.current = false;
     // ★ [T-114 · 2026-11-23] **冻结标记也要复位**（跨会话残留）。
     //
     //   ## 病根（生产实证 · PC 端 diag.log 2026-11-23 00:51）
@@ -2615,6 +2669,15 @@ export function ChatDetail() {
     setStreamingPhases([]);
     // ★ [订正 28 · L-28r] 事件累加器的 ref 镜像也跟着清（切气泡时要搬它）。
     streamingEventsRef.current = [];
+    // ★ [T-451-pc] **正文 / 阶段的 ref 镜像也必须归零**（原来只清 state）。
+    //   病根：下一轮若不是本端 `startStream` 起的（服务端起轮 / 安卓发起 / 帧不带 turnKey
+    //   ⇒ 不触发 claim.switched），`streamingContentRef` 仍是上一轮的正文 ⇒ 新正文
+    //   `+=` 在旧正文后面 / reasoning 帧一 flush 就把旧正文写回屏幕
+    //   ⇒ 「新回复接着上一条回复显示」（真机 2026-12-23 报障）。
+    //   ⚠️ 冻结行已在 `freezeLocalRow()` 里把正文 / 阶段快照走（终态路径先冻后清）⇒ 不丢内容；
+    //     终态分支的 `frozenLen` 改读冻结行快照（不再依赖这里清空后的 ref）。
+    streamingContentRef.current = "";
+    streamingPhasesRef.current = [];
     // ★ [T-405-pc] 交错段跟着流式行一起撤（终态后走历史 / 冻结行的折叠形态）。
     streamingSegmentsRef.current = EMPTY_SEGMENT_STATE;
     streamingSegmentsPending.current = false;
@@ -2905,6 +2968,10 @@ export function ChatDetail() {
     streamingContentRef.current = "";
     streamingEventsRef.current = [];
     streamingPhasesRef.current = [];
+    // ★ [T-451-pc] 常驻订阅切轮（别的端发起的新一轮）也走这里复位累加器 ⇒
+    //   上一轮的正文 / 阶段 ref 不漏给下一轮（否则 reasoning/tool 帧一 flush，
+    //   旧正文就被重新写回屏幕，新回复接在上一条后面）。
+    //   冻结行在 `freezeLocalRow()` 里已把正文 / 阶段快照走（终态先冻后清）⇒ 不丢内容。
     // ★ [T-405-pc] 交错段跟着流式累积一起归零（切气泡 / 补充边界 ⇒ 续答进新气泡）。
     streamingSegmentsRef.current = EMPTY_SEGMENT_STATE;
     streamingSegmentsPending.current = false;
@@ -2917,6 +2984,47 @@ export function ChatDetail() {
     setStreamingEvents([]);
     setStreamingPhases([]);
   }, []);
+
+  /**
+   * ★ [T-451-pc · 2026-12-23] **常驻订阅里「切轮」= 新的一轮开始** ⇒ 复位 per-turn 渲染态。
+   *
+   * ## 病根（真机 2026-12-23：服务端起轮 / 安卓发起轮次，PC 停在会话页显示错乱）
+   *
+   *   PC 自己的轮在 `startStream` 里做过完整复位（流式行 id / 计时 / 累加器）。
+   *   而**别的端发起的轮**只走常驻订阅 `onChunk` ⇒ 那里原来**只换 turnKey**
+   *   （注释明写「不在这里清本机的行」）⇒ 上一轮的
+   *     · `streamingContentRef` / `streamingPhasesRef` / `streamingEventsRef`（正文 / 阶段 / 事件累加器）
+   *     · `streamingTiming.finishedAt`（迟到帧闸据此把新轮正文整帧丢掉）
+   *     · `localRowIdRef` / `turnAnchorRef`（新轮复用上一轮的行 id）
+   *   全都漏给下一轮。
+   *
+   * ## 口径（对齐安卓 `SsePipeline.bindPersistentTurn`：切轮时 per-turn 状态全复位）
+   *
+   *   ① 累加器归零（`resetStreamingAccumulation`）；
+   *   ② 流式行身份 / 计时归零 ⇒ 下一帧 `ensureRow()` 造**新**行、起新表；
+   *   ③ 迟到帧闸不再误伤新轮（`finishedAt` 归 null）。
+   *
+   * ⛔ **只给「不是本端发起的轮」用**（判据在 `lib/foreign-turn.ts` 的
+   *   `shouldResetSubscribedTurn` ⇒ 只认「本端发起过的轮次身份」），
+   *   本端自己的轮仍由 `startStream` 复位 ⇒ 行为逐字不变。
+   */
+  const beginSubscribedTurn = useCallback(() => {
+    resetStreamingAccumulation();
+    localRowIdRef.current = null;
+    setStreamingAssistantId(null);
+    streamingTimingRef.current = null;
+    setStreamingTiming({ startedAt: Date.now(), finishedAt: null, elapsedMs: null });
+    streamingTurnMetaRef.current = EMPTY_STREAMING_TURN_META;
+    setStreamingTurnMeta(EMPTY_STREAMING_TURN_META);
+    setStreamingStalled(false);
+    streamingStalledRef.current = false;
+    // 行 id 锚点归零（⛔ 这里**不**写死新锚点）—— 下一帧 `ensureRow()` 里
+    // `turnAnchorRef == null` 时会当场取一次 ⇒ 新轮的行 id 与上一轮不同
+    // （原来 `turnAnchorRef` 只在 `startStream` 赋值、从不清 ⇒ 跨轮复用同一个行 id）。
+    turnAnchorRef.current = null;
+  }, [resetStreamingAccumulation]);
+  const beginSubscribedTurnRef = useRef<(() => void) | null>(null);
+  beginSubscribedTurnRef.current = beginSubscribedTurn;
 
   /**
    * ★ [订正 28 · L-28r] 收到「补充边界」帧 ⇒ 把这一轮切开。
@@ -3031,6 +3139,11 @@ export function ChatDetail() {
       attachments: PendingAttachment[] | null,
     ) => {
       if (!chatId) return;
+      // ★ [T-451-pc] 同步消费「常驻订阅刚切到一轮新轮」标记（**只对本帧有效**）——
+      //   切轮与本帧处理在同一个 tick ⇒ React state 还没 flush ⇒ 闭包里的
+      //   `isStreaming` / `streamingTiming` 还是上一轮的 ⇒ 迟到帧闸会整帧吞掉新轮正文。
+      const freshTurn = subscribedTurnFreshRef.current;
+      subscribedTurnFreshRef.current = false;
       // ★ [T-447] 任何一帧到达 ⇒ 这一轮不再「等首帧」⇒ 取消超时看门狗。
       firstFrameSeenRef.current = true;
       cancelFirstFrameWatchdog();
@@ -3120,8 +3233,18 @@ export function ChatDetail() {
         //   ⚠️ 只挡**正文**，不挡收尾 —— 终态帧该执行的收尾照样执行（见下面的终态分支）。
         //     安卓踩过这个坑：连收尾一起挡 ⇒ 服务端立刻取消的那一轮**永远等不到终态**
         //     ⇒ `finishedAt` 永远 NULL ⇒ 空气泡 + 停止键常亮（真机 session 1035）。
-        const late = decideLateFrame(
-          { streaming: isStreaming, finishedAt: streamingTiming?.finishedAt ?? null },
+        //
+        //   ★ [T-451-pc] **刚切到一轮新轮的那一帧**不算迟到帧（`freshTurn`）：常驻订阅里
+        //     `beginSubscribedTurn()` 与本帧处理在**同一个 tick** ⇒ 闭包里的
+        //     `isStreaming` / `streamingTiming` 还是**上一轮**的 state（上一轮收尾后
+        //     `finishedAt != null` 且没有流式行）⇒ 这一帧的正文会被整帧吞掉
+        //     ⇒ 新回复缺开头。
+        const late = decideSubscribedFrameWrite(
+          {
+            freshTurn,
+            streaming: isStreaming,
+            finishedAt: streamingTiming?.finishedAt ?? null,
+          },
           // 终态帧的判据与下面收尾分支同口径（done+messageId / cancelled / error / terminalReason）。
           isTerminalDone(chunk) || isCancelFrame(chunk) || !!chunk.error || !!chunk.terminalReason,
         );
@@ -3356,43 +3479,69 @@ export function ChatDetail() {
         //   服务端随后刷新回来时按 `mergeKeyOf`（turnKey / cid / supp）认亲、逐条 patch。
         {
           const frozen = frozenAssistantRowRef.current;
-          const pendingUser = pendingUserMsgRef.current;
-          if (frozen) {
-            const localHistoryRow: ChatMessage = {
-              id: frozen.id,
-              role: "assistant",
-              content: frozen.content,
-              createdAt: new Date(frozen.finishedAt || Date.now()).toISOString(),
-              turnKey: frozen.turnKey,
-              richEvents: frozen.richEvents,
-              phases: frozen.phases,
-              // ★ [T-423-pc] 本地段随冻结行一起转正（已在 freezeLocalRow 中随段内容
-              //   一起快照，不再受 clearLocalRow 清 ref 的影响）⇒ 流结束走交错视图时
-              //   不会因 history 缓存里没段而「啪」地掉回折叠形态（T-416 无刷新配套）。
-              segments: frozen.segments?.length ? frozen.segments : undefined,
-              terminalReason: frozen.terminalReason,
-              emptyReply: frozen.emptyReply,
-              stalled: frozen.stalled,
-              thinkingCount: frozen.thinkingCount,
-              toolCallCount: frozen.toolCallCount,
-            };
-            // ★ [T-426-pc] 本轮 user 行也一起转正（若缓存里还没有）——
-            //   旧实现只写 assistant 行 ⇒ user 行只剩渲染层 `withPendingUser` 拼在末尾
-            //   ⇒ 气泡倒挂 [assistant, user]。⇒ 走纯函数 `promoteTurnToHistory`：
-            //   user 行写在本轮 assistant 行**前面**；已有同身份行则不重复。
-            //   ⚠️ 没有 pendingUserMsg（服务端起轮 ⇒ 服务端自己写了 user 行）⇒ 只写 assistant。
-            const localUserRow: ChatMessage | null = pendingUser
+          // ★ [T-451-pc] **只认「这一轮冻出来的那一行」** —— 本轮零产出时 `freezeLocalRow`
+          //   直接 return，`frozenAssistantRowRef` 里留的是**上一轮**的冻结行；
+          //   拿它转正会把上一轮的正文再写一遍 / 把它挪到别的轮次后面。
+          const frozeThisTurn =
+            !!frozen && (frozen.turnKey ?? null) === (frozenTk ?? null);
+          // ★ [T-451-pc] **本端乐观行只属于本端自己发起的轮** ——
+          //   `pendingUserMsgRef` 跨轮存活（上一条本端消息一直留着），原来终态不分
+          //   发起方一律拿它当「本轮 user 行」⇒ 别端 / 服务端起的轮把 assistant 插到
+          //   **旧 user 行**后面（顺序错乱）并把旧乐观行再标一次已认亲。
+          //   判据：本端建过的轮（`ownTurnKeysRef`）或「这条乐观行就是这一轮发的」
+          //   （`pendingUserTurnKeyRef`）；老服务端帧不带 turnKey ⇒ 保持老行为。
+          //   ★ [T-451-pc · M1] **按基键比较** —— 本轮被补充切段后 `frozenTk` 带 `#N`
+          //   （`applySupplementBoundary` 改的），而集合里存的是**基键** ⇒ 全等比较恒 false
+          //   ⇒ 本端轮被误判成别端轮 ⇒ 乐观 user 行不转正（倒挂回归）。
+          const ownTurn =
+            !frozenTk ||
+            setHasTurnIdentity(ownTurnKeysRef.current, frozenTk) ||
+            sameTurnIdentity(pendingUserTurnKeyRef.current, frozenTk);
+          const pendingUser = ownTurn ? pendingUserMsgRef.current : null;
+          // 别端发起的轮：本轮 user 行由 `user_row_created` 记在 `turnUserCidRef`。
+          //   ★ [T-451-pc · M1] 同样按**基键**查（段锚点 `tk#N` ⇒ 查基键 `tk`）。
+          const turnUserCid = findTurnCid(turnUserCidRef.current, frozenTk);
+          // ★ [T-426-pc] 本轮 user 行也一起转正（若缓存里还没有）——
+          //   旧实现只写 assistant 行 ⇒ user 行只剩渲染层 `withPendingUser` 拼在末尾
+          //   ⇒ 气泡倒挂 [assistant, user]。⇒ 走纯函数 `promoteTurnToHistory`：
+          //   user 行写在本轮 assistant 行**前面**；已有同身份行则不重复。
+          //   ⚠️ 没有 pendingUserMsg（服务端起轮 ⇒ 服务端自己写了 user 行）⇒ 只写 assistant。
+          //   ★ [T-451-pc] 别端发起的轮没有本端乐观行 ⇒ 传 `turnUserCid`
+          //     （`user_row_created` 记下的本轮 cid）让 assistant 排在**本轮** user 行后面。
+          const localUserRow: ChatMessage | null = pendingUser
+            ? {
+                id: pendingUser.id,
+                role: "user",
+                content: pendingUser.content,
+                createdAt: pendingUser.createdAt,
+                clientMsgId: pendingUser.clientMsgId ?? null,
+                imageUrls: pendingUser.imageUrls,
+                attachedFileIds: pendingUser.attachedFileIds,
+                attachedFileNames: pendingUser.attachedFileNames,
+              }
+            : null;
+          const localHistoryRow: ChatMessage | null =
+            frozen && frozeThisTurn
               ? {
-                  id: pendingUser.id,
-                  role: "user",
-                  content: pendingUser.content,
-                  createdAt: pendingUser.createdAt,
-                  clientMsgId: pendingUser.clientMsgId ?? null,
-                  imageUrls: pendingUser.imageUrls,
-                  attachedFileIds: pendingUser.attachedFileIds,
-                  attachedFileNames: pendingUser.attachedFileNames,
+                  id: frozen.id,
+                  role: "assistant",
+                  content: frozen.content,
+                  createdAt: new Date(frozen.finishedAt || Date.now()).toISOString(),
+                  turnKey: frozen.turnKey,
+                  richEvents: frozen.richEvents,
+                  phases: frozen.phases,
+                  // ★ [T-423-pc] 本地段随冻结行一起转正（已在 freezeLocalRow 中随段内容
+                  //   一起快照，不再受 clearLocalRow 清 ref 的影响）⇒ 流结束走交错视图时
+                  //   不会因 history 缓存里没段而「啪」地掉回折叠形态（T-416 无刷新配套）。
+                  segments: frozen.segments?.length ? frozen.segments : undefined,
+                  terminalReason: frozen.terminalReason,
+                  emptyReply: frozen.emptyReply,
+                  stalled: frozen.stalled,
+                  thinkingCount: frozen.thinkingCount,
+                  toolCallCount: frozen.toolCallCount,
                 }
               : null;
+          if (localHistoryRow) {
             queryClient.setQueryData<{ messages: ChatMessage[] }>(
               ["history", chatId],
               (old) => {
@@ -3400,21 +3549,48 @@ export function ChatDetail() {
                 const next = promoteTurnToHistory(list, {
                   userRow: localUserRow,
                   assistantRow: localHistoryRow,
+                  clientMsgId: turnUserCid,
                 });
                 if (next === list) return old;
                 return { ...(old ?? {}), messages: next };
               },
             );
-            // 本地乐观行退休（缓存里已有同身份 user 行 ⇒ 不再拼乐观行）。
-            if (pendingUser) setPendingUserAdopted(true);
+          } else if (localUserRow) {
+            // ★ [T-451-pc] **本轮没有冻结行**（被补充切开 ⇒ 尾段进了 `cutRows`；
+            //   或本轮零产出）⇒ 只把本端乐观 user 行按身份 upsert 进缓存。
+            //   位置：追加末尾 ⇒ 渲染层里它排在 `cutRows`（本轮的 A1 / 补充 / A2）**之前**
+            //   ⇒ 顺序 = [user, A1, 补充, A2]（老口径把它插到**上一轮** assistant 前面 ⇒ 更糟）。
+            queryClient.setQueryData<{ messages: ChatMessage[] }>(
+              ["history", chatId],
+              (old) => {
+                const list = old?.messages ?? [];
+                // 服务端那一行已经到了（`user_row_created` 写过）⇒ 不动（保服务端 id）。
+                const key = mergeKeyOf(localUserRow);
+                if (key && list.some((m) => mergeKeyOf(m) === key)) return old;
+                const next = upsertHistoryRow(list, localUserRow, {
+                  turnKey: frozenTk,
+                  clientMsgId: localUserRow.clientMsgId ?? null,
+                });
+                if (next === list) return old;
+                return { ...(old ?? {}), messages: next };
+              },
+            );
           }
+          // 本地乐观行退休（缓存里已有同身份 user 行 ⇒ 不再拼乐观行）。
+          if (pendingUser) setPendingUserAdopted(true);
         }
         // ★ [T-138 · B → T-416-pc] 递增重试改为**只撤冻结行的本地状态推进**：
         //   不再 invalidate history，也不从 query cache 查服务端正文。
         //   冻结行已是本地历史真值；服务端数据仅在异常/取消路径刷新时按身份 diff 合并。
         {
           const delays = [3000, 6000, 12000];
-          const frozenLen = streamingContentRef.current.length;
+          // ★ [T-451-pc] `clearLocalRow()` 现在会把 `streamingContentRef` 归零
+          //   ⇒ 冻结长度改读**本轮冻结行快照**（同一轮、同一份正文），不依赖已清空的 ref。
+          const frozenNow = frozenAssistantRowRef.current;
+          const frozenLen =
+            frozenNow && (frozenNow.turnKey ?? null) === (frozenTk ?? null)
+              ? frozenNow.content.trim().length
+              : 0;
           terminalRefreshTimersRef.current.forEach((t) => window.clearTimeout(t));
           terminalRefreshTimersRef.current = delays.map((ms) =>
             window.setTimeout(() => {
@@ -3804,6 +3980,8 @@ export function ChatDetail() {
           //   ⚠️ **只存内存**（`ownTurnKeysRef`）—— 不落持久化。
           if (sent?.turnKey) {
             ownTurnKeysRef.current.add(sent.turnKey);
+            // ★ [T-451-pc] 这条乐观行属于**这一轮** ⇒ 终态转正时认得出「本端轮」。
+            pendingUserTurnKeyRef.current = sent.turnKey;
             // ★ [T-387] 这就是**本轮的权威身份**（比常驻流第一帧更早）⇒ 立刻存进
             //   streamingTurnKeyRef，供「停止」按钮按 key 精确停这一轮；
             //   常驻流首帧的 claimPersistentFrame 认领到的是同一个值 ⇒ 幂等。
@@ -4010,7 +4188,11 @@ export function ChatDetail() {
                 //   「这一轮是用户提问轮还是服务端起的后台回报轮」
                 //   （判据见 `lib/sse/turn-identity.ts` 的 `resolveTurnOrigin`）。
                 //   ⚠️ **只存内存**（`ownTurnKeysRef`）—— 不落持久化。
-                if (tk) ownTurnKeysRef.current.add(tk);
+                if (tk) {
+                  ownTurnKeysRef.current.add(tk);
+                  // ★ [T-451-pc] 这条乐观行属于**这一轮**（老路径同款）。
+                  pendingUserTurnKeyRef.current = tk;
+                }
                 if (streamingTurnKeyRef.current) return;
                 streamingTurnKeyRef.current = tk;
                 setStreamingTurnKey(tk);
@@ -4292,11 +4474,39 @@ export function ChatDetail() {
           persistentTurnRef.current = claim.state;
           // ★ **切轮 ⇒ 本机那一行的身份要换**（否则归并层拿**上一轮**的 turnKey
           //   去配服务端那一行 ⇒ 配不上 ⇒ 两个一模一样的气泡）。
-          //   ⚠️ **不**在这里清本机的行（那会把用户刚发的那一行也撤掉）——
-          //   行由终态帧路径（`isTerminalDone`）自己收口。
+          //   ⚠️ **不**在这里撤本机的乐观 user 行（`pendingUserMsg`）—— 它会由
+          //   `user_row_created` / 终态帧路径认亲退休；但**非本端发起的轮**必须复位
+          //   「上一轮 assistant 流式行」的 per-turn 态，否则正文 / 阶段 / 计时漏给下一轮。
           if (claim.state.turnKey) {
+            // ★ [T-451-pc] 复位前先看「上一轮是不是**本端还在跑**的轮」——
+            //   断线重连 / T-447 重建订阅时服务端会按游标回放，**旧轮**的帧可能先到
+            //   ⇒ 切到旧 turnKey ⇒ 不许把本端在飞的那一行清掉（已渲染的正文回放补不回来）。
+            const prevTurnKey = streamingTurnKeyRef.current;
+            // ★ [T-451-pc · M2] **按基键比较** —— 本端轮被补充切段后 `prevTurnKey`
+            //   带 `#N`，而 `ownTurnKeysRef` 里是**基键** ⇒ 全等比较恒 false
+            //   ⇒ 回放旧轮帧时误判「本端不在飞」⇒ 复位 ⇒ 丢掉已渲染的在飞正文。
+            const ownInFlight =
+              !!localRowIdRef.current &&
+              setHasTurnIdentity(ownTurnKeysRef.current, prevTurnKey);
             streamingTurnKeyRef.current = claim.state.turnKey;
             setStreamingTurnKey(claim.state.turnKey);
+            // ★ [T-451-pc] 判据只用「本端发起过的轮次身份集合」——
+            //   `ownTurnSessionIdRef === chatId` 是**会话级**归属，从本轮 startStream
+            //   一直保留到老路径 finally（常驻模式根本不进 finally）⇒ 会把服务端起轮 /
+            //   安卓发起轮误判成「本端轮」⇒ 不复位 ⇒ 倒挂照旧。
+            //   只有 `ownTurnKeysRef` 里的 turnKey 才是本端真正建过的轮。
+            //   （判据在 `lib/foreign-turn.ts` 的 `shouldResetSubscribedTurn` ⇒ 可离线单测。）
+            if (
+              shouldResetSubscribedTurn({
+                turnKey: claim.state.turnKey,
+                ownTurnKeys: ownTurnKeysRef.current,
+                ownTurnInFlight: ownInFlight,
+              })
+            ) {
+              // ★ [T-451-pc] 同一 tick 内 state 还没 flush ⇒ 标记这一帧「不是迟到帧」。
+              subscribedTurnFreshRef.current = true;
+              beginSubscribedTurnRef.current?.();
+            }
           }
           // 服务端起的一轮（后台作业回报 / agent 消息 / 定时任务）⇒ 服务端**自己写了**
           //   一条 user 行（系统注记）⇒ 刷一次历史让那行立刻出现。
@@ -5092,6 +5302,10 @@ export function ChatDetail() {
    *        直接作为 base 里的真值出现 ⇒ 不需要「整表重拉 + 等落库」的窗口；
    *     ③ 拉不到（网络抖 / 老服务端没这接口）⇒ 静默：下面的 history 认亲兜底照常生效。
    *
+   *   ★ [T-451-pc] **别的端发起的 user 行（带 clientMsgId）也走同一条路** ——
+   *     原来 `!mine` 直接 return ⇒ 安卓发起的轮次在 PC 上看不到那条 user 消息。
+   *     没 clientMsgId 的行（服务端写的系统注记）仍交给 history，行为逐字不变。
+   *
    *   ⚠️ **老服务端不发这个事件** ⇒ 这个回调根本不会触发 ⇒ 老路径逐字不变。
    */
   const handleUserRowCreated = useCallback(
@@ -5104,35 +5318,61 @@ export function ChatDetail() {
       //   pendingUserMsg=null）⇒ 读 state 会让 `mine` 恒 false ⇒ 事件被静默丢掉。
       //   ref 在每处 setter 同步写 ⇒ 永远是最新值。
       const pending = pendingUserMsgRef.current;
-      // 只有「就是我这条乐观行」才认（别的端发的 / 系统注记行 ⇒ 交给 history）。
+      // 只有「就是我这条乐观行」才认（本端那条要退休乐观行）。
       const mine =
         !!cid && !!pending?.clientMsgId && pending.clientMsgId === cid;
-      if (!mine) return;
-      // ① 本地行确认 ⇒ 退休（服务端行才是真值）。
-      setPendingUserAdopted(true);
+      // ★ [T-451-pc · 2026-12-23] **别的端（安卓 / web）发起的 user 行也必须上屏**。
+      //   病根：原来 `!mine` 直接 return ⇒ 安卓发起的轮次，PC 停在会话页时**看不到那条 user 消息**，
+      //   且常驻路径对「用户轮」不刷 history（帧不带 origin ⇒ T-089 口径）⇒ 只能等重进会话；
+      //   终态时又拿本端**上一条**乐观行去定位 ⇒ 新回复被插到旧 user 行后面（顺序错乱）。
+      //   口径：带 clientMsgId 的行 = 用户消息 ⇒ 按身份精准拉那一行 upsert 进缓存（与本端那条同一条路）；
+      //         没 clientMsgId 的行（服务端写的系统注记）⇒ 仍交给 history，行为逐字不变。
+      if (!mine && !cid) return;
+      // ① 本地行确认 ⇒ 退休（服务端行才是真值）。别人的行没有本地乐观行可退休。
+      if (mine) setPendingUserAdopted(true);
       // 本轮 turnKey（辅助定位 assistant 行，用于「user 插在 assistant 前」）。
+      // ⚠️ 别人的行只用**事件自带**的 turnKey —— 不回落 `streamingTurnKeyRef`
+      //   （它可能是上一轮 / 另一轮的身份，拿它定位会把行插到别的轮次前面）。
       const evTurnKey =
-        (ev?.turnKey ?? "").trim() || streamingTurnKeyRef.current || null;
+        (ev?.turnKey ?? "").trim() || (mine ? streamingTurnKeyRef.current : null) || null;
+      // ★ [T-451-pc] 记下「这一轮的 user 行是哪个 cid」⇒ 终态转正 assistant 时按它定位
+      //   （别端轮没有本端乐观行可当锚点）。
+      //   ★ [T-451-pc · M1] **按基键存** —— 事件里的 turnKey 可能是段锚点
+      //   （`tk#N`，服务端切段回写锚点时广播的）⇒ 存基键，终态用段锚点也能查到。
+      if (cid && evTurnKey) {
+        turnUserCidRef.current.set(turnIdentityOf(evTurnKey) ?? evTurnKey, cid);
+      }
       // ② 按身份精准拉那一行 ⇒ 真值立刻上屏（不等整表重拉）。
       void (async () => {
         try {
           const fetched = await getMessageByClientMsgId(chatId, cid);
-          // 拉不到（网络抖 / 老服务端没这接口）⇒ 用乐观行兜底构造一条本地 user 行，
+          // 拉不到（网络抖 / 老服务端没这接口）⇒ 用本端乐观行兜底构造一条本地 user 行，
           // 仍然按身份 upsert 进缓存（⛔ 不能静默丢 —— 丢了 user 行就不在缓存里 ⇒ 倒挂）。
-          const row: ChatMessage | null =
-            fetched ??
-            (pending
-              ? {
-                  id: serverId,
-                  role: "user",
-                  content: pending.content,
-                  createdAt: ev?.createdAt ?? pending.createdAt,
-                  clientMsgId: cid,
-                  imageUrls: pending.imageUrls,
-                  attachedFileIds: pending.attachedFileIds,
-                  attachedFileNames: pending.attachedFileNames,
-                }
-              : null);
+          let row: ChatMessage | null = fetched;
+          if (!row && pending && mine) {
+            // 本端那条：乐观行的正文 / 附件 / 落库时间。
+            row = {
+              id: serverId,
+              role: "user",
+              content: pending.content,
+              createdAt: ev?.createdAt ?? pending.createdAt,
+              clientMsgId: cid,
+              imageUrls: pending.imageUrls,
+              attachedFileIds: pending.attachedFileIds,
+              attachedFileNames: pending.attachedFileNames,
+            };
+          }
+          if (!row && ev?.content != null) {
+            // ★ [T-451-pc] 别人的行没有乐观行可兜底 ⇒ 用事件自带的正文 / 落库时间
+            //   （服务端 `emitUserRowCreated` 本来就带 content / createdAt）。
+            row = {
+              id: serverId,
+              role: "user",
+              content: ev.content,
+              createdAt: ev.createdAt ?? new Date().toISOString(),
+              clientMsgId: cid,
+            };
+          }
           if (!row) return;
           // ★ [T-426-pc] 把 user 行按身份**就地 upsert** 进 history 缓存：
           //   · 已有同 clientMsgId 行 ⇒ 原地替换（不重复）；
