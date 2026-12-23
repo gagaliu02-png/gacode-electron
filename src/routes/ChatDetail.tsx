@@ -149,7 +149,11 @@ import { parseTurnSegment } from "../lib/sse/merge-history";
 //   · `decideSubscribedFrameWrite` —— 新轮第一帧不许被「迟到帧闸」整帧吞掉。
 import {
   decideSubscribedFrameWrite,
+  findTurnCid,
+  sameTurnIdentity,
+  setHasTurnIdentity,
   shouldResetSubscribedTurn,
+  turnIdentityOf,
 } from "../lib/foreign-turn";
 // ★ [T-402] 「本轮有没有已产出内容」的判据（A 口径：点停止时没产出 ⇒ 不留空气泡）。
 //   判据住在 lib（纯函数、可离线单测）⇒ 这里只接线。
@@ -3006,8 +3010,9 @@ export function ChatDetail() {
     setStreamingTurnMeta(EMPTY_STREAMING_TURN_META);
     setStreamingStalled(false);
     streamingStalledRef.current = false;
-    // 新锚点（毫秒）⇒ 新行 id。本轮 `ensureRow()` 里 `turnAnchorRef == null` 时会取一次，
-    // ⛔ 这里不写死锚点：切轮与首帧之间的时间差不会把 id 提前定死。
+    // 行 id 锚点归零（⛔ 这里**不**写死新锚点）—— 下一帧 `ensureRow()` 里
+    // `turnAnchorRef == null` 时会当场取一次 ⇒ 新轮的行 id 与上一轮不同
+    // （原来 `turnAnchorRef` 只在 `startStream` 赋值、从不清 ⇒ 跨轮复用同一个行 id）。
     turnAnchorRef.current = null;
   }, [resetStreamingAccumulation]);
   const beginSubscribedTurnRef = useRef<(() => void) | null>(null);
@@ -3477,15 +3482,17 @@ export function ChatDetail() {
           //   **旧 user 行**后面（顺序错乱）并把旧乐观行再标一次已认亲。
           //   判据：本端建过的轮（`ownTurnKeysRef`）或「这条乐观行就是这一轮发的」
           //   （`pendingUserTurnKeyRef`）；老服务端帧不带 turnKey ⇒ 保持老行为。
+          //   ★ [T-451-pc · M1] **按基键比较** —— 本轮被补充切段后 `frozenTk` 带 `#N`
+          //   （`applySupplementBoundary` 改的），而集合里存的是**基键** ⇒ 全等比较恒 false
+          //   ⇒ 本端轮被误判成别端轮 ⇒ 乐观 user 行不转正（倒挂回归）。
           const ownTurn =
             !frozenTk ||
-            ownTurnKeysRef.current.has(frozenTk) ||
-            pendingUserTurnKeyRef.current === frozenTk;
+            setHasTurnIdentity(ownTurnKeysRef.current, frozenTk) ||
+            sameTurnIdentity(pendingUserTurnKeyRef.current, frozenTk);
           const pendingUser = ownTurn ? pendingUserMsgRef.current : null;
           // 别端发起的轮：本轮 user 行由 `user_row_created` 记在 `turnUserCidRef`。
-          const turnUserCid = frozenTk
-            ? turnUserCidRef.current.get(frozenTk) ?? null
-            : null;
+          //   ★ [T-451-pc · M1] 同样按**基键**查（段锚点 `tk#N` ⇒ 查基键 `tk`）。
+          const turnUserCid = findTurnCid(turnUserCidRef.current, frozenTk);
           // ★ [T-426-pc] 本轮 user 行也一起转正（若缓存里还没有）——
           //   旧实现只写 assistant 行 ⇒ user 行只剩渲染层 `withPendingUser` 拼在末尾
           //   ⇒ 气泡倒挂 [assistant, user]。⇒ 走纯函数 `promoteTurnToHistory`：
@@ -4467,10 +4474,12 @@ export function ChatDetail() {
             //   断线重连 / T-447 重建订阅时服务端会按游标回放，**旧轮**的帧可能先到
             //   ⇒ 切到旧 turnKey ⇒ 不许把本端在飞的那一行清掉（已渲染的正文回放补不回来）。
             const prevTurnKey = streamingTurnKeyRef.current;
+            // ★ [T-451-pc · M2] **按基键比较** —— 本端轮被补充切段后 `prevTurnKey`
+            //   带 `#N`，而 `ownTurnKeysRef` 里是**基键** ⇒ 全等比较恒 false
+            //   ⇒ 回放旧轮帧时误判「本端不在飞」⇒ 复位 ⇒ 丢掉已渲染的在飞正文。
             const ownInFlight =
               !!localRowIdRef.current &&
-              !!prevTurnKey &&
-              ownTurnKeysRef.current.has(prevTurnKey);
+              setHasTurnIdentity(ownTurnKeysRef.current, prevTurnKey);
             streamingTurnKeyRef.current = claim.state.turnKey;
             setStreamingTurnKey(claim.state.turnKey);
             // ★ [T-451-pc] 判据只用「本端发起过的轮次身份集合」——
@@ -5320,37 +5329,42 @@ export function ChatDetail() {
         (ev?.turnKey ?? "").trim() || (mine ? streamingTurnKeyRef.current : null) || null;
       // ★ [T-451-pc] 记下「这一轮的 user 行是哪个 cid」⇒ 终态转正 assistant 时按它定位
       //   （别端轮没有本端乐观行可当锚点）。
-      if (cid && evTurnKey) turnUserCidRef.current.set(evTurnKey, cid);
+      //   ★ [T-451-pc · M1] **按基键存** —— 事件里的 turnKey 可能是段锚点
+      //   （`tk#N`，服务端切段回写锚点时广播的）⇒ 存基键，终态用段锚点也能查到。
+      if (cid && evTurnKey) {
+        turnUserCidRef.current.set(turnIdentityOf(evTurnKey) ?? evTurnKey, cid);
+      }
       // ② 按身份精准拉那一行 ⇒ 真值立刻上屏（不等整表重拉）。
       void (async () => {
         try {
           const fetched = await getMessageByClientMsgId(chatId, cid);
-          // 拉不到（网络抖 / 老服务端没这接口）⇒ 用乐观行兜底构造一条本地 user 行，
+          // 拉不到（网络抖 / 老服务端没这接口）⇒ 用本端乐观行兜底构造一条本地 user 行，
           // 仍然按身份 upsert 进缓存（⛔ 不能静默丢 —— 丢了 user 行就不在缓存里 ⇒ 倒挂）。
-          const row: ChatMessage | null =
-            fetched ??
-            (pending && mine
-              ? {
-                  id: serverId,
-                  role: "user",
-                  content: pending.content,
-                  createdAt: ev?.createdAt ?? pending.createdAt,
-                  clientMsgId: cid,
-                  imageUrls: pending.imageUrls,
-                  attachedFileIds: pending.attachedFileIds,
-                  attachedFileNames: pending.attachedFileNames,
-                }
-              : // ★ [T-451-pc] 别人的行没有乐观行可兜底 ⇒ 用事件自带的正文 / 落库时间
-                //   （服务端 `emitUserRowCreated` 本来就带 content / createdAt）。
-                ev?.content != null
-                ? {
-                    id: serverId,
-                    role: "user",
-                    content: ev.content,
-                    createdAt: ev.createdAt ?? new Date().toISOString(),
-                    clientMsgId: cid,
-                  }
-                : null);
+          let row: ChatMessage | null = fetched;
+          if (!row && pending && mine) {
+            // 本端那条：乐观行的正文 / 附件 / 落库时间。
+            row = {
+              id: serverId,
+              role: "user",
+              content: pending.content,
+              createdAt: ev?.createdAt ?? pending.createdAt,
+              clientMsgId: cid,
+              imageUrls: pending.imageUrls,
+              attachedFileIds: pending.attachedFileIds,
+              attachedFileNames: pending.attachedFileNames,
+            };
+          }
+          if (!row && ev?.content != null) {
+            // ★ [T-451-pc] 别人的行没有乐观行可兜底 ⇒ 用事件自带的正文 / 落库时间
+            //   （服务端 `emitUserRowCreated` 本来就带 content / createdAt）。
+            row = {
+              id: serverId,
+              role: "user",
+              content: ev.content,
+              createdAt: ev.createdAt ?? new Date().toISOString(),
+              clientMsgId: cid,
+            };
+          }
           if (!row) return;
           // ★ [T-426-pc] 把 user 行按身份**就地 upsert** 进 history 缓存：
           //   · 已有同 clientMsgId 行 ⇒ 原地替换（不重复）；

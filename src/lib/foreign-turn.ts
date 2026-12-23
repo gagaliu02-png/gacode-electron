@@ -25,6 +25,99 @@
 // =========================================================================
 
 import { decideLateFrame } from "./sse/late-frame";
+import { turnBaseKeyOf } from "./optimistic-merge";
+
+// =========================================================================
+// ★ [T-451-pc · 2026-12-24 · PM 复审 M1/M2] **轮次身份比较必须按「基键」**
+// ---------------------------------------------------------------------------
+// 同一轮的 turnKey 有两种形态：
+//   · **基键** `tk_xxx`      —— 服务端给的轮次身份（建轮应答 / `x-turn-key` 头 /
+//                               `user_row_created` 事件 / 常驻流帧顶层）；
+//   · **段锚点** `tk_xxx#N`  —— 同一轮被补充切开后的段号（T-144），端侧
+//                               `applySupplementBoundary` 会把 `streamingTurnKeyRef`
+//                               改成 `base#N`。
+//
+// ⇒ 拿**基键**去和**段锚点**比全等 ⇒ 恒不相等 ⇒
+//     · 本端轮被判成「别端轮」⇒ 乐观 user 行不转正（倒挂回归，T-426 的场景）；
+//     · 本端在飞的轮被判成「不在飞」⇒ 回放旧轮帧时误复位（丢掉已渲染正文）；
+//     · 别端轮的 cid 查不到 ⇒ assistant 定位不到本轮 user 行。
+//
+// ⇒ 下面三个判据统一按**基键**比较（基键规则只有一份：`optimistic-merge.ts`
+//   的 `turnBaseKeyOf`，与共享层 `parseTurnSegment().base` 同口径）。
+// =========================================================================
+
+/**
+ * `turnIdentityOf` —— 取一个 turnKey 的**轮次身份**（基键）。
+ *
+ * @returns 基键（`tk_xxx#N` ⇒ `tk_xxx`）；没有 / 非法 ⇒ null。
+ */
+export function turnIdentityOf(
+  turnKey: string | null | undefined,
+): string | null {
+  if (typeof turnKey !== "string") return null;
+  const t = turnKey.trim();
+  if (!t) return null;
+  return turnBaseKeyOf(t);
+}
+
+/**
+ * `setHasTurnIdentity` —— 一个 turnKey 集合里有没有「这一轮」。
+ *
+ *   · 原值命中 ⇒ true；
+ *   · **基键**命中 ⇒ true（段锚点 `tk#2` 也能认到集合里的 `tk`）。
+ */
+export function setHasTurnIdentity(
+  turnKeys: ReadonlySet<string> | null | undefined,
+  turnKey: string | null | undefined,
+): boolean {
+  if (!turnKeys || turnKeys.size === 0) return false;
+  if (typeof turnKey !== "string") return false;
+  const t = turnKey.trim();
+  if (!t) return false;
+  if (turnKeys.has(t)) return true;
+  const base = turnIdentityOf(t);
+  return !!base && turnKeys.has(base);
+}
+
+/**
+ * `sameTurnIdentity` —— 两个 turnKey 是不是**同一轮**（基键口径）。
+ *
+ *   · 两边都空 ⇒ false；
+ *   · 原值相等 ⇒ true；
+ *   · 基键相等 ⇒ true（`tk#2` ≡ `tk`）。
+ */
+export function sameTurnIdentity(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  const ta = typeof a === "string" ? a.trim() : "";
+  const tb = typeof b === "string" ? b.trim() : "";
+  if (!ta || !tb) return false;
+  if (ta === tb) return true;
+  const ba = turnIdentityOf(ta);
+  const bb = turnIdentityOf(tb);
+  return !!ba && !!bb && ba === bb;
+}
+
+/**
+ * `findTurnCid` —— 在「轮次 → user 行 cid」表里查**这一轮**的 cid。
+ *
+ *   · 原值命中 ⇒ 用它；
+ *   · **基键**命中 ⇒ 用它（段锚点 `tk#2` 也能查到基键 `tk` 记的那一条）。
+ */
+export function findTurnCid(
+  table: ReadonlyMap<string, string> | null | undefined,
+  turnKey: string | null | undefined,
+): string | null {
+  if (!table || table.size === 0) return null;
+  if (typeof turnKey !== "string") return null;
+  const t = turnKey.trim();
+  if (!t) return null;
+  const direct = table.get(t);
+  if (direct) return direct;
+  const base = turnIdentityOf(t);
+  return base ? table.get(base) ?? null : null;
+}
 
 /**
  * `shouldResetSubscribedTurn` 的输入。
@@ -67,8 +160,8 @@ export function shouldResetSubscribedTurn(
 ): boolean {
   const turnKey = typeof input.turnKey === "string" ? input.turnKey.trim() : "";
   if (!turnKey) return false;
-  const own = input.ownTurnKeys;
-  if (own && own.has(turnKey)) return false;
+  // ★ [T-451-pc · M1/M2] 集合命中按**基键**判（帧带 `tk#N` 段锚点时也能认到本端轮）。
+  if (setHasTurnIdentity(input.ownTurnKeys, turnKey)) return false;
   if (input.ownTurnInFlight === true) return false;
   return true;
 }
