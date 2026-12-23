@@ -205,7 +205,13 @@ test("B5 handleUserRowCreated 写缓存走 upsertHistoryRow（带 turnKey + clie
   assert.match(body, /turnKey:\s*evTurnKey/);
   assert.match(body, /clientMsgId:\s*cid/);
   // 拉不到服务端行时也要用乐观行兜底写进缓存（不许静默丢）
-  assert.match(body, /fetched\s*\?\?/);
+  // ★ [T-451-pc · L1] 原来的 `fetched ?? (… ? … : …)` 嵌套三元已拆成 if/else
+  //   （规则禁止嵌套三元）⇒ 判据改成「兜底分支还在」。
+  assert.match(
+    body,
+    /if \(!row && pending && mine\) \{/,
+    "★ 拉不到服务端行时也要用乐观行兜底写进缓存（不许静默丢）",
+  );
 });
 
 test("B6 done 分支转正走 promoteTurnToHistory（user 行取 ref 里的 pendingUserMsg）", () => {

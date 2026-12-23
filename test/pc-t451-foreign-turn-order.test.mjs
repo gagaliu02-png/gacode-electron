@@ -51,15 +51,26 @@ const DETAIL = "src/routes/ChatDetail.tsx";
 const rawDetail = readFileSync(join(REPO, DETAIL), "utf8");
 const code = stripComments(rawDetail, DETAIL);
 
-// `src/lib/foreign-turn.ts` 有运行时 import（`./sse/late-frame`）⇒ Node ESM 的相对导入
-// 必须带扩展名 ⇒ 走仓库同款 loader（编译成 .mjs 落临时目录再 import）。
+// `src/lib/foreign-turn.ts` 有运行时 import（`./sse/late-frame` + `./optimistic-merge`）
+// ⇒ Node ESM 的相对导入必须带扩展名 ⇒ 走仓库同款 loader（编译成 .mjs 落临时目录再 import）。
 const dir = makeTmpDir("verify-pc-t451-foreign-turn");
 const repoSrc = (p) => readFileSync(join(REPO, p), "utf8");
 writeModule(dir, "late-frame", repoSrc("src/lib/sse/late-frame.ts"));
+writeModule(dir, "optimistic-merge", repoSrc("src/lib/optimistic-merge.ts"));
 const foreignTurnUrl = writeModule(dir, "foreign-turn", repoSrc("src/lib/foreign-turn.ts"), {
-  rewriteImports: [["./sse/late-frame", "./late-frame.mjs"]],
+  rewriteImports: [
+    ["./sse/late-frame", "./late-frame.mjs"],
+    ["./optimistic-merge", "./optimistic-merge.mjs"],
+  ],
 });
-const { shouldResetSubscribedTurn, decideSubscribedFrameWrite } = await import(foreignTurnUrl);
+const {
+  shouldResetSubscribedTurn,
+  decideSubscribedFrameWrite,
+  turnIdentityOf,
+  setHasTurnIdentity,
+  sameTurnIdentity,
+  findTurnCid,
+} = await import(foreignTurnUrl);
 
 // ── 夹具 ────────────────────────────────────────────────────────────────
 const oldUserRow = {
@@ -313,6 +324,69 @@ test("B5 新轮首帧不被「迟到帧闸」吞掉", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
+// B6 · ★ [T-451-pc · PM 复审 M1/M2] **轮次身份比较必须按「基键」**
+//   （本轮被补充切段后 turnKey 带 `#N`，而集合 / 映射里存的是基键）
+// ═══════════════════════════════════════════════════════════════════════════
+test("B6a turnIdentityOf 取基键（段锚点 ⇒ 基键）", () => {
+  assert.equal(turnIdentityOf("tk_abc"), "tk_abc");
+  assert.equal(turnIdentityOf("tk_abc#2"), "tk_abc");
+  assert.equal(turnIdentityOf("tk_abc#12"), "tk_abc");
+  assert.equal(turnIdentityOf("  tk_abc#2  "), "tk_abc");
+  assert.equal(turnIdentityOf(null), null);
+  assert.equal(turnIdentityOf(""), null);
+});
+
+test("B6b setHasTurnIdentity：段锚点也能命中集合里的基键", () => {
+  const own = new Set(["tk_own_1"]);
+  assert.equal(setHasTurnIdentity(own, "tk_own_1"), true);
+  assert.equal(
+    setHasTurnIdentity(own, "tk_own_1#2"),
+    true,
+    "★ 本端轮被补充切段后（turnKey 带 #2）必须仍认得是本端轮",
+  );
+  assert.equal(setHasTurnIdentity(own, "tk_other"), false);
+  assert.equal(setHasTurnIdentity(own, "tk_other#2"), false);
+  assert.equal(setHasTurnIdentity(null, "tk_own_1"), false);
+  assert.equal(setHasTurnIdentity(own, null), false);
+});
+
+test("B6c sameTurnIdentity：段锚点与基键是同一轮", () => {
+  assert.equal(sameTurnIdentity("tk_abc", "tk_abc"), true);
+  assert.equal(sameTurnIdentity("tk_abc#2", "tk_abc"), true);
+  assert.equal(sameTurnIdentity("tk_abc", "tk_abc#2"), true);
+  assert.equal(sameTurnIdentity("tk_abc#2", "tk_abc#3"), true);
+  assert.equal(sameTurnIdentity("tk_abc", "tk_other"), false);
+  assert.equal(sameTurnIdentity(null, "tk_abc"), false);
+  assert.equal(sameTurnIdentity("tk_abc", null), false);
+});
+
+test("B6d findTurnCid：按基键查得到（表里存基键、查的是段锚点）", () => {
+  const table = new Map([["tk_abc", "01JCIDANDROID1"]]);
+  assert.equal(findTurnCid(table, "tk_abc"), "01JCIDANDROID1");
+  assert.equal(
+    findTurnCid(table, "tk_abc#2"),
+    "01JCIDANDROID1",
+    "★ 别端轮被切段后（frozenTk 带 #2）也要查得到本轮 cid",
+  );
+  assert.equal(findTurnCid(table, "tk_other"), null);
+  assert.equal(findTurnCid(null, "tk_abc"), null);
+  assert.equal(findTurnCid(table, null), null);
+});
+
+test("B6e shouldResetSubscribedTurn：帧带段锚点时也认得出「本端轮」⇒ 不复位", () => {
+  const own = new Set(["tk_own_1"]);
+  assert.equal(
+    shouldResetSubscribedTurn({ turnKey: "tk_own_1#2", ownTurnKeys: own }),
+    false,
+    "★ 本端轮被切段后不许被当成别端轮复位",
+  );
+  assert.equal(
+    shouldResetSubscribedTurn({ turnKey: "tk_other#2", ownTurnKeys: own }),
+    true,
+  );
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
 // C · 接线（源码断言）
 // ═══════════════════════════════════════════════════════════════════════════
 test("C1 常驻订阅切轮 ⇒ 走 shouldResetSubscribedTurn + beginSubscribedTurn", () => {
@@ -423,7 +497,8 @@ test("C7 终态转正：本端乐观行只在本端轮用 + 传本轮 cid", () =
     /clientMsgId: turnUserCid/,
     "★ 别端轮要传本轮 user 行的 cid（assistant 排在它后面）",
   );
-  assert.match(tail, /turnUserCidRef\.current\.get\(/);
+  // ★ [T-451-pc · M1] cid 查找按基键（不再直接 get）。
+  assert.match(tail, /findTurnCid\(turnUserCidRef\.current, frozenTk\)/);
 });
 
 test("C8 新轮首帧：切轮时置标记、帧处理时消费", () => {
@@ -454,5 +529,100 @@ test("C10 本轮没有冻结行（补充切开 / 零产出）⇒ 仍把本端乐
   assert.match(
     tail,
     /if \(key && list\.some\(\(m\) => mergeKeyOf\(m\) === key\)\) return old;/,
+  );
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// C11 · ★ [T-451-pc · PM 复审 M1/M2/L1/L2] 复审项的接线断言
+// ═══════════════════════════════════════════════════════════════════════════
+test("C11a 终态：本端轮判定 / cid 查找都按**基键**（不许全等比较）", () => {
+  const doneAt = code.indexOf("if (isTerminalDone(chunk)) {");
+  assert.ok(doneAt > 0);
+  const tail = code.slice(doneAt, doneAt + 9000);
+  assert.match(
+    tail,
+    /setHasTurnIdentity\(ownTurnKeysRef\.current, frozenTk\)/,
+    "★ 本端轮判定必须按基键（段锚点 tk#N 也要认得）",
+  );
+  assert.match(
+    tail,
+    /sameTurnIdentity\(pendingUserTurnKeyRef\.current, frozenTk\)/,
+    "★ 乐观行归属判定必须按基键",
+  );
+  assert.match(
+    tail,
+    /findTurnCid\(turnUserCidRef\.current, frozenTk\)/,
+    "★ 本轮 cid 必须按基键查",
+  );
+  assert.ok(
+    !/ownTurnKeysRef\.current\.has\(frozenTk\)/.test(tail),
+    "⛔ 不许再拿基键集合跟段锚点做全等比较（M1）",
+  );
+  assert.ok(
+    !/turnUserCidRef\.current\.get\(frozenTk\)/.test(tail),
+    "⛔ 不许再拿基键映射跟段锚点做全等查表（M1）",
+  );
+});
+
+test("C11b 在飞判定按基键（回放旧轮帧时不许复位掉在飞的那一行）", () => {
+  const at = code.indexOf("const ownInFlight =");
+  assert.ok(at > 0, "找不到 ownInFlight 判定");
+  const window = code.slice(at, at + 400);
+  assert.match(
+    window,
+    /setHasTurnIdentity\(ownTurnKeysRef\.current, prevTurnKey\)/,
+    "★ ownInFlight 必须按基键判（M2）",
+  );
+  assert.ok(
+    !/ownTurnKeysRef\.current\.has\(prevTurnKey\)/.test(window),
+    "⛔ 不许再拿基键集合跟段锚点做全等比较（M2）",
+  );
+});
+
+test("C11c turnUserCidRef 按**基键**写（事件带段锚点也认得）", () => {
+  const start = code.indexOf("const handleUserRowCreated = useCallback(");
+  assert.ok(start > 0);
+  const end = code.indexOf("useEffect(() => {", start);
+  const body = code.slice(start, end);
+  assert.match(
+    body,
+    /turnUserCidRef\.current\.set\(turnIdentityOf\(evTurnKey\) \?\? evTurnKey, cid\)/,
+    "★ 记 cid 必须按基键存",
+  );
+});
+
+test("C11d handleUserRowCreated 不用嵌套三元（规则禁止）", () => {
+  const start = code.indexOf("const handleUserRowCreated = useCallback(");
+  assert.ok(start > 0);
+  const end = code.indexOf("useEffect(() => {", start);
+  const body = code.slice(start, end);
+  assert.ok(
+    !/fetched\s*\?\?[\s\S]{0,600}\?[\s\S]{0,600}\?/.test(body),
+    "⛔ 「拉不到 ⇒ 乐观行兜底 ⇒ 事件正文兜底」不许写成嵌套三元（L1）",
+  );
+  assert.match(body, /let row: ChatMessage \| null = fetched;/);
+  assert.match(body, /if \(!row && pending && mine\) \{/);
+  assert.match(body, /if \(!row && ev\?\.content != null\) \{/);
+});
+
+test("C11e beginSubscribedTurn 的锚点注释与代码一致（不写死锚点）", () => {
+  const start = code.indexOf("const beginSubscribedTurn = useCallback(");
+  assert.ok(start > 0);
+  const end = code.indexOf("beginSubscribedTurnRef.current = beginSubscribedTurn;", start);
+  const body = code.slice(start, end);
+  assert.match(body, /turnAnchorRef\.current = null;/);
+  assert.ok(
+    !/turnAnchorRef\.current = Date\.now\(\)/.test(body),
+    "⛔ 锚点不许在切轮时写死（下一帧 ensureRow 自己取）",
+  );
+  const raw = rawDetail.slice(rawDetail.indexOf("const beginSubscribedTurn = useCallback("));
+  const rawBody = raw.slice(0, raw.indexOf("beginSubscribedTurnRef.current = beginSubscribedTurn;"));
+  assert.ok(
+    /锚点归零/.test(rawBody),
+    "★ 注释要写「锚点归零」（与代码一致，L2）",
+  );
+  assert.ok(
+    !/新锚点（毫秒）/.test(rawBody),
+    "⛔ 注释不许说「新锚点」（代码是置 null，L2）",
   );
 });
