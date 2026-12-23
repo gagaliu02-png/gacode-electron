@@ -88,3 +88,55 @@ export function subscribeTurnStarted(
   window.addEventListener(TURN_STARTED_EVENT, onEvent);
   return () => window.removeEventListener(TURN_STARTED_EVENT, onEvent);
 }
+
+// =========================================================================
+// ★ [T-448] 通知帧 ⇒ 侧栏会话黄色未读点 的端内广播
+//
+//   `NotificationSSEBridge` 收到 `type:"notification"` 帧（普通回复 ⇒
+//   type='assistant_reply'）时，通过 `dispatchSessionHint` 把「哪个会话有新回复」
+//   广播出去；`AppShell` 订阅后给该会话条目点亮黄色未读点（bg-warning）。
+//   ⚠️ 与 turn_started 的 `gacode:turn-started` 是**两个**事件（互不串台）：
+//     · turn_started ⇒ 红点 + Windows Toast（AppShell 现有逻辑，逐字保留）
+//     · session-hint  ⇒ 只点黄点（Toast 已由 notifications-sse 负责，⛔ 不重复弹）
+// =========================================================================
+
+/** 广播用的 window 事件名（与 TURN_STARTED_EVENT 不同名 ⇒ 不串台）。 */
+export const SESSION_HINT_EVENT = "gacode:notification-session-hint";
+
+/** 会话未读点广播的载荷。 */
+export interface SessionHintInfo {
+  /** 有新回复的会话 id。 */
+  sessionId: string;
+  /** 触发这次提示的通知 id（仅用于日志/排查，消费方不依赖）。 */
+  notificationId: string;
+}
+
+/** dispatchSessionHint — 广播「这个会话来了新回复」（纯广播，不发请求）。 */
+export function dispatchSessionHint(info: SessionHintInfo): void {
+  if (typeof window === "undefined") return;
+  if (!info || typeof info.sessionId !== "string" || !info.sessionId.trim()) {
+    return;
+  }
+  window.dispatchEvent(
+    new CustomEvent<SessionHintInfo>(SESSION_HINT_EVENT, { detail: info }),
+  );
+}
+
+/** subscribeSessionHint — 订阅会话未读点广播（全局广播，消费方自行按 sessionId 过滤）。 */
+export function subscribeSessionHint(
+  handler: (info: SessionHintInfo) => void,
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  const onEvent = (e: Event) => {
+    const detail = (e as CustomEvent<SessionHintInfo>).detail;
+    if (!detail) return;
+    try {
+      handler(detail);
+    } catch (err) {
+      // ⛔ 一个订阅者抛异常不许影响别的订阅者（也不许把通知流带崩）。
+      console.warn("[turn-started] session-hint 订阅回调抛异常 (忽略)", err);
+    }
+  };
+  window.addEventListener(SESSION_HINT_EVENT, onEvent);
+  return () => window.removeEventListener(SESSION_HINT_EVENT, onEvent);
+}

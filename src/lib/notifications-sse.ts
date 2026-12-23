@@ -24,6 +24,8 @@
  *   - **C4-09**：窗口在前台时**不弹**系统通知 (主进程 `isWindowFocused()` 桥)。
  *     ⚠️ 不用 renderer 的 `document.hidden` —— Electron 窗口最小化时
  *     `document.visibilityState` 仍可能是 `visible`。
+ *     ⚠️ 现行代码里这个焦点判断只对 `notification` 帧（③）成立；`turn_started`
+ *        帧（AppShell 里的 Toast）不看窗口焦点。以代码为准。
  *   - **C4-11**：通知带上点击落点 `target`；用户点了 Windows Toast →
  *     主进程恢复窗口 + 聚焦 + 推回 renderer → 这里跳 React Router 路由。
  *
@@ -33,14 +35,18 @@
  *   - 收到 `{type:"notification", notification:{...}}` 时:
  *     ① queryClient.invalidateQueries({queryKey:["notifications"]}) 全部刷新
  *       (unread badge / 列表页同步)
- *     ② 应用内 toast (受「启用通知」+「应用内提示」开关约束)
- *     ③ window.gacode?.notificationSSESend({title,body,target}) 推主进程弹
+ *     ② [T-448] type='assistant_reply' ⇒ `dispatchSessionHint` 广播
+ *       `{sessionId, notificationId}` ⇒ AppShell 点亮该会话的黄色未读点
+ *       （⛔ 不弹 Toast、⛔ 不标已读、⛔ 不调接口）
+ *     ③ 应用内 toast (受「启用通知」+「应用内提示」开关约束)
+ *     ④ window.gacode?.notificationSSESend({title,body,target}) 推主进程弹
  *       Windows Toast (受「启用通知」+「桌面通知」开关 + 窗口焦点约束)
  *
  *   - 自动重连: exponential backoff (1s → 30s 上限) —— 跟 web 一致
  *   - 401: 先试 `tryRefreshAccessToken()` 主动换 token (PC 独有能力);
  *     换不到 → 等 15s 再连 (web 的保守策略 —— web 没有 refresh token 能力)
- *   - watchdog: 60s 没事件视为断流, 主动 abort + 重连 (某些代理会"卡"连接)
+ *   - watchdog: 按字节计活跃度，分级阶梯 15s/30s/60s warn、**120s 才判死**
+ *     （见 lib/sse-reconnect.ts 的 SSE_WATCHDOG_GRADES_MS），主动 abort + 重连
  *   - 关闭: unmount 清理, 避免 leak
  *
  * ---------------------------------------------------------------------------
@@ -87,6 +93,12 @@ import {
 } from "./notifications";
 import { tryRefreshAccessToken } from "./auth-refresh";
 import { useToast } from "../components/ui/Toast";
+// ★ [T-448] 普通回复通知（type='assistant_reply'）⇒ 侧栏会话黄色未读点。
+//   ⚠️ 只允许 import **零依赖**模块（本文件被既有断言按固定依赖链加载）:
+//     · notification-hints.ts 零运行时 import;
+//     · turn-started.ts 只有 type import（编译后无运行时依赖）。
+import { hintSessionIdFromNotification } from "./notification-hints";
+import { dispatchSessionHint } from "./turn-started";
 // ⚠️ 2026-10-28 · 契约 §14.5 P2 —— 退避 / watchdog 的「同一实现」在
 //   `lib/sse-reconnect.ts` (会话流 `lib/sse.ts` 也从那儿取) ⇒ 本文件不再
 //   自己写一遍 `Math.min(backoff * 2, ...)` / `Date.now() - lastEventAt`。
@@ -321,7 +333,7 @@ export function NotificationSSEBridge({
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const navigate = useNavigate();
-  // 跟踪 "上次事件时间", 60s 没事件视为断流 (避免代理卡住连接)
+  // 跟踪 "上次事件时间" —— 分级看门狗 120s 没事件才判死（见 lib/sse-reconnect.ts）
   const lastEventAtRef = useRef<number>(Date.now());
   // ★ [订正 30] 回调的 ref 镜像 —— 上层每次渲染传新函数也不该**重连 SSE**
   //   (回调身份进了 useEffect 依赖 ⇒ 一变就断流重连 ⇒ 白白丢帧)。
@@ -457,6 +469,15 @@ export function NotificationSSEBridge({
 
       // ① 刷新所有 notifications 相关 query
       queryClient.invalidateQueries({ queryKey: ["notifications"] });
+
+      // ★ [T-448] 普通回复通知（type='assistant_reply'）⇒ 广播「这个会话有新回复」
+      //   ⇒ AppShell 点亮该会话的黄色未读点（当前正看着的会话由 AppShell 判掉）。
+      //   ⛔ 这里只广播；Toast 仍由下方 ②/③ 负责（AppShell 不会为它再弹一次）。
+      //   ⛔ 不动通知中心已读语义（不标已读、不调任何接口）。
+      const hintedSessionId = hintSessionIdFromNotification(n);
+      if (hintedSessionId) {
+        dispatchSessionHint({ sessionId: hintedSessionId, notificationId: n.id });
+      }
 
       const prefs = loadNotificationPrefs();
       const pres = notificationPresentation(n);

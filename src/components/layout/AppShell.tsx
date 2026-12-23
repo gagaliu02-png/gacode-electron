@@ -63,8 +63,17 @@ import { CODY_DISPLAY_NAME, splitSessionsForSidebar } from "../../lib/cody-sessi
 // ★ [订正 30 · 2026-11-15] 「别的会话有后台任务回报」⇒ 给用户一个提示（观众侧）。
 //   `subscribeTurnStarted` = 端内广播通道（按 sessionId 派单）；
 //   `buildTurnStartedHint` = 纯逻辑（算提示文案 + 落点；不该提示时返回 null）。
-import { subscribeTurnStarted } from "../../lib/turn-started";
+import { subscribeTurnStarted, subscribeSessionHint } from "../../lib/turn-started";
 import { buildTurnStartedHint } from "../../lib/turn-started-hint";
+// ★ [T-448] 通知帧（assistant_reply）⇒ 侧栏会话黄色未读点：
+//   纯函数（当前会话判据 / localStorage 持久化，按 user id 分 key）。
+import {
+  addHintedSession,
+  clearHintedSessions,
+  loadHintedSessions,
+  saveHintedSessions,
+  shouldHintSession,
+} from "../../lib/notification-hints";
 import {
   formatUnreadBadge,
   NOTIFICATION_POLL_MS,
@@ -484,7 +493,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   //     · **当前正看着的那个会话** ⇒ **不提示**
   //       （那儿已经自动 attach 去看实时了 ⇒ 再弹一条是噪音）；
   //     · **别的会话** ⇒ 两层提示（跟 web 端同款，机制换成 PC 的）：
-  //         ① 侧栏条目上的**红点** —— 复用 `ChatItem` **既有的** `hasNewMessage`
+  //         ① 侧栏条目上的**黄色未读点**（`ChatItem` 的 `bg-warning` 圆点，
+  //            aria-label="有新消息"）—— 复用 `ChatItem` **既有的** `hasNewMessage`
   //            标记（⛔ 不新造组件 / 不新造样式）；
   //         ② **系统托盘通知（Windows Toast）** —— 复用仓里**既有的**通知通道
   //            `window.gacode.notificationSSESend({title,body,target})`
@@ -493,11 +503,50 @@ export function AppShell({ children }: { children: ReactNode }) {
   //   ⛔ 只提示、**不起轮**（不许用 work_unit_ref 发起 chat/stream ⇒ 双份）。
   //   ⛔ 不插本地气泡（服务端已经写了 user 行 ⇒ 本地再插 ⇒ 刷新后重复）。
   //   ⛔ 不碰报告正文（端侧从头到尾只传 id）。
+  //
+  // ★ [T-448] 同一个 `hintedSessionIds` 还承接「别的会话来了新回复」
+  //   （通知帧 type='assistant_reply' ⇒ `subscribeSessionHint`）：
+  //     · 只点黄点，**不**再弹 Toast（通知帧的 Toast 已由 notifications-sse 负责）；
+  //     · 当前正看着的会话不点亮（与 turn_started 同一判据 shouldHintSession）；
+  //     · 本地 localStorage 持久化（按 user id 分 key，刷新/重启恢复，进会话撤掉）。
+  //     ⚠️ 已读状态**各端本地维护**：另一台设备读了不会清 PC 的黄点，PC 也不改
+  //        通知中心的已读语义。
   // ══════════════════════════════════════════════════════════════════
-  /** 收到过「别的会话起轮」信号的会话 id 集合 ⇒ 侧栏红点。 */
+  /** 当前用户 id（localStorage 按它分 key；拿不到就不落盘）。 */
+  const userId = user?.id ?? null;
+  const userIdRef = useRef<string | null>(userId);
+  userIdRef.current = userId;
+
+  /** 收到过「别的会话有新回复 / 起轮」信号的会话 id 集合 ⇒ 侧栏黄色未读点。 */
   const [hintedSessionIds, setHintedSessionIds] = useState<Set<string>>(
-    () => new Set(),
+    () => loadHintedSessions(userId),
   );
+  // 集合的 ref 镜像 —— 事件回调里读它算 next（不在 setState updater 里做副作用）。
+  const hintedSessionIdsRef = useRef<Set<string>>(hintedSessionIds);
+  hintedSessionIdsRef.current = hintedSessionIds;
+  // 不可变更新 + 立刻写回**当前用户**那份 localStorage（失败 swallow，不阻塞 UI）。
+  const updateHintedSessions = useCallback(
+    (updater: (prev: Set<string>) => Set<string>) => {
+      const prev = hintedSessionIdsRef.current;
+      const next = updater(prev);
+      if (next === prev) return;
+      hintedSessionIdsRef.current = next;
+      setHintedSessionIds(next);
+      saveHintedSessions(userIdRef.current, next);
+    },
+    [],
+  );
+  // 切账号（user id 变了）⇒ 换成新用户那份集合（不串号）。
+  //   ⚠️ AppShell 由 Protected 包着 ⇒ 登出时 user 变 null ⇒ 直接卸载；
+  //     这里兜住「不卸载、直接换 user」的情形。
+  const hintedUserIdRef = useRef<string | null>(userId);
+  useEffect(() => {
+    if (hintedUserIdRef.current === userId) return;
+    hintedUserIdRef.current = userId;
+    const restored = loadHintedSessions(userId);
+    hintedSessionIdsRef.current = restored;
+    setHintedSessionIds(restored);
+  }, [userId]);
   // 事件到达那一刻的「当前会话 / 会话表」—— 用 ref 拿**最新**值
   // （⇒ 订阅回调不用每次渲染重建 ⇒ 不会漏事件、也不会反复退订重订）。
   const viewingChatIdRef = useRef<string | null>(currentChatId);
@@ -521,13 +570,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       //    载荷不完整（没有 sessionId）⇒ 也没法提示。
       if (!hint) return;
 
-      // ① 侧栏红点（复用 ChatItem 既有的 hasNewMessage 标记）。
-      setHintedSessionIds((prev) => {
-        if (prev.has(hint.sessionId)) return prev;
-        const next = new Set(prev);
-        next.add(hint.sessionId);
-        return next;
-      });
+      // ① 侧栏黄色未读点（复用 ChatItem 既有的 hasNewMessage 标记）。
+      updateHintedSessions((prev) => addHintedSession(prev, hint.sessionId));
 
       // ② 系统通知（Windows Toast）—— 复用**既有的**通知通道，不新造 IPC。
       //    开关跟站内信 / AI 回复通知**同一个偏好源**（用户关了桌面通知就不弹）。
@@ -555,18 +599,31 @@ export function AppShell({ children }: { children: ReactNode }) {
       }
     });
     return off;
-  }, []);
+  }, [updateHintedSessions]);
 
-  // 用户进到那个会话 ⇒ 红点撤掉（跟「看过就不再标未读」同款）。
+  // ★ [T-448] 通知帧（type='assistant_reply'）⇒ 侧栏黄色未读点。
+  //   ⛔ 这里**不弹 Toast**（通知帧的 Toast 已由 notifications-sse 负责）；
+  //   ⛔ 不调任何服务端接口（已读状态各端本地维护）。
+  useEffect(() => {
+    const off = subscribeSessionHint((info) => {
+      // 当前正看着的会话不点亮（与 turn_started 同一判据）。
+      if (!shouldHintSession(info.sessionId, viewingChatIdRef.current)) return;
+      updateHintedSessions((prev) => addHintedSession(prev, info.sessionId));
+    });
+    return off;
+  }, [updateHintedSessions]);
+
+  // 用户进到那个会话 ⇒ 黄色未读点撤掉（本地已读：只在内存 + 本机 localStorage，
+  // 不通知服务端，也不改通知中心已读态）。
   useEffect(() => {
     if (!currentChatId) return;
-    setHintedSessionIds((prev) => {
+    updateHintedSessions((prev) => {
       if (!prev.has(currentChatId)) return prev;
       const next = new Set(prev);
       next.delete(currentChatId);
       return next;
     });
-  }, [currentChatId]);
+  }, [currentChatId, updateHintedSessions]);
 
   const handleBack = () => {
     if (window.history.length > 1) {
@@ -579,6 +636,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   const handleLogout = async () => {
     try {
       await logout();
+      // ★ [T-448] 登出 ⇒ 清掉本用户的黄色未读点（内存 + 本机 localStorage）。
+      hintedSessionIdsRef.current = new Set();
+      setHintedSessionIds(new Set());
+      clearHintedSessions(userId);
       toast({ message: "已登出", variant: "success" });
       navigate("/login", { replace: true });
     } catch {
@@ -814,8 +875,12 @@ function ChatListPanel({
   /** 置顶回调 (传入时条目右侧渲染置顶按钮) */
   onPin?: (chatId: string) => void;
   /**
-   * ★ [订正 30] 「别的会话有后台任务回报」的会话 id 集合 ⇒ 条目上挂红点。
-   *   与服务端给的 `hasNewMessage` **取或**（红点只有一颗 ⇒ 不重复画）。
+   * ★ [订正 30 / T-448] 本地维护的「有新消息」会话 id 集合 ⇒ 条目上挂**黄色未读点**
+   *   （`ChatItem` 的 `bg-warning` 圆点；来源：turn_started 起轮信号 + T-448
+   *   assistant_reply 通知帧；用户进会话即撤掉）。
+   *   与 `ChatSession.hasNewMessage` 取或（圆点只有一颗 ⇒ 不重复画）。
+   *   ⚠️ 服务端当前**不返回** `hasNewMessage`（`api.ts` 归一后恒为 false/undefined）
+   *      ⇒ 实际唯一点亮源是 `hintedSessionIds`。
    */
   hintedSessionIds?: Set<string>;
   /**

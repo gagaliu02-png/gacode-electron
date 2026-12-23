@@ -286,6 +286,30 @@ export function chatTarget(sessionId: string): NotificationTarget {
 }
 
 /**
+ * parseSessionActionValue — 解析 `actionValue` 的 `session:<sid>`。
+ *
+ * ★ [T-448] 服务端普通回复通知（type='assistant_reply'）写的是
+ *   `actionType='deep_link'` · `actionValue='session:<sid>'`
+ *   （unified-api/src/modules/yinian/yinian.chat.routes.js:6706-6729）
+ *   ⇒ 之前只认 `yinian://chat/<sid>` ⇒ 这类通知点击落点是 null（点不动）。
+ *
+ * 防御: 必须 `session:` 开头；去 `?query` 后 trim；空串 / 含 `/` ⇒ null。
+ * ⚠️ 与 `lib/notification-hints.ts` 的同名函数**同口径**（两份实现是为了让
+ *    notifications.ts 不新增相对 import —— 它被既有断言原样加载）。
+ */
+export function parseSessionActionValue(
+  value: string | null | undefined,
+): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith("session:")) return null;
+  const rest = trimmed.slice("session:".length);
+  const clean = rest.split("?")[0].trim();
+  if (!clean || clean.includes("/")) return null;
+  return clean;
+}
+
+/**
  * notificationTarget — 算一条通知点击后的落点。
  *
  * 判定顺序 (跟安卓 `NotificationPresentation.resolveTarget` 同优先级):
@@ -293,7 +317,9 @@ export function chatTarget(sessionId: string): NotificationTarget {
  *   ② `actionValue` 是 `yinian://` deep link → 会话 / 日程详情
  *   ③ `type='schedule_reminder'` → payload.scheduleId → 日程详情
  *   ④ `type='cron_result'` → payload.sessionId / payload.originSessionId → 会话
- *   ⑤ 其它 → 没有落点 (只标已读)
+ *   ⑤ `actionValue` 是 `session:<sid>`（T-448：服务端普通回复通知
+ *      `type='assistant_reply'` 用这个格式）→ 会话
+ *   ⑥ 其它 → 没有落点 (只标已读)
  *
  * ⚠️ 认不出的 `yinian://` 链接 → `kind='none'` + `rawLink` (调用方提示用户),
  *    跟安卓 `Target.None(rawLink)` → snackbar「无法识别的链接」同款。
@@ -347,6 +373,10 @@ export function notificationTarget(n: NotificationItem): NotificationTarget {
     if (sessionId) return chatTarget(String(sessionId));
     return { kind: "none", href: null };
   }
+
+  // ⑤ ★ [T-448] 服务端普通回复通知: actionType='deep_link' · actionValue='session:<sid>'
+  const sessionAction = parseSessionActionValue(actionValue);
+  if (sessionAction) return chatTarget(sessionAction);
 
   return { kind: "none", href: null };
 }
