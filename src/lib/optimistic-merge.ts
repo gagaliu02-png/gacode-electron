@@ -329,17 +329,26 @@ export function upsertHistoryRow<T extends CacheRow>(
  * ⚠️ user 行优先带 `turnKey: assistantRow.turnKey`，让排序层（turnKey 同基键
  *   「user 在 assistant 前」的规则）也认它为同一轮。
  * ⚠️ `userRow` 为 null（服务端起轮 / 没有乐观行）⇒ 只写 assistant 行（不补 user 行）。
+ *
+ * ★ [T-451-pc] `clientMsgId`（可选）—— **本轮 user 行的客户端身份**，用于「assistant 插在
+ *   本轮 user 行后面」与收尾归一。缺省时回落 `userRow?.clientMsgId`（老行为逐字不变）。
+ *   存在的理由：**别端（安卓 / web）发起的轮**没有本端乐观行可传（`userRow = null`），
+ *   本轮 user 行只能靠 `user_row_created` 事件记下的 cid 定位 ⇒ 否则 assistant 会被
+ *   追加到缓存末尾 / 被上一条本端 user 行带偏（真机 2026-12-23 顺序错乱）。
  */
 export function promoteTurnToHistory<T extends CacheRow>(
   list: readonly T[],
   input: {
     userRow: T | null | undefined;
     assistantRow: T;
+    clientMsgId?: string | null;
   },
 ): T[] {
   const rows = Array.isArray(list) ? list : [];
   const { userRow, assistantRow } = input;
   const turnKey = assistantRow.turnKey ?? null;
+  // ★ [T-451-pc] 本轮 user 行身份：显式传入优先，其次本端乐观行自带的 cid。
+  const turnClientMsgId = input.clientMsgId ?? userRow?.clientMsgId ?? null;
   let next: T[] = rows as T[];
 
   const hasAssistant =
@@ -374,7 +383,7 @@ export function promoteTurnToHistory<T extends CacheRow>(
   if (!hasAssistant) {
     next = upsertHistoryRow(next, assistantRow, {
       turnKey,
-      clientMsgId: userRow?.clientMsgId ?? null,
+      clientMsgId: turnClientMsgId,
     });
   }
 
@@ -382,7 +391,7 @@ export function promoteTurnToHistory<T extends CacheRow>(
   //   把 user 挪回 assistant 前面（⛔ 倒挂是 T-426 的 bug 本体）。
   const asstIdx = indexOfTurnAssistant(next, turnKey);
   if (asstIdx >= 0) {
-    const userIdx = indexOfTurnUser(next, userRow?.clientMsgId ?? null);
+    const userIdx = indexOfTurnUser(next, turnClientMsgId);
     if (userIdx > asstIdx) {
       const moved = next.slice();
       const [u] = moved.splice(userIdx, 1);
