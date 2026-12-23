@@ -113,8 +113,15 @@ import { codySessionTitle } from "../lib/cody-session";
 import { useToast } from "../components/ui/Toast";
 import { useChatStream } from "../lib/chat-stream";
 // ★ [订正 32 · 2026-11-15] 会话级「一条流」常驻订阅（GET /chat/subscribe）。
-//   ⛔ 纯增量：开关默认关 ⇒ 老路径（start / attach / turn_started）逐字不变。
+//   ⛔ 纯增量：开关默认**开**（见 persistentStreamEnabled；`gacode:persistentStream=0` 才关）；
+//     关掉或服务端 404/409 降级 ⇒ 老路径（start / attach / turn_started）逐字不变。
 import { usePersistentSubscribe } from "../lib/chat-subscribe";
+// ★ [T-447] 常驻订阅模式下「发消息后等首帧超时」兜底判据（纯函数，node 测试可直接跑）。
+import {
+  decideFirstFrameFallback,
+  FIRST_FRAME_FALLBACK_MS,
+  FIRST_FRAME_FALLBACK_MAX_ARMS,
+} from "../lib/first-frame-fallback";
 // ★ [2026-11-16] **轮次/消息的「发起方」判据**（web 是原件端 · PC 端逐字抄那一份）。
 //   · `claimPersistentFrame` —— 常驻订阅路径**认领**帧顶层的 turnKey（问题 1 的修法）；
 //   · `resolveTurnOrigin`   —— 这一轮是用户发起的还是服务端起的后台回报轮（问题 2）；
@@ -800,8 +807,29 @@ export function ChatDetail() {
   const stream = useChatStream();
   // ★ [订正 32] 常驻订阅流（开关开才 start）。
   const persistentSub = usePersistentSubscribe();
-  /** 常驻模式此刻是否真的生效（开关开 + 服务端支持；404/409 ⇒ 自动回落老路径）。 */
-  const [persistentOn, setPersistentOn] = useState(false);
+  /**
+   * 常驻模式此刻是否真的生效（开关开 + 服务端支持；404/409 ⇒ 自动回落老路径）。
+   * ⚠️ [T-447] 写值必须走下面的 `setPersistentOn`（同步写 state + `persistentOnRef`）。
+   */
+  const [persistentOn, setPersistentOnState] = useState(false);
+  /**
+   * ★ [T-447] `persistentOn` 的 **ref 镜像**（同步写）。
+   *
+   *   `startStream` 是 useCallback，依赖数组里没有 `persistentOn` ⇒ 闭包里的
+   *   state 过期 ⇒ onError 降级后仍走 `sendNoStream`（收不到帧的病根之一）。
+   *   ⇒ 回调里读值一律走这个 ref；state 只留给渲染与 effect 守卫。
+   */
+  const persistentOnRef = useRef(false);
+  /** 同步写 state + ref 的唯一入口。 */
+  const setPersistentOn = useCallback((on: boolean) => {
+    persistentOnRef.current = on;
+    setPersistentOnState(on);
+  }, []);
+  /**
+   * ★ [T-447] 重建常驻订阅的令牌 —— bump ⇒ 常驻订阅 effect 重跑
+   *   （`persistentSub.start` 带 `persistentCursorRef.current` 原游标，服务端回放）。
+   */
+  const [subscribeEpoch, setSubscribeEpoch] = useState(0);
   /** 常驻流最后一次游标（重连/离开再回来补帧用）。 */
   const persistentCursorRef = useRef<string | null>(null);
   /** 常驻流帧交给渲染层的稳定引用（effect 里不重建，避免闭包过期）。 */
@@ -1820,6 +1848,26 @@ export function ChatDetail() {
   // 是否处于"等待首帧" 的状态 — 用来显示"正在思考" 占位
   const [waitingFirstFrame, setWaitingFirstFrame] = useState(false);
 
+  // ══════════════════════════════════════════════════════════════════
+  // ★ [T-447] 常驻订阅模式「发消息后等首帧超时」看门狗
+  //   · 发消息走 sendNoStream 成功后武装；任何一帧到达 / 本地行被清 /
+  //     新一轮开始 / 组件卸载 ⇒ `cancelFirstFrameWatchdog` 取消。
+  //   · 超时 ⇒ 问 stream-state ⇒ 决策见 `lib/first-frame-fallback.ts`（纯函数）。
+  //   · `firstFrameEpochRef` 是「这一发是否已作废」的令牌（await 期间被取消/重武装 ⇒ 丢弃）。
+  // ══════════════════════════════════════════════════════════════════
+  const firstFrameWatchdogRef = useRef<number | null>(null);
+  const firstFrameArmsRef = useRef(0);
+  const firstFrameEpochRef = useRef(0);
+  /** 本轮是否已经见过帧 —— 避免「首帧先于看门狗武装到达 ⇒ 20s 后误判仍在跑」而重复重建订阅。 */
+  const firstFrameSeenRef = useRef(false);
+  const cancelFirstFrameWatchdog = useCallback(() => {
+    firstFrameEpochRef.current += 1;
+    if (firstFrameWatchdogRef.current != null) {
+      window.clearTimeout(firstFrameWatchdogRef.current);
+      firstFrameWatchdogRef.current = null;
+    }
+  }, []);
+
   // ★ [T-083/T-088 · 2026-11-20] chatId 变化 = 换 session ⇒ 清掉**所有**本轮 / 本会话内存态。
   //   ⚠️ ChatDetail 在 /chat/:id 路由间不重挂载 ⇒ 任何漏掉的 state/ref 都会串到下一个 session。
   //   典型事故: 上个 session 的 pendingUserMsg / cutRows 被 messages useMemo 无条件拼进去
@@ -1934,6 +1982,10 @@ export function ChatDetail() {
     myTurnRef.current = false;
     pumpBusyRef.current = false;
     pumpedItemIdRef.current = null;
+    // ★ [T-447] 切会话 ⇒ 上一会话的「等首帧超时」看门狗作废 + 计数归零。
+    cancelFirstFrameWatchdog();
+    firstFrameArmsRef.current = 0;
+    firstFrameSeenRef.current = false;
     ownTurnKeysRef.current.clear();
     // ownTurnSessionIdRef 是 session-scoped 的: 换 session 后旧归属必须失效。
     ownTurnSessionIdRef.current = null;
@@ -2553,6 +2605,8 @@ export function ChatDetail() {
 
   /** 清掉本机的流式行 (终态 / 取消 / 出错 / 切会话)。 */
   const clearLocalRow = useCallback(() => {
+    // ★ [T-447] 本地行被清 ⇒ 这一轮不再「等首帧」⇒ 取消看门狗。
+    cancelFirstFrameWatchdog();
     const rowId = localRowIdRef.current;
     localRowIdRef.current = null;
     setStreamingAssistantId((cur) => (rowId && cur === rowId ? null : cur));
@@ -2577,7 +2631,7 @@ export function ChatDetail() {
     // ★ [2026-11-13] 计时的 ref 镜像清掉（下一轮重新起表）。
     //   ⚠️ 终值已经存进 `turnTimingRef` / `lastTurnTimingRef`（认亲补历史行用）⇒ 不丢。
     streamingTimingRef.current = null;
-  }, []);
+  }, [cancelFirstFrameWatchdog]);
 
   /**
    * ★ [2026-11-13] 本轮**收表** —— 记下结束时刻，并把计时存进认亲用的表里。
@@ -2977,6 +3031,9 @@ export function ChatDetail() {
       attachments: PendingAttachment[] | null,
     ) => {
       if (!chatId) return;
+      // ★ [T-447] 任何一帧到达 ⇒ 这一轮不再「等首帧」⇒ 取消超时看门狗。
+      firstFrameSeenRef.current = true;
+      cancelFirstFrameWatchdog();
       // ★ [PC-P0] waiting first frame → 收到任意 chunk 即结束 typing（rAF 合并提交）。
       waitingFirstFramePending.current = true;
       scheduleStreamingFlush();
@@ -3479,10 +3536,77 @@ export function ChatDetail() {
       scheduleStreamingFlush,
       // ★ [T-399] 终态 / 取消帧统一走冻结 helper
       freezeLocalRow,
+      // ★ [T-447] 首帧超时看门狗取消（引用稳定，不引起回调重建）
+      cancelFirstFrameWatchdog,
     ],
   );
   // ★ [订正 32] 常驻流 effect 通过 ref 拿最新的帧处理器（effect 只挂一次，不随回调重建）。
   handleStreamChunkRef.current = handleStreamChunk;
+
+  /**
+   * ★ [T-447] 武装（或再武装）「发消息后等首帧超时」看门狗。
+   *
+   *   超时 ⇒ 问 stream-state ⇒ 纯函数 `decideFirstFrameFallback` 给动作：
+   *     · finished   ⇒ 已结束 ⇒ finishTurnTiming + clearLocalRow + 刷 history；
+   *     · resubscribe⇒ 还在跑 ⇒ bump `subscribeEpoch` 重建常驻订阅（带原游标，服务端回放）+ 再武装；
+   *     · wait_again ⇒ 问不到（null）⇒ 再武装；
+   *     · skip_old_stream ⇒ 老路径的流正在跑 ⇒ 跳过（不许同一轮两条流）；
+   *     · give_up    ⇒ 名额用尽 ⇒ 只记日志。
+   */
+  const armFirstFrameWatchdog = useCallback(
+    (targetChatId: string) => {
+      if (firstFrameSeenRef.current) return; // 首帧已到 ⇒ 不用等
+      cancelFirstFrameWatchdog();
+      const epoch = firstFrameEpochRef.current;
+      firstFrameWatchdogRef.current = window.setTimeout(() => {
+        firstFrameWatchdogRef.current = null;
+        if (firstFrameEpochRef.current !== epoch) return;
+        firstFrameArmsRef.current += 1;
+        const armsUsed = firstFrameArmsRef.current;
+        void (async () => {
+          const state = await getStreamState(targetChatId);
+          if (firstFrameEpochRef.current !== epoch) return;
+          // 防重：老路径的流正在跑这一轮 ⇒ 不许重建订阅（同一轮两条流 ⇒ 重复渲染）。
+          //   `attachLiveRef` = 老路径的只读接入流正在跑（attach 不进 streamBusyRef/turnAcRef），
+          //   同样算「老路径占着」。
+          const oldPathBusy =
+            streamBusyRef.current || turnAcRef.current != null || attachLiveRef.current;
+          const action = decideFirstFrameFallback(state, {
+            oldPathBusy,
+            armsUsed,
+            maxArms: FIRST_FRAME_FALLBACK_MAX_ARMS,
+          });
+          diagLog(
+            "first-frame-timeout",
+            `action=${action} running=${state ? String(state.running) : "null"} ` +
+              `arms=${armsUsed} oldPathBusy=${oldPathBusy}`,
+          );
+          switch (action) {
+            case "finished":
+              finishTurnTiming();
+              clearLocalRow();
+              setWaitingFirstFrame(false);
+              void queryClient.invalidateQueries({ queryKey: ["history", targetChatId] });
+              return;
+            case "resubscribe":
+              // 重建常驻订阅（带原游标）⇒ 服务端回放；再武装一次看门狗。
+              setPersistentOn(true);
+              setSubscribeEpoch((e) => e + 1);
+              armFirstFrameWatchdog(targetChatId);
+              return;
+            case "wait_again":
+              armFirstFrameWatchdog(targetChatId);
+              return;
+            case "skip_old_stream":
+            case "give_up":
+            default:
+              return;
+          }
+        })();
+      }, FIRST_FRAME_FALLBACK_MS);
+    },
+    [cancelFirstFrameWatchdog, clearLocalRow, finishTurnTiming, queryClient, setPersistentOn],
+  );
 
   const startStream = useCallback(
     async (
@@ -3501,6 +3625,10 @@ export function ChatDetail() {
       clientMsgIdOverride?: string | null,
     ) => {
       if (!chatId) return;
+      // ★ [T-447] 新一轮开始 ⇒ 上一轮的首帧超时看门狗作废 + 计数归零。
+      cancelFirstFrameWatchdog();
+      firstFrameArmsRef.current = 0;
+      firstFrameSeenRef.current = false;
       // ★ [2026-11-14 · 订正 28] 这一轮是**本端发起**的 ⇒ 轮次结束后由本端**泵队列**。
       myTurnRef.current = true;
       // ★ [订正 30] 这一轮属于**本会话**（自动 attach 的判据用 —— 见上面的说明）。
@@ -3657,7 +3785,7 @@ export function ChatDetail() {
       //     `handleStreamChunk` 照常 clearLocalRow + 拉历史，收口一致。
       //   ⚠️ 失败（网络 / 服务端 4xx）⇒ 如实报错 + 复位流式态，别把用户的话吞掉。
       // =========================================================================
-      if (persistentOn) {
+      if (persistentOnRef.current) {
         try {
           const sent = await stream.sendNoStream({
             message: text,
@@ -3721,6 +3849,9 @@ export function ChatDetail() {
           //   handleStreamChunk 的 isTerminalDone 会 clearLocalRow；这里只把
           //   streamBusyRef 复位（泵队列不必等一条不存在的本地流）。
           streamBusyRef.current = false;
+          // ★ [T-447] 等首帧超时兜底 —— N 秒内一帧都没到 ⇒ 问 stream-state ⇒
+          //   已结束就收表/清行/刷历史；还在跑就重建常驻订阅（带游标回放）。
+          armFirstFrameWatchdog(chatId);
         } catch (err) {
           streamBusyRef.current = false;
           ownTurnSessionIdRef.current = null;
@@ -4076,6 +4207,11 @@ export function ChatDetail() {
         // ★ [2026-11-14 · 订正 28] 本机的流**彻底收掉**了（终态帧 + ACK + 服务端关流）
         //   ⇒ 泵队列可以起下一轮了。
         streamBusyRef.current = false;
+        // ★ [T-447] 老路径这一轮彻底结束 ⇒ 清空「在跑的轮次控制器」引用。
+        //   ⚠️ 不清的话 `turnAcRef.current != null` 会永久为真（只在卸载/停止时 abort，不置 null）
+        //     ⇒ 首帧超时兜底的 `oldPathBusy` 判据恒真 ⇒ 兜底永远 skip_old_stream。
+        //   只清自己那一个（`=== turnAc`）：防误清后来新一轮已经换上的新控制器。
+        if (turnAcRef.current === turnAc) turnAcRef.current = null;
         // ★ [订正 30] 本端不再拥有任何一轮（喊停 / 断链 / 结束都走这里）
         //   ⇒ 「自动 attach」的判据复位。
         ownTurnSessionIdRef.current = null;
@@ -4091,7 +4227,7 @@ export function ChatDetail() {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [chatId, queryClient, handleStreamChunk, clearLocalRow, flushStreamingContent, freezeLocalRow, pendingKnowledgeRefs],
+    [chatId, queryClient, handleStreamChunk, clearLocalRow, flushStreamingContent, freezeLocalRow, pendingKnowledgeRefs, cancelFirstFrameWatchdog, armFirstFrameWatchdog],
   );
 
   // =========================================================================
@@ -4131,6 +4267,9 @@ export function ChatDetail() {
       // ★ [PC-阶段4] user 行落库 ⇒ 按 clientMsgId 原地 upsert（常驻订阅这条路也会收到）。
       onUserRowCreated: handleUserRowCreated,
       onChunk: (chunk, _cur) => {
+        // ★ [T-447] 常驻流有任何帧到达 ⇒ 取消「等首帧超时」看门狗。
+        firstFrameSeenRef.current = true;
+        cancelFirstFrameWatchdog();
         // ★ [2026-11-16] **认领这一帧的轮次身份**（常驻订阅路径）。
         //
         //   病根（安卓 6f5f523 · 真机 2026-11-16）：「认领 turnKey」的判据**只在
@@ -4211,9 +4350,10 @@ export function ChatDetail() {
       ac.abort();
       persistentSub.abort("navigate");
     };
-    // ⚠️ 只随 chatId 变化：effect 重跑 ⇒ 旧常驻流收回、新会话重建。
+    // ⚠️ 随 chatId（切会话重建）与 subscribeEpoch（T-447：首帧超时兜底判定
+    //    「服务端还在跑」时 bump 重建，带原游标 ⇒ 服务端回放）变化。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatId]);
+  }, [chatId, subscribeEpoch]);
 
   // =========================================================================
   // ★ 进场接回 (契约 L-41 ~ L-46 / L-49 / L-50 / L-57 / L-60 / 任务书 P-9)
@@ -4498,7 +4638,9 @@ export function ChatDetail() {
       );
       setAttachEpoch((e) => e + 1);
     });
-  }, [chatId]);
+    // ⚠️ [T-447] 补上 `persistentOn`：降级（true→false）后本 effect 要重跑才会重新
+    //    订阅「服务端起轮了」去做自动 attach（原来只有 [chatId]，降级后监听一直是空的）。
+  }, [chatId, persistentOn]);
 
   // =========================================================================
   // ★ 审批裁决 (契约 L-21 / L-22 / L-26 ~ L-30 / 任务书 P-10 / P-12 / P-14)
@@ -5755,6 +5897,8 @@ export function ChatDetail() {
       stream.abort("navigate");
       // ★ RC-7: 卸载 ⇒ 重连状态机也别再跑了 (铁律三: 用户停 = 真停)。
       turnAcRef.current?.abort();
+      // ★ [T-447] 组件卸载 ⇒ 首帧超时看门狗作废（不许卸载后 setState）。
+      cancelFirstFrameWatchdog();
       // ★ [批 G8] 延迟刷会话列表的定时器也要清 (别在卸载后还去 invalidate)。
       if (chatsRefreshTimerRef.current != null) {
         window.clearTimeout(chatsRefreshTimerRef.current);
