@@ -269,6 +269,8 @@ import { diffHistory } from "../lib/history-diff";
 //   原来流式行用 `streaming-<时间戳>-<随机>` ⇒ 终态换服务端行时 key 变化
 //   ⇒ React 卸载重建 ⇒ Markdown 缓存失效 ⇒ 整块重新排版。
 import { stableLocalRowId, assistantAnchorAfter, isLocalRowId } from "../lib/row-identity";
+// ★ [T-452-pc] 「按需拉思考明细」的请求闸口（纯函数）：只有服务端真 id 才发那个请求。
+import { canFetchMessagePhases } from "../lib/phases-request";
 // ★ [PC-20261207-08 · P0] **同 id 只留一条** —— 列表身份的最后一道闸（对齐安卓
 //   `MessageMerger.dedupeByIdKeepingRicher`：那边不兜会崩，React 不兜是两条气泡）。
 import { dedupeByIdKeepingRicher } from "../lib/dedupe-by-id";
@@ -968,7 +970,13 @@ export function ChatDetail() {
    * · 失败**静默**（不弹错）—— 明细拉不到不影响聊天（跟队列条同款降级）。
    */
   const loadPhasesFor = useCallback(async (messageId: string) => {
-    if (!messageId) return;
+    // ★ [T-452-pc] **请求闸口**：只有**服务端真 id**才发这个请求。
+    //   本地行（`local-assistant-…`）还没落库 ⇒ 拿它去请求 ⇒ 服务端把 :id 当
+    //   BigInt 解析 ⇒ `SyntaxError: Cannot convert … to a BigInt` ⇒ 500
+    //   （2026-12-23 真机事故：diag.log 三条 `[T-175] 拉思考明细失败`）。
+    //   ⇒ 这里**静默**返回：不发请求、不重试、不弹错（明细拉不到不影响聊天）。
+    //   ⚠️ 闸口在缓存读**之前** ⇒ 不合法的 id 既不进缓存也不进 loading 集合。
+    if (!canFetchMessagePhases(messageId)) return;
     if (phasesDetailCache[messageId]) return;                 // 已拉过
     if (phasesLoadingIds.has(messageId)) return;              // 正在拉
     setPhasesLoadingIds((prev) => {
