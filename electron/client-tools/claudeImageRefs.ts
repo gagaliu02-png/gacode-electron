@@ -324,15 +324,22 @@ export async function downloadImageTo(
       if (!res.body) throw new Error('下载失败: 响应没有 body');
       const reader = res.body.getReader();
       let total = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          throw new Error(`下载失败: 响应体超过上限 ${maxBytes}`);
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            throw new Error(`下载失败: 响应体超过上限 ${maxBytes}`);
+          }
+          await handle.write(value);
         }
-        await handle.write(value);
+      } catch (e) {
+        // ★ [T-505c OCR Medium] 读循环中途抛错（超限 / 写盘失败）也必须取消 reader，
+        //   否则响应流不排空、连接占着直到共用 deadline 到期。
+        try { await reader.cancel(); } catch { /* 已取消 */ }
+        throw e;
       }
     } finally {
       await handle.close();
