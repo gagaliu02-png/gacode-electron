@@ -167,8 +167,14 @@ export function isPrivateHost(hostname: string): boolean {
   if (g) {
     if (g.every((x) => x === 0)) return true;                  // :: / 0:0:...:0
     if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return true; // ::1
-    // ★ [T-505c OCR Medium] fc00::/7 的掩码是 0xfe00（原 0xffc0 只挡 fc00–fc3f，fd00::/8 漏了）
-    if (g[0] === 0xfe80 || (g[0] & 0xfe00) === 0xfc00) return true;      // fe80:: / fc00::/7
+    // ★ [T-505c OCR Medium] fc00::/7 掩码 0xfe00；fe80::/10 掩码 **0xffc0**（原 ===0xfe80
+    //   只挡 fe80:: 本身，fe90::–febf:: 全漏）；另挡组播 ff00::/8 与 NAT64/6to4/Teredo 过渡前缀。
+    if ((g[0] & 0xffc0) === 0xfe80) return true;                          // fe80::/10 链路本地
+    if ((g[0] & 0xfe00) === 0xfc00) return true;                          // fc00::/7 ULA
+    if ((g[0] & 0xff00) === 0xff00) return true;                          // ff00::/8 组播
+    if (g[0] === 0x0064 && g[1] === 0xff9b) return true;                  // 64:ff9b::/96 NAT64
+    if (g[0] === 0x2002) return true;                                     // 2002::/16 6to4
+    if (g[0] === 0x2001 && g[1] === 0x0000) return true;                  // 2001::/32 Teredo
     // IPv4-compatible IPv6（`[::127.0.0.1]` 归一成 `[::7f00:1]`）⇒ 前 6 组全 0 视为内网/特殊
     if (g.slice(0, 6).every((x) => x === 0)) return true;
     if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
@@ -255,7 +261,9 @@ export async function downloadImageTo(
   //   169.254.169.254 会绕过 classifyRefUrl 的初检并把响应写盘（CC 随后 @file 读它）。
   //   ⇒ manual 逐跳校验 Location，最多 MAX_REDIRECT_HOPS 跳。
   let current = url;
-  let res: Response = null as unknown as Response;
+  let res: Response | undefined;
+  // 整个下载（含重定向）共用一个 deadline，而不是每跳重新计时
+  const signal = AbortSignal.timeout(timeoutMs);
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
     // ⚠️ 初始 URL 的 SSRF 判定在 classifyRefUrl / replaceImageUrlRefs 那一层（本函数不做初检，
     //    便于单测直接打本地 stub）；**重定向目标**必须逐跳校验（否则 302 绕过）。
@@ -266,11 +274,13 @@ export async function downloadImageTo(
       }
     }
     res = await fetch(current, {
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
       redirect: 'manual',
     });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location');
+      // 3xx 的 body 不消费 ⇒ 取消它，避免连接一直挂着直到超时
+      try { await res.body?.cancel(); } catch { /* 已取消 */ }
       if (!loc) throw new Error(`下载失败: HTTP ${res.status} 无 Location`);
       let next: string;
       try {
@@ -283,7 +293,8 @@ export async function downloadImageTo(
     }
     break;
   }
-  if (res && res.status >= 300 && res.status < 400) {
+  if (!res) throw new Error('下载失败: 未发起请求');
+  if (res.status >= 300 && res.status < 400) {
     throw new Error(`下载失败: 重定向次数过多（>${MAX_REDIRECT_HOPS}）`);
   }
   if (!res.ok) {
