@@ -51,6 +51,11 @@ export interface BackgroundStartInput {
   jobId?: string | null;
   /** 发起会话。 */
   sessionId?: string | null;
+  /**
+   * ★ [T-505c] 参考图片下载失败列表（由 executor 调 `replaceImageUrlRefs` 结果透传）。
+   *   仅用于给派单人回执里如实说明「有几张图没拿到」，不影响作业启动。
+   */
+  imageRefFailures?: string[];
 }
 
 /**
@@ -128,6 +133,10 @@ export function startBackgroundJob(input: BackgroundStartInput): ClientToolResul
     );
   }
   lines.push('作业会继续在后台跑，完成后结果会自动汇报给用户。');
+  // ★ [T-505c] 参考图下载失败不阻断派单，但要在派单回执里如实说明。
+  if (input.imageRefFailures && input.imageRefFailures.length > 0) {
+    lines.push(`注意：${input.imageRefFailures.length} 张参考图片下载失败，已保留原 URL（Claude Code 可能无法直接查看）。`);
+  }
   if (persistentSessionId) {
     lines.push(`常驻会话 id: ${persistentSessionId}`);
     lines.push('这个会话会在空闲 5 分钟后自动关闭；需要提前关闭时用 pc_cc_close。');
