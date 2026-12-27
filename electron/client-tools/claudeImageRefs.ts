@@ -51,6 +51,9 @@ export const DEFAULT_MAX_BYTES = 12 * 1024 * 1024;
 /** 单次下载超时（默认 15s）。 */
 export const DEFAULT_TIMEOUT_MS = 15000;
 
+/** ★ [T-505c OCR High] 最多跟随多少次重定向（每一跳都重新过 SSRF 校验）。 */
+export const MAX_REDIRECT_HOPS = 3;
+
 /** content-type → 扩展名（只认这几种图片类型）。 */
 const MIME_EXT: Record<string, string> = {
   'image/png': '.png',
@@ -120,6 +123,8 @@ function isPrivateIpv4(ip: string): boolean {
   if (a === 10) return true;               // 私网
   if (a === 192 && b === 168) return true; // 私网
   if (a === 172 && b >= 16 && b <= 31) return true; // 私网
+  // ★ [T-505c OCR Medium] CGNAT 100.64.0.0/10（含阿里云元数据 100.100.100.200）
+  if (a === 100 && b >= 64 && b <= 127) return true;
   if (a === 169 && b === 254) return true; // 链路本地（含云元数据 169.254.169.254）
   if (a === 0) return true;                // 0.0.0.0
   return false;
@@ -148,7 +153,10 @@ function parseIpv6Groups(ip: string): number[] | null {
 
 /** 主机名是否属于「内网 / 回环 / 元数据」这类不能去下载的地址。 */
 export function isPrivateHost(hostname: string): boolean {
-  const h = String(hostname || '').toLowerCase().replace(/^\[/, '').replace(/\]$/, '');
+  // ★ [T-505c OCR Low] 去掉尾点（`localhost.` / `metadata.google.internal.` 是合法 DNS 名，
+  //   指向回环/元数据服务）
+  const h = String(hostname || '').toLowerCase()
+    .replace(/^\[/, '').replace(/\]$/, '').replace(/\.$/, '');
   if (!h) return true;
   if (h === 'localhost' || h.endsWith('.localhost')) return true;
   if (h === 'metadata.google.internal' || h === 'metadata.goog') return true;
@@ -159,7 +167,10 @@ export function isPrivateHost(hostname: string): boolean {
   if (g) {
     if (g.every((x) => x === 0)) return true;                  // :: / 0:0:...:0
     if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return true; // ::1
-    if (g[0] === 0xfe80 || (g[0] & 0xffc0) === 0xfc00) return true;      // fe80:: / fc00::/7
+    // ★ [T-505c OCR Medium] fc00::/7 的掩码是 0xfe00（原 0xffc0 只挡 fc00–fc3f，fd00::/8 漏了）
+    if (g[0] === 0xfe80 || (g[0] & 0xfe00) === 0xfc00) return true;      // fe80:: / fc00::/7
+    // IPv4-compatible IPv6（`[::127.0.0.1]` 归一成 `[::7f00:1]`）⇒ 前 6 组全 0 视为内网/特殊
+    if (g.slice(0, 6).every((x) => x === 0)) return true;
     if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
       const ipv4 = [
         (g[6] >> 8) & 0xff, g[6] & 0xff,
@@ -240,10 +251,41 @@ export async function downloadImageTo(
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-  const res = await fetch(url, {
-    signal: AbortSignal.timeout(timeoutMs),
-    redirect: 'follow',
-  });
+  // ★ [T-505c OCR High] SSRF：不能 `redirect:'follow'` —— 公网 URL 302 到 127.0.0.1 /
+  //   169.254.169.254 会绕过 classifyRefUrl 的初检并把响应写盘（CC 随后 @file 读它）。
+  //   ⇒ manual 逐跳校验 Location，最多 MAX_REDIRECT_HOPS 跳。
+  let current = url;
+  let res: Response = null as unknown as Response;
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+    // ⚠️ 初始 URL 的 SSRF 判定在 classifyRefUrl / replaceImageUrlRefs 那一层（本函数不做初检，
+    //    便于单测直接打本地 stub）；**重定向目标**必须逐跳校验（否则 302 绕过）。
+    if (hop > 0) {
+      const verdict = classifyRefUrl(current);
+      if (verdict.kind !== 'ok') {
+        throw new Error(`下载失败: 重定向目标不被允许（${verdict.kind === 'reject' ? verdict.reason : 'not-url'}）`);
+      }
+    }
+    res = await fetch(current, {
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'manual',
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) throw new Error(`下载失败: HTTP ${res.status} 无 Location`);
+      let next: string;
+      try {
+        next = new URL(loc, current).toString();
+      } catch {
+        throw new Error('下载失败: 重定向 Location 非法');
+      }
+      current = next;
+      continue;
+    }
+    break;
+  }
+  if (res && res.status >= 300 && res.status < 400) {
+    throw new Error(`下载失败: 重定向次数过多（>${MAX_REDIRECT_HOPS}）`);
+  }
   if (!res.ok) {
     throw new Error(`下载失败: HTTP ${res.status}`);
   }

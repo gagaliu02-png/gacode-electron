@@ -230,7 +230,9 @@ test('URL 扩展名推断与 classifyRefUrl 边界', () => {
   assert.equal(extFromUrl('https://a.com/x/noext?sig=1'), FALLBACK_EXT);
   assert.equal(classifyRefUrl('https://8.8.8.8/a.png').kind, 'ok');
   assert.equal(classifyRefUrl('http://172.32.0.1/a.png').kind, 'ok', '172.32 不是私网');
-  assert.equal(isPrivateHost('localhost.'), false);
+  // ★ [T-505c OCR Low] 尾点 FQDN 也是 localhost ⇒ true
+  assert.equal(isPrivateHost('localhost.'), true);
+  assert.equal(isPrivateHost('metadata.google.internal.'), true);
   assert.equal(isPrivateHost('127.0.0.1'), true);
   assert.equal(classifyRefUrl('参考图片').kind, 'skip');
 });
@@ -350,4 +352,46 @@ test('executor.ts 在 pc_claude 分支 await replaceImageUrlRefs；startBackgrou
   assert.ok(bg.includes('export function startBackgroundJob('), 'startBackgroundJob 仍同步');
   assert.ok(bg.includes('imageRefFailures'), '回执如实说明失败');
   assert.ok(claude.includes('export function buildClaudeInvocation('), '同步契约未改');
+});
+
+
+// ===========================================================================
+// 4. [T-505c OCR] SSRF 加固回归：fc00::/7 掩码 / CGNAT / IPv4-compatible / 重定向逐跳
+// ===========================================================================
+
+test('SSRF：fd00::/8（ULA）、100.64/10（CGNAT 含云元数据）、[::127.0.0.1] 都被拒', () => {
+  assert.equal(classifyRefUrl('http://[fd00::1]/a.png').kind, 'reject');
+  assert.equal(classifyRefUrl('http://[fc40::1]/a.png').kind, 'reject');
+  assert.equal(classifyRefUrl('http://100.100.100.200/latest/meta-data/').kind, 'reject');
+  assert.equal(classifyRefUrl('http://100.64.0.1/a.png').kind, 'reject');
+  assert.equal(classifyRefUrl('http://[::127.0.0.1]/a.png').kind, 'reject');
+  // 公网 IPv6 仍放行
+  assert.equal(classifyRefUrl('https://[2001:4860:4860::8888]/a.png').kind, 'ok');
+});
+
+test('downloadImageTo 重定向：公网 302 到内网 ⇒ 拒绝（不 follow）', async () => {
+  const cwd = tmpdir();
+  const dest = path.join(cwd, REF_DIR_NAME, 'redir.png');
+  let innerHit = 0;
+  let innerUrl = '';
+  const inner = await startStub((req, res) => {
+    innerHit += 1;
+    res.writeHead(200, { 'content-type': 'image/png' });
+    res.end(Buffer.from([0x89, 0x50]));
+  });
+  innerUrl = `${inner.base}/a.png`;
+  const outer = await startStub((req, res) => {
+    res.writeHead(302, { location: innerUrl });
+    res.end();
+  });
+  try {
+    await assert.rejects(
+      () => downloadImageTo(`${outer.base}/x.png`, dest),
+      /重定向目标不被允许/,
+    );
+    assert.equal(innerHit, 0, '绝不跟到内网目标');
+  } finally {
+    await outer.close();
+    await inner.close();
+  }
 });
