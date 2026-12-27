@@ -298,10 +298,13 @@ export async function downloadImageTo(
     throw new Error(`下载失败: 重定向次数过多（>${MAX_REDIRECT_HOPS}）`);
   }
   if (!res.ok) {
+    // ★ [T-505c OCR Low] 抛错前释放响应 body（不释放会让连接占着直到共用的 deadline 到期）
+    try { await res.body?.cancel(); } catch { /* 已取消 */ }
     throw new Error(`下载失败: HTTP ${res.status}`);
   }
   const lenRaw = res.headers.get('content-length');
   if (lenRaw != null && Number(lenRaw) > maxBytes) {
+    try { await res.body?.cancel(); } catch { /* 已取消 */ }
     throw new Error(`下载失败: content-length ${lenRaw} 超过上限 ${maxBytes}`);
   }
 
