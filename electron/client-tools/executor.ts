@@ -52,6 +52,9 @@ import {
   jobStop,
   startBackgroundJob,
 } from './backgroundJobs.ts';
+// ★ [T-505c] 把 pc_claude 任务里的「参考图片：<url>」落成本机文件 ⇒ 换成 @<本地路径>
+//   （`claude -p` 不会自己去下载 URL ⇒ 不落盘它就看不到图）。
+import { replaceImageUrlRefs } from './claudeImageRefs.ts';
 import { pcBrowserOpen, pcBrowserSnapshot, pcBrowserAct, pcBrowserClose, pcBrowserFocus, pcBrowserShot, pcBrowserBack, pcBrowserWindow, pcBrowserDiagnose, pcBrowserTabs } from './browser.ts';
 import { listClaudeSessions, readTranscriptTail, summarizeSession, transcriptPath, waitForFirstAssistantReply } from './claudeCodeSession.ts';
 import { findSession, sendPeerMessage, sendPeerAppend, sendPeerControl } from './claudeCodePeer.ts';
@@ -1688,12 +1691,34 @@ export async function executeClientTool(
   // ★ [2026-11-13 · 订正 27] 后台作业四个分支（L-27a）。
   //   「起作业」**立即返回**（不 await 端侧回传）⇒ 模型这一轮不被堵住。
   if (isBackgroundStartTool(tool)) {
+    let bgArgs = args;
+    let imageRefFailures: string[] | undefined;
+    // ★ [T-505c] 只有 `pc_claude` 且任务里真有「参考图片：<url>」行时才 await 下载。
+    //   `CliService.buildInvocation` 是同步契约 ⇒ 不能把下载塞进 claudeService.ts；
+    //   这里已经在 async 上下文里，且其余工具/无图行完全不引入 await 延迟。
+    //   ⚠️ 复制一份 args（不原地改调用方的对象）—— 审计/日志仍读原始 req.args。
+    //   ⚠️ 下载目录必须用**与 spawn cwd 同一口径**（`args.cwd` 优先，其次派单 cwd），
+    //      否则相对引用 `.studio-cc-refs/...` 会指向别的目录。
+    if (tool === 'pc_claude') {
+      const task = str(args, 'task');
+      if (task && task.includes('参考图片：')) {
+        const argCwd = str(args, 'cwd') || cwd;
+        const rewritten = await replaceImageUrlRefs(task, { cwd: argCwd });
+        bgArgs = { ...(args || {}), task: rewritten.text };
+        peerLog('cc-image-refs', JSON.stringify({
+          files: rewritten.files.length,
+          failures: rewritten.failures.length,
+        }));
+        imageRefFailures = rewritten.failures;
+      }
+    }
     return startBackgroundJob({
       tool,
-      args,
+      args: bgArgs,
       cwd,
       jobId: opts?.pendingId ?? null,
       sessionId: opts?.sessionId ?? null,
+      imageRefFailures,
     });
   }
   if (isJobControlTool(tool)) {
