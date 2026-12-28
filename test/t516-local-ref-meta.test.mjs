@@ -93,6 +93,25 @@ const metaUrl = (server, p, extra = '') =>
 const jsonOf = (res) => JSON.parse(res.body);
 
 // ===========================================================================
+// M0b ★ [T-516 ocr Low] sha256FileAsync 行为（跨平台都跑）：与同步版同结果；缺文件 reject
+// ===========================================================================
+test('M0b sha256FileAsync 与同步 sha256File 同结果；缺文件 reject', async () => {
+  const { sha256File, sha256FileAsync } = await import('../electron/client-tools/fileMeta.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't516-async-'));
+  try {
+    const f = path.join(tmp, 'x.txt');
+    fs.writeFileSync(f, 'hello t516 async hash', 'utf8');
+    const sync = sha256File(f);
+    const async_ = await sha256FileAsync(f);
+    assert.equal(async_, sync, '异步流式哈希必须与同步版一致');
+    assert.equal(async_, crypto.createHash('sha256').update('hello t516 async hash').digest('hex'));
+    await assert.rejects(() => sha256FileAsync(path.join(tmp, 'nope.txt')), '缺文件必须 reject');
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+  }
+});
+
+// ===========================================================================
 // M0 常量导出
 // ===========================================================================
 test('M0 LOCAL_PREVIEW_META_PATH = /meta（导出常量）', () => {
@@ -312,12 +331,17 @@ test('M8 源码接线（剥注释后查代码）：LOCAL_PREVIEW_META_PATH 导�
   assert.ok(code.includes("from './fileMeta.ts'"));
   assert.ok(code.includes('MAX_LOCAL_REF_BYTES'), '代码里必须真的引用 20MB 上限常量');
   // ★ [T-516 ocr Medium] sha256 不能同步阻塞主进程：用 createReadStream + createHash 的异步流式实现
-  assert.ok(code.includes('sha256FileAsync'), '必须从 fileMeta 引入异步流式哈希（单一真源）');
+  // ★ [T-516 ocr Low] 断言 import 语句本身带 sha256FileAsync（别只查 token 出现）
+  assert.ok(
+    /import\s*\{[^}]*\bsha256FileAsync\b[^}]*\}\s*from\s*['"]\.\/fileMeta\.ts['"]/.test(code),
+    '必须从 fileMeta.ts import sha256FileAsync（单一真源）',
+  );
   assert.ok(code.includes('sha256FileAsync(realTarget)'), '必须走异步流式哈希');
   assert.ok(!/sha256File\(/.test(code), '不得调用同步 sha256File（阻塞主进程）');
   const fm = stripComments(readSrc('electron/client-tools/fileMeta.ts'));
   assert.ok(fm.includes('export function sha256FileAsync'), 'fileMeta.ts 应导出异步流式 sha256FileAsync');
-  assert.ok(fm.includes('createReadStream(abs)'), '异步流式读实现在 fileMeta.ts');
+  // ★ [T-516 ocr Low] 不锁参数名（abs 改名不该红）
+  assert.ok(/createReadStream\(\w+\)/.test(fm), '异步流式读实现在 fileMeta.ts');
   // 只读：剥注释后再查写盘 API
   for (const w of ['writeFileSync', 'writeFile(', 'appendFile', 'createWriteStream']) {
     assert.ok(!code.includes(w), `只读服务不得写盘（发现 ${w}）`);
