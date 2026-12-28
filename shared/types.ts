@@ -272,6 +272,25 @@ export interface GacodeBridge {
      */
     capabilities?: () => Promise<string>;
 
+    /**
+     * ★ [T-506-S3] 本机只读 loopback 预览服务快照（地址 + 令牌 + 白名单）。
+     * ⚠️ 未起服务 ⇒ `{ ok:false, info:null }`（渲染层按「本机不可达」显示）。
+     */
+    localPreviewInfo?: () => Promise<{
+      ok: boolean;
+      info: {
+        origin: string;
+        port: number;
+        token: string;
+        paths: string[];
+      } | null;
+    }>;
+
+    /** ★ [T-506-S3] 把一个本机路径登记进预览白名单（只服务登记过的 path 及其同目录资源）。 */
+    localPreviewRegister?: (
+      path: string,
+    ) => Promise<{ ok: boolean; index?: number; error?: string }>;
+
     /** 设备通道状态 + 闸门状态（UI 显示「我的电脑：xx（在线 / 离线）」）。 */
     status: () => Promise<ClientToolStatus>;
 

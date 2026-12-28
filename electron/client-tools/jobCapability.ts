@@ -95,7 +95,7 @@ export function probeJobExecutor(): JobCapabilityProbe {
  *              `mcodeCode` = 本机 MCode bridge 在跑且 CLI 可用（T-306-mcode，独立键）。
  */
 export function buildCapabilityString(
-  flags: { pty: boolean; job: boolean; browser?: boolean; claudeCode?: boolean; qmt?: boolean; bash?: boolean; powershell?: boolean; mcodeCode?: boolean; mcp?: boolean },
+  flags: { pty: boolean; job: boolean; browser?: boolean; claudeCode?: boolean; qmt?: boolean; bash?: boolean; powershell?: boolean; mcodeCode?: boolean; mcp?: boolean; localPreview?: boolean },
 ): string {
   const parts = ['client-tools=1'];
   if (flags.pty) parts.push('pty=1');
@@ -126,5 +126,9 @@ export function buildCapabilityString(
   //   ⇒ 服务端才会下发 `pc_mcp_call`（transport:'client' 绑定的执行端）。
   //   ⚠️ 不声明 ⇒ 派单必然失败 ⇒ 整轮空转，与 pty/bash 同口径。
   if (flags.mcp) parts.push('mcp=1');
+  // ★ [T-506-S3] 本机只读 loopback 预览服务在跑才声明 `local-preview=1`
+  //   （画布 PreviewModal 据此知道「这台 PC 可被 iframe 直读本机文件」）。
+  //   ⚠️ 服务起不来（端口被占等）⇒ 不声明 ⇒ 画布显示「本机不可达」，不是假装有。
+  if (flags.localPreview) parts.push('local-preview=1');
   return parts.join(',');
 }

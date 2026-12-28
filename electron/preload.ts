@@ -216,6 +216,11 @@ contextBridge.exposeInMainWorld('gacode', {
     /** ★ [T-046] **主进程那份完整能力串** —— 跟设备注册上报的完全一致（含 claude-code / job / browser）。 */
     capabilities: (): Promise<string> =>
       ipcRenderer.invoke('gacode:client-tool-capabilities'),
+    /** ★ [T-506-S3] 本机只读预览服务快照（地址 + 令牌 + 白名单）。 */
+    localPreviewInfo: () => ipcRenderer.invoke('gacode:local-preview-info'),
+    /** ★ [T-506-S3] 登记一个预览白名单路径。 */
+    localPreviewRegister: (path: string) =>
+      ipcRenderer.invoke('gacode:local-preview-register', path),
     status: () => ipcRenderer.invoke('gacode:client-tool-status'),
     setGate: (next: { masterEnabled?: boolean; killSwitch?: boolean }) =>
       ipcRenderer.invoke('gacode:client-tool-set-gate', next),

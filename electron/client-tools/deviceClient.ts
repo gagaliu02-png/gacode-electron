@@ -64,6 +64,8 @@ import { bashExists } from './bashPath.ts';
 import { powershellExists } from './powershellPath.ts';
 // [client-mcp-poc] 本机 MCP provider 可用性（能力键 mcp=1 的判据）
 import { mcpAvailable } from './mcpProviders.ts';
+// ★ [T-506-S3] 本机只读 loopback 预览服务是否在跑（能力键 `local-preview=1` 的判据）
+import { isLocalPreviewRunning } from './localPreviewServer.ts';
 import { emitJobsChanged } from './jobView.ts';
 import type { JobReportPayload } from './jobReporter.ts';
 // ★ [2026-11-17] 解绑 / 登出 ⇒ 清掉上一账号在本机的作业 / 派单 / 审计记录。
@@ -415,8 +417,10 @@ export function deviceCapabilities(): string {
   const mcodeCode = _mcodeReady === true;
   // [client-mcp-poc] 本机配了至少一个可用 MCP provider 才声明 mcp=1。
   const mcp = mcpAvailable();
+  // ★ [T-506-S3] 本机只读 loopback 预览服务在跑才声明 local-preview=1。
+  const localPreview = isLocalPreviewRunning();
   _capabilitiesCache = buildCapabilityString({
-    pty, job: true, browser, claudeCode, qmt, bash, powershell, mcodeCode, mcp,
+    pty, job: true, browser, claudeCode, qmt, bash, powershell, mcodeCode, mcp, localPreview,
   });
   if (browser) {
     logDevice('浏览器池已接线 ⇒ 能力表声明 browser=1（pc_browser_* 可下发）');

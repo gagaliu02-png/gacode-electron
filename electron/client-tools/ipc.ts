@@ -62,6 +62,13 @@ import type { ProviderRuntimeStatus } from './mcpProviders.ts';
 import { syncMcpBindingsToCloud, readMcpBindingsFromCloud } from './mcpCloudSync.ts';
 import { mcodeStatus } from './mcodeBridge.ts';
 import { qmtAvailable } from './qmtBridge.ts';
+// ★ [T-506-S3] 本机只读 loopback 预览服务：渲染层/面板读「地址 + 令牌 + 白名单」、
+//   并可按需登记白名单条目（**必须走主进程的白名单**，渲染层不能自己拼文件 URL）。
+import {
+  getLocalPreviewInfo,
+  registerLocalPreviewPath,
+  type LocalPreviewInfo,
+} from './localPreviewServer.ts';
 
 /** 四类 MCP 相关服务的聚合状态（⛔ 只含白名单字段，无 command/env/token）。 */
 export interface McpStatusSnapshot {
@@ -227,6 +234,36 @@ export function registerClientToolIpc(): void {
   ipcMain.handle('gacode:client-tool-capabilities', async (): Promise<string> => {
     return deviceCapabilities();
   });
+
+  // ★ [T-506-S3] 本机只读 loopback 预览服务 —— 「地址 + 令牌 + 白名单」快照。
+  //   ⚠️ 服务未起（端口被占等）⇒ { ok:false, info:null }，渲染层按「本机不可达」显示。
+  ipcMain.handle(
+    'gacode:local-preview-info',
+    async (): Promise<{ ok: boolean; info: LocalPreviewInfo | null }> => {
+      try {
+        const info = getLocalPreviewInfo();
+        return { ok: !!info, info };
+      } catch (_) {
+        return { ok: false, info: null };
+      }
+    },
+  );
+
+  // ★ [T-506-S3] 把一条本机路径登记进预览白名单（只服务登记过的 path 及其同目录资源）。
+  //   ⛔ 路径形状校验 / 上限 / realpath 越界判定都在 localPreviewServer 里（fail-closed）。
+  ipcMain.handle(
+    'gacode:local-preview-register',
+    async (_e, candidate: unknown): Promise<{ ok: boolean; index?: number; error?: string }> => {
+      try {
+        const index = registerLocalPreviewPath(typeof candidate === 'string' ? candidate : '');
+        if (index === null) return { ok: false, error: 'preview_server_not_running' };
+        return { ok: true, index };
+      } catch (e) {
+        const code = (e as { code?: string })?.code || 'invalid_path';
+        return { ok: false, error: code };
+      }
+    },
+  );
 
   // —— [T-341 · MCP-3] MCP 服务状态面板（纯读快照，不启动任何服务）——
   ipcMain.handle('gacode:mcp-status', async (): Promise<McpStatusSnapshot> => collectMcpStatus());
