@@ -72,8 +72,14 @@ function rawRequest(port, { method = 'GET', path: reqPath = '/', headers = {} } 
 }
 
 /** 起一个带白名单文件的真实服务（仅 win32）。 */
+let nonWin32Skipped = 0; // ★ [T-506-S3 ocr Medium] 非 win32 跳过的服务用例计数（见文末平台说明）
+
 async function withServer(fn) {
-  if (process.platform !== 'win32') return;
+  // ★ [T-506-S3 ocr Medium] 非 win32 时显式 skip 标记（不能静默 return 让断言空转通过）
+  if (process.platform !== 'win32') {
+    nonWin32Skipped += 1;
+    return;
+  }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't506-s3-'));
   const dirA = path.join(tmp, 'site');
   const dirB = path.join(tmp, 'outside');
@@ -410,4 +416,14 @@ test('S3-13 接线：main.ts 起/关服务、deviceClient 用 isLocalPreviewRunn
   assert.ok(ipc.includes('gacode:local-preview-register'));
   const preload = readSrc('electron/preload.ts');
   assert.ok(preload.includes('gacode:local-preview-info'));
+});
+
+// ★ [T-506-S3 ocr Medium] 上面的服务/安全用例在本机（win32）必须真的执行；非 win32 CI 环境它们会被
+//   withServer 跳过（不计入通过），这里在 win32 下断言至少执行过 S3 用例（防将来被人误改成空转）。
+test('S3-platform 服务端安全用例在 win32 上必须真实执行（不允许静默空转）', () => {
+  if (process.platform !== 'win32') {
+    assert.ok(nonWin32Skipped > 0, '非 win32 平台：服务用例应被显式跳过并计数');
+    return;
+  }
+  assert.equal(nonWin32Skipped, 0, 'win32 上 withServer 不应跳过任何用例');
 });

@@ -93,6 +93,7 @@ export function probeJobExecutor(): JobCapabilityProbe {
  *              `bash` = 本机**有 Git Bash**（`bashPath.ts` 探测到 bash.exe，T-159）。
  *              `powershell` = 本机**有 PowerShell**（`powershellPath.ts` 探测到解释器，T-160）。
  *              `mcodeCode` = 本机 MCode bridge 在跑且 CLI 可用（T-306-mcode，独立键）。
+ *              `localPreview` = 本机只读 loopback 预览服务实际在监听（T-506-S3，`local-preview=1`）。
  */
 export function buildCapabilityString(
   flags: { pty: boolean; job: boolean; browser?: boolean; claudeCode?: boolean; qmt?: boolean; bash?: boolean; powershell?: boolean; mcodeCode?: boolean; mcp?: boolean; localPreview?: boolean },

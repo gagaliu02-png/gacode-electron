@@ -34,6 +34,10 @@ export const PC_META_VERSION = 1;
 /** 与 T-506-S1 content 契约同口径：本地引用文件 size 上限 20MB（哈希也按这个上限保护）。 */
 export const MAX_LOCAL_REF_BYTES = 20 * 1024 * 1024;
 
+/** ★ [T-506-S2 ocr Medium] `pc_list_dir(with_sha256)` 单次调用哈希总量预算（100MB）：
+ *  超出后剩余条目 sha256 标 skipped，避免大目录在主进程同步哈希阻塞事件循环。 */
+export const MAX_LOCAL_REF_SHA_BUDGET_BYTES = 100 * 1024 * 1024;
+
 /** 读工具默认字节上限（与 executor.ts 原值 200000 一致）。 */
 export const DEFAULT_MAX_BYTES = 200000;
 
@@ -88,11 +92,16 @@ export function sha256File(abs: string): string {
   return hash.digest('hex');
 }
 
+/** 内存字节的 sha256（已经读进内存的 buffer 用这个，避免二次读盘）。 */
+export function sha256Buffer(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
 /** stat + sha256 ⇒ 元信息（mtime 用 ISO 8601 字符串，与 S1 契约「时间戳串 ≤64 字符」一致）。 */
-export function statMeta(abs: string): FileMeta {
+export function statMeta(abs: string, buf?: Buffer): FileMeta {
   const st = fs.statSync(abs);
   return {
-    sha256: sha256File(abs),
+    sha256: buf ? sha256Buffer(buf) : sha256File(abs),
     size: st.size,
     mtime: new Date(st.mtimeMs).toISOString(),
   };
@@ -139,13 +148,19 @@ export function readFileTool(args: Record<string, unknown> | null, cwd: string |
     const slice = truncated ? buf.subarray(0, maxBytes) : buf;
     const content = encoding === 'base64' ? slice.toString('base64') : slice.toString('utf8');
     if (withMeta) {
-      // 哈希算的是**整文件**（不是截断后的片段）—— 指纹要代表本地文件本身
-      const meta: FileMeta = {
-        sha256: sha256File(abs),
-        size: buf.length,
-        mtime: new Date(st.mtimeMs).toISOString(),
-      };
+      // 哈希算的是**整文件**（不是截断后的片段）—— 指纹要代表本地文件本身。
+      // ★ [T-506-S2 ocr Medium] buf 已在内存 ⇒ 直接对 buf 哈希，不再二次读盘（sha256File 会重读整文件）。
+      const meta: FileMeta = statMeta(abs, buf);
       return ok({ stdout: buildPcMetaStdout({ meta, content, encoding, truncated }), exitCode: 0 });
+    }
+    if (encoding === 'base64') {
+      // ★ [T-506-S2 ocr Medium] base64 输出不能把文本说明拼进 stdout（会破坏可解码性）；
+      //   截断信息走 stderr（stdout 仍是纯 base64）。
+      return ok({
+        stdout: content,
+        ...(truncated ? { stderr: `[truncated] 文件共 ${buf.length} 字节，只返回前 ${maxBytes} 字节。` } : {}),
+        exitCode: 0,
+      });
     }
     const note = truncated
       ? `\n\n[truncated] 文件共 ${buf.length} 字节，只返回前 ${maxBytes} 字节。`
@@ -185,11 +200,8 @@ export function writeFileTool(args: Record<string, unknown> | null, cwd: string 
       size: st.size,
     };
     if (withMeta) {
-      const meta: FileMeta = {
-        sha256: sha256File(abs),
-        size: st.size,
-        mtime: new Date(st.mtimeMs).toISOString(),
-      };
+      // ★ [T-506-S2 ocr Medium] 刚写入的内容就在内存 ⇒ 直接对 content 的字节哈希，不再二次读盘
+      const meta: FileMeta = statMeta(abs, Buffer.from(content, 'utf8'));
       // ★ [T-506-S2] 按节点写入（with_meta 是服务端按 local_pc 节点解析后注入的）⇒ **不带 artifacts**：
       //   artifact(kind:'file') 会被 deviceClient 上传进交付中心（= 把本地正文副本传上云），
       //   而 Q4=A 红线是「本地引用节点只存元信息、正文不进云端」；上传到云端是 S4 用户显式动作。
@@ -220,6 +232,9 @@ export function listDirTool(args: Record<string, unknown> | null, cwd: string | 
   const recursive = bool(args, 'recursive');
   const maxEntries = num(args, 'max_entries') || 500;
   const withSha = bool(args, 'with_sha256');
+  // ★ [T-506-S2 ocr Medium] 给 with_sha256 设总字节预算：目录大时不在主进程同步哈希几百个 20MB 文件
+  //   （避免阻塞事件循环数分钟）；超预算的条目标 skipped。
+  let shaBudget = MAX_LOCAL_REF_SHA_BUDGET_BYTES;
   const lines: string[] = [];
   try {
     const walk = (dir: string, depth: number): void => {
@@ -247,7 +262,10 @@ export function listDirTool(args: Record<string, unknown> | null, cwd: string | 
             if (withSha) {
               if (st.size > MAX_LOCAL_REF_BYTES) {
                 info += ' sha256=(skipped: >20MB)';
+              } else if (st.size > shaBudget) {
+                info += ' sha256=(skipped: hash budget exceeded)';
               } else {
+                shaBudget -= st.size;
                 info += ` sha256=${sha256File(full)}`;
               }
             }

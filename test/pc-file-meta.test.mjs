@@ -58,8 +58,9 @@ test('S2e-2 encoding=base64 ⇒ 二进制按 base64 返回（截断按原始字�
   assert.equal(r.stdout, buf.toString('base64'));
 
   const cut = readFileTool({ path: p, encoding: 'base64', max_bytes: 4 }, null);
-  assert.ok(cut.stdout.startsWith(buf.subarray(0, 4).toString('base64')), cut.stdout);
-  assert.ok(cut.stdout.includes('[truncated]'), '截断说明与 utf8 分支同款追加');
+  // ★ [T-506-S2 ocr Medium] base64 截断说明走 stderr，stdout 仍是纯 base64（可解码）
+  assert.equal(cut.stdout, buf.subarray(0, 4).toString('base64'));
+  assert.ok(String(cut.stderr || '').includes('[truncated]'), '截断说明在 stderr，不污染 base64 stdout');
 });
 
 test('S2e-3 with_meta ⇒ 单行 JSON 信封（整文件 sha256/size/mtime + 正文）', () => {
