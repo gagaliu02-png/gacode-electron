@@ -50,6 +50,8 @@ import { ensureGaclawMcpConfigured } from './client-tools/gaclawMcpSetup';
 //   解析真实 CDP 端口 + 写进 provider env + 重启已跑的子进程。
 import { resolveCdpPortAsync } from './client-tools/cdpPort.ts';
 import { syncProviderCdpPort, shutdownProviders } from './client-tools/mcpProviders.ts';
+// ★ [T-506-S3] 本机只读 loopback 预览服务（画布 PreviewModal 用 iframe 直读 local_pc 文件）
+import { ensureLocalPreviewServer, stopLocalPreviewServer } from './client-tools/localPreviewServer.ts';
 
 // CommonJS 下 __dirname 已有,这里只是为了类型注释
 // const __filename = fileURLToPath(import.meta.url); // ESM 模式才需要
@@ -1483,6 +1485,8 @@ app.whenReady().then(async () => {
   //   ② 服务端能立刻知道本机离线（不留残余 SSE 连接）。
   app.on('will-quit', () => {
     try { deviceClient.disconnect(); } catch { /* ignore */ }
+    // ★ [T-506-S3] 关掉本机只读预览服务（生命周期跟随主进程，退出即关）
+    void stopLocalPreviewServer();
     // ★ [T-068] 关掉 peer inbox（删 key 文件）并清掉后台 job 的 timer。
     try { peerJobManager.stop(); } catch { /* ignore */ }
     try { releaseInstanceLock(instanceProfile.lockFile, INSTANCE_ID); } catch { /* ignore */ }
@@ -1506,6 +1510,15 @@ app.whenReady().then(async () => {
   registerOpenWithSystemIpc();
   // ★ [P3/P4 · 2026-11-12] 端侧执行 (`pc_*`) —— 执行 / 闸门 / 审计 / 设备通道。
   //   ⚠️ 必须在 app.whenReady() 之后 (要用 app.getPath('userData'))。
+  // ★ [T-506-S3] 先起本机只读 loopback 预览服务（只绑 127.0.0.1）—— 起在
+  //   registerClientToolIpc() 之前 ⇒ 能力串 `deviceCapabilities()` 里才带得上
+  //   `local-preview=1`。起不来（端口被占等）只记日志，绝不影响 PC 启动。
+  try {
+    const preview = await ensureLocalPreviewServer();
+    console.log(`[T-506-S3] 本机预览服务已起：${preview.origin}（只读 · 仅 127.0.0.1 · 令牌保护）`);
+  } catch (e) {
+    console.warn('[T-506-S3] 本机预览服务起不来（画布会显示「本机不可达」）:', (e as Error).message);
+  }
   registerClientToolIpc();
 
   // ★ [T-341 MCP-1] 把内置浏览器的真实 CDP 端口同步给「点点」（xhs-dots MCP）。
