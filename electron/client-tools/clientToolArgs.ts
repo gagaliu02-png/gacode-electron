@@ -122,9 +122,27 @@ const RULES: Record<string, Rule> = {
   pc_job_status: { required: ['job_id'], string: ['job_id'], minLength: { job_id: 1 } },
   pc_job_stop: { required: ['job_id'], string: ['job_id'], minLength: { job_id: 1 } },
   pc_shell: { required: ['command'], string: ['command', 'cwd'], minLength: { command: 1 }, maxLength: { command: 100000, cwd: 1000 } },
-  pc_read_file: { required: ['path'], string: ['path'], minLength: { path: 1 } },
-  pc_write_file: { required: ['path', 'content'], string: ['path', 'content'], minLength: { path: 1 } },
-  pc_list_dir: { required: ['path'], string: ['path'], minLength: { path: 1 } },
+  // ★ [T-506-S2] 文件类工具：只新增 with_meta / encoding / with_sha256 规则；
+  //   既有参数（max_bytes / overwrite / recursive / max_entries）的校验口径逐字不变。
+  pc_read_file: {
+    required: ['path'],
+    string: ['path', 'encoding'],
+    bool: ['with_meta'],
+    enum: { encoding: ['utf8', 'base64'] },
+    minLength: { path: 1 },
+  },
+  pc_write_file: {
+    required: ['path', 'content'],
+    string: ['path', 'content'],
+    bool: ['with_meta'],
+    minLength: { path: 1 },
+  },
+  pc_list_dir: {
+    required: ['path'],
+    string: ['path'],
+    bool: ['with_sha256'],
+    minLength: { path: 1 },
+  },
   pc_project: { string: ['path'] },
   pc_screenshot: { string: ['path'], bool: ['full_page'] },
   pc_open_path: { required: ['path'], string: ['path'], minLength: { path: 1 } },

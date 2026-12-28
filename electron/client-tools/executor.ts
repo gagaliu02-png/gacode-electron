@@ -65,6 +65,8 @@ import { stopClaudeBgSession } from './claudeBgSession.ts';
 import { buildCcReceipt, deliveryIdFromArgs } from './ccReceipt.ts';
 import { acquirePersistentSession, closePersistentSession, listPersistentSessions, setPersistentSessionBgId, touchPersistentSession } from './ccPersistentSession.ts';
 import { validateClientToolArgs } from './clientToolArgs.ts';
+// ★ [T-506-S2] pc_read_file / pc_write_file / pc_list_dir 的文件元信息 + base64 读取（纯 Node，可单测）
+import { readFileTool, writeFileTool, listDirTool } from './fileMeta.ts';
 // [client-mcp-poc] 端侧 MCP provider runner（本机 provider 配置 + 常驻子进程）
 import { callMcpTool } from './mcpProviders.ts';
 // ★ [T-344] xhs-dots 专用 P0 风控护栏（串行 / 冷却 / 限额 / 风险熔断）。
@@ -453,33 +455,16 @@ async function pcPowershell(
 // ===========================================================================
 // pc_read_file
 // ===========================================================================
+//
+// ★ [T-506-S2] 实现搬进 `./fileMeta.ts`（纯 Node，可单测）；这里只委托。
+//   新增能力：`with_meta`（stdout 换单行 JSON 信封：sha256/size/mtime + 正文）、
+//   `encoding:'base64'`（二进制按 base64 返回）。缺省行为与改前逐字一致。
 
 async function pcReadFile(
   args: Record<string, unknown> | null,
   cwd: string | null,
 ): Promise<ClientToolResult> {
-  const p = str(args, 'path');
-  if (!p) return fail('pc_read_file 缺 path');
-  const abs = path.resolve(cwd || '', p);
-  const maxBytes = num(args, 'max_bytes') || 200000;
-  try {
-    const st = fs.statSync(abs);
-    if (st.isDirectory()) return fail(`path 是目录，不是文件: ${abs}`);
-    const buf = fs.readFileSync(abs);
-    const truncated = buf.length > maxBytes;
-    const slice = truncated ? buf.subarray(0, maxBytes) : buf;
-    const text = slice.toString('utf8');
-    return ok({
-      stdout:
-        text +
-        (truncated
-          ? `\n\n[truncated] 文件共 ${buf.length} 字节，只返回前 ${maxBytes} 字节。`
-          : ''),
-      exitCode: 0,
-    });
-  } catch (e) {
-    return fail(`读取失败: ${(e as Error).message}`);
-  }
+  return readFileTool(args, cwd);
 }
 
 // ===========================================================================
@@ -490,33 +475,7 @@ async function pcWriteFile(
   args: Record<string, unknown> | null,
   cwd: string | null,
 ): Promise<ClientToolResult> {
-  const p = str(args, 'path');
-  const content = typeof (args || {}).content === 'string' ? (args as any).content : null;
-  if (!p) return fail('pc_write_file 缺 path');
-  if (content === null) return fail('pc_write_file 缺 content');
-  const abs = path.resolve(cwd || '', p);
-  const overwrite = bool(args, 'overwrite');
-  try {
-    if (fs.existsSync(abs) && !overwrite) {
-      return fail(`文件已存在（overwrite=false）: ${abs}`);
-    }
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, content, 'utf8');
-    const st = fs.statSync(abs);
-    const artifact: ClientToolArtifact = {
-      kind: 'file',
-      name: path.basename(abs),
-      path: abs,
-      size: st.size,
-    };
-    return ok({
-      stdout: `已写入 ${abs}（${st.size} 字节）`,
-      exitCode: 0,
-      artifacts: [artifact],
-    });
-  } catch (e) {
-    return fail(`写入失败: ${(e as Error).message}`);
-  }
+  return writeFileTool(args, cwd);
 }
 
 // ===========================================================================
@@ -527,44 +486,7 @@ async function pcListDir(
   args: Record<string, unknown> | null,
   cwd: string | null,
 ): Promise<ClientToolResult> {
-  const p = str(args, 'path');
-  if (!p) return fail('pc_list_dir 缺 path');
-  const abs = path.resolve(cwd || '', p);
-  const recursive = bool(args, 'recursive');
-  const maxEntries = num(args, 'max_entries') || 500;
-  const lines: string[] = [];
-  try {
-    const walk = (dir: string, depth: number) => {
-      if (lines.length >= maxEntries) return;
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(dir, { withFileTypes: true });
-      } catch (e) {
-        lines.push(`[无法读取] ${dir}: ${(e as Error).message}`);
-        return;
-      }
-      for (const ent of entries) {
-        if (lines.length >= maxEntries) return;
-        const full = path.join(dir, ent.name);
-        const rel = path.relative(abs, full) || ent.name;
-        if (ent.isDirectory()) {
-          lines.push(`${rel}/`);
-          if (recursive) walk(full, depth + 1);
-        } else {
-          let size = '';
-          try {
-            size = ` (${fs.statSync(full).size} B)`;
-          } catch (_) { /* 拿不到就空着 */ }
-          lines.push(`${rel}${size}`);
-        }
-      }
-    };
-    walk(abs, 0);
-    const head = lines.length >= maxEntries ? `（只列前 ${maxEntries} 项）\n` : '';
-    return ok({ stdout: head + (lines.join('\n') || '(空目录)'), exitCode: 0 });
-  } catch (e) {
-    return fail(`列目录失败: ${(e as Error).message}`);
-  }
+  return listDirTool(args, cwd);
 }
 
 // ===========================================================================
