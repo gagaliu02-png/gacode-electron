@@ -41,6 +41,12 @@
  *     返回 `{ ok:true, index, path }`（`index` 是条目序号，用于拼文件 URL）。
  *   · 文件 URL：`/t/<token>/f/<index>/<相对路径>`（`index` 后为空 = 登记的那个文件；
  *     非空 = 相对登记文件所在目录的资源，如 `style.css` / `sub/a.js`）。
+ *   · ★ [T-516] `GET /meta?token=…&path=<URL 编码的 Windows 绝对路径>[&light=1]` —— 只读元信息
+ *     （`{ ok:true, path, size, mtime, sha256, tooLarge? }`），给画布「刷新元信息」与面板打开时的
+ *     「本地已变更」轻量探测用。红线同样适用：必须精确 Origin + 正确 token + 合法 Windows 路径；
+ *     路径不在白名单 ⇒ 先按 `/register` 同权限级登记；`realpath` 越界 403；不存在 404；非文件 400。
+ *     只读：不写盘、不读回正文到响应里；`light=1` 不算哈希（sha256:null）；
+ *     默认算 sha256，但文件 > `MAX_LOCAL_REF_BYTES`（20MB）不哈希、返回 `{ sha256:null, tooLarge:true }`。
  *   · 另外主进程 / 渲染层也有直接接口：`getLocalPreviewInfo()` + IPC
  *     `gacode:local-preview-info`（给 Electron 侧将来复用；设备能力串另声明
  *     `local-preview=1`）。
@@ -55,6 +61,8 @@ import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
+// ★ [T-516] 20MB 上限与流式 sha256 复用 fileMeta.ts（单一真源，不另写一份）
+import { MAX_LOCAL_REF_BYTES, sha256File } from './fileMeta.ts';
 
 /** 固定默认端口（画布侧 `studio-preview.ts` 的 `LOCAL_PREVIEW_PORT` 必须与它一致）。 */
 export const DEFAULT_LOCAL_PREVIEW_PORT = 47611;
@@ -70,6 +78,9 @@ export const LOCAL_PREVIEW_REGISTER_PATH = '/register';
 
 /** 文件 URL 前缀：`/t/<token>/f/<index>/<rel...>`。 */
 export const LOCAL_PREVIEW_FILE_PREFIX = '/t/';
+
+/** ★ [T-516] 只读元信息路径（token + 精确 Origin + 合法路径；见头部说明）。 */
+export const LOCAL_PREVIEW_META_PATH = '/meta';
 
 /** 白名单条目上限（防无限增长）。 */
 export const MAX_LOCAL_PREVIEW_PATHS = 500;
@@ -354,6 +365,102 @@ export function startLocalPreviewServer(
       } catch (e) {
         sendJson(res, 400, { ok: false, error: 'invalid_path', message: (e as Error).message });
       }
+      return;
+    }
+
+    // ④b ★ [T-516] /meta —— 只读元信息（精确 Origin + token + 合法路径；不在白名单 ⇒ 先登记）
+    //   响应：{ ok:true, path, size, mtime, sha256, tooLarge? }；只读、不写盘、不回正文。
+    //   · light=1 ⇒ 不算哈希（sha256:null），给面板打开时的「本地已变更」轻量探测；
+    //   · 默认算 sha256；> MAX_LOCAL_REF_BYTES（20MB）不哈希 ⇒ { sha256:null, tooLarge:true }（不报错）。
+    if (pathname === LOCAL_PREVIEW_META_PATH) {
+      const origin = String(req.headers.origin || '').trim();
+      if (!origin || origin !== allowedOrigin) {
+        sendJson(res, 403, { ok: false, error: 'origin_not_allowed' });
+        return;
+      }
+      const presented = url.searchParams.get('token') || '';
+      if (!presented || !safeEqual(presented, token)) {
+        sendJson(res, 403, { ok: false, error: 'token_invalid' });
+        return;
+      }
+      const rawPath = url.searchParams.get('path') || '';
+      // ★ [T-516] 含 `..` 段一律拒（normalize 会把 `C:\a\..\b` 折叠成 `C:\b`；/meta 不接受这种
+      //   含糊路径，直接 400 invalid_path —— 比 /register 更严，不影响既有端点）
+      let normalized: string;
+      try {
+        if (rawPath.trim().split(/[\\/]+/).includes('..')) {
+          throw new Error('path contains .. segment');
+        }
+        normalized = normalizeLocalPreviewPath(rawPath);
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: 'invalid_path', message: (e as Error).message });
+        return;
+      }
+      // 路径未在白名单 ⇒ 先登记（与 /register 同权限级；超 MAX_LOCAL_PREVIEW_PATHS ⇒ 400）
+      if (entryIndex.get(entryKey(normalized)) === undefined) {
+        try {
+          registerPath(normalized);
+        } catch (e) {
+          sendJson(res, 400, {
+            ok: false,
+            error: (e as { code?: string }).code === 'TOO_MANY_PATHS' ? 'too_many_paths' : 'invalid_path',
+            message: (e as Error).message,
+          });
+          return;
+        }
+      }
+      // realpath 解析（软链）：登记路径所在目录 + 目标都要解析后再判越界
+      // （登记项本身是软链、解析后跑到登记目录之外 ⇒ 403，与文件路由同口径）
+      let realBaseDir: string;
+      let realTarget: string;
+      try {
+        realBaseDir = fs.realpathSync(path.win32.dirname(normalized));
+      } catch (_) {
+        sendJson(res, 404, { ok: false, error: 'not_found' });
+        return;
+      }
+      try {
+        realTarget = fs.realpathSync(normalized);
+      } catch (_) {
+        sendJson(res, 404, { ok: false, error: 'not_found' });
+        return;
+      }
+      if (!isInsideDir(realBaseDir, realTarget)) {
+        sendJson(res, 403, { ok: false, error: 'forbidden' });
+        return;
+      }
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(realTarget);
+      } catch (_) {
+        sendJson(res, 404, { ok: false, error: 'not_found' });
+        return;
+      }
+      if (!st.isFile()) {
+        // 目录 / 设备文件 / 管道：不当文件处理（不列目录）
+        sendJson(res, 400, { ok: false, error: 'not_a_file' });
+        return;
+      }
+      const mtime = new Date(st.mtimeMs).toISOString();
+      const base = { ok: true, path: normalized, size: st.size, mtime };
+      if (url.searchParams.get('light') === '1') {
+        sendJson(res, 200, { ...base, sha256: null });
+        return;
+      }
+      if (st.size > MAX_LOCAL_REF_BYTES) {
+        sendJson(res, 200, { ...base, sha256: null, tooLarge: true });
+        return;
+      }
+      let sha256: string;
+      try {
+        // 流式分块（fileMeta.sha256File）⇒ 不把 20MB 整块读进内存
+        sha256 = sha256File(realTarget);
+      } catch (_) {
+        // stat 与读之间文件被删 / 权限变化
+        sendJson(res, 404, { ok: false, error: 'not_found' });
+        return;
+      }
+      sendJson(res, 200, { ...base, sha256 });
       return;
     }
 
