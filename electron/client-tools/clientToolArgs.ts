@@ -216,9 +216,9 @@ export function validateClientToolArgs(tool: string, args: Record<string, unknow
     COMMON_INTERNAL_FIELDS.has(k) || k.includes('reply') || k.includes('receipt') || k.includes('envelope')
   ));
   const invalid: string[] = [];
-  // ★ [T-506-S5 M11 ocr Medium] 按「键是否存在」判（含 null/'' 也算违约出现），与 qmtBridge 的 forbidden 口径一致
+  // ★ [T-506-S5 M11 ocr Medium] 按「键是否存在」判（含 null/''/undefined 也算违约出现），与 qmtBridge 的 forbidden 口径一致
   for (const k of rule.forbidden || []) {
-    if (Object.prototype.hasOwnProperty.call(a, k) && a[k] !== undefined) invalid.push(k);
+    if (Object.prototype.hasOwnProperty.call(a, k)) invalid.push(k);
   }
   for (const k of rule.string || []) if (a[k] !== undefined && typeof a[k] !== 'string') invalid.push(k);
   for (const k of rule.bool || []) if (a[k] !== undefined && typeof a[k] !== 'boolean') invalid.push(k);
