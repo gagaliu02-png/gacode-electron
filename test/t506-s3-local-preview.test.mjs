@@ -71,13 +71,14 @@ function rawRequest(port, { method = 'GET', path: reqPath = '/', headers = {} } 
   });
 }
 
-/** 起一个带白名单文件的真实服务（仅 win32）。 */
-let nonWin32Skipped = 0; // ★ [T-506-S3 ocr Medium] 非 win32 跳过的服务用例计数（见文末平台说明）
+let nonWin32Skipped = 0; // 仅用于计数（非 win32 走 t.skip）
 
-async function withServer(fn) {
-  // ★ [T-506-S3 ocr Medium] 非 win32 时显式 skip 标记（不能静默 return 让断言空转通过）
+/** 起一个带白名单文件的真实服务（仅 win32）。 */
+async function withServer(t, fn) {
+  // ★ [T-506-S3 ocr Medium] 非 win32 时用 t.skip() 让 runner 报「跳过」而不是「通过」（防空转）
   if (process.platform !== 'win32') {
     nonWin32Skipped += 1;
+    if (t && typeof t.skip === 'function') t.skip('Windows-only local preview server test');
     return;
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't506-s3-'));
@@ -106,14 +107,14 @@ const fileUrl = (server, idx, rel = '') => {
 // ===========================================================================
 // S3-1 只绑 127.0.0.1
 // ===========================================================================
-test('S3-1 服务只绑 127.0.0.1（源码绝不 listen 0.0.0.0 / ::）', async () => {
+test('S3-1 服务只绑 127.0.0.1（源码绝不 listen 0.0.0.0 / ::）', async (t) => {
   const src = readSrc('electron/client-tools/localPreviewServer.ts');
   assert.ok(src.includes("LOCAL_PREVIEW_HOST = '127.0.0.1'"));
   assert.ok(src.includes('srv.listen(portWanted, LOCAL_PREVIEW_HOST'));
   assert.ok(!/listen\([^)]*['"]0\.0\.0\.0['"]/.test(src), '不许 listen 0.0.0.0');
   assert.ok(!/listen\([^)]*['"]::['"]/.test(src), '不许 listen ::');
   if (process.platform !== 'win32') return;
-  await withServer(async ({ server }) => {
+  await withServer(t, async ({ server }) => {
     assert.equal(server.origin, `http://127.0.0.1:${server.port}`);
     assert.equal(LOCAL_PREVIEW_HOST, '127.0.0.1');
   });
@@ -128,8 +129,8 @@ test('S3-1b 默认端口固定常量存在且合法（与 web studio-preview.ts 
 // ===========================================================================
 // S3-2 无 token / 错 token ⇒ 403
 // ===========================================================================
-test('S3-2 无 token / 错 token ⇒ 403', async () => {
-  await withServer(async ({ server, indexHtml }) => {
+test('S3-2 无 token / 错 token ⇒ 403', async (t) => {
+  await withServer(t, async ({ server, indexHtml }) => {
     const idx = server.registerPath(indexHtml);
     // 完全无 token（旧式 /f/ 路径）
     const noTok = await rawRequest(server.port, { path: `/f/${idx}` });
@@ -152,8 +153,8 @@ test('S3-2 无 token / 错 token ⇒ 403', async () => {
 // ===========================================================================
 // S3-3 越界 ⇒ 403
 // ===========================================================================
-test('S3-3 越界 ⇒ 403（../ 段、%2e%2e、软链出目录、其它盘/绝对段）', async () => {
-  await withServer(async ({ server, tmp, dirA, dirB, indexHtml }) => {
+test('S3-3 越界 ⇒ 403（../ 段、%2e%2e、软链出目录、其它盘/绝对段）', async (t) => {
+  await withServer(t, async ({ server, tmp, dirA, dirB, indexHtml }) => {
     const idx = server.registerPath(indexHtml);
     // 明文 .. 段（URL 归一化后也可能直接落到别的路径；直接拼原始路径绕过 new URL 归一化）
     const dotdot = await rawRequest(server.port, {
@@ -209,8 +210,8 @@ test('S3-3 越界 ⇒ 403（../ 段、%2e%2e、软链出目录、其它盘/绝�
 // ===========================================================================
 // S3-4 非 GET/HEAD ⇒ 405
 // ===========================================================================
-test('S3-4 非 GET/HEAD ⇒ 405', async () => {
-  await withServer(async ({ server, indexHtml }) => {
+test('S3-4 非 GET/HEAD ⇒ 405', async (t) => {
+  await withServer(t, async ({ server, indexHtml }) => {
     const idx = server.registerPath(indexHtml);
     const url = fileUrl(server, idx);
     for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
@@ -224,8 +225,8 @@ test('S3-4 非 GET/HEAD ⇒ 405', async () => {
 // ===========================================================================
 // S3-5 ACAO 精确；不放 X-Frame-Options / frame-ancestors
 // ===========================================================================
-test('S3-5 ACAO 精确 = https://www.gaga.sale；无 X-Frame-Options / frame-ancestors', async () => {
-  await withServer(async ({ server, indexHtml }) => {
+test('S3-5 ACAO 精确 = https://www.gaga.sale；无 X-Frame-Options / frame-ancestors', async (t) => {
+  await withServer(t, async ({ server, indexHtml }) => {
     const idx = server.registerPath(indexHtml);
     const url = fileUrl(server, idx);
     for (const origin of [ORIGIN, 'https://evil.example', 'http://127.0.0.1:3000', undefined]) {
@@ -245,8 +246,8 @@ test('S3-5 ACAO 精确 = https://www.gaga.sale；无 X-Frame-Options / frame-anc
 // ===========================================================================
 // S3-6 正常文件 200 + HEAD
 // ===========================================================================
-test('S3-6 正常文件 200（正文 / MIME / Content-Length）；HEAD 无正文', async () => {
-  await withServer(async ({ server, indexHtml }) => {
+test('S3-6 正常文件 200（正文 / MIME / Content-Length）；HEAD 无正文', async (t) => {
+  await withServer(t, async ({ server, indexHtml }) => {
     const idx = server.registerPath(indexHtml);
     const res = await rawRequest(server.port, { path: fileUrl(server, idx) });
     assert.equal(res.status, 200);
@@ -264,8 +265,8 @@ test('S3-6 正常文件 200（正文 / MIME / Content-Length）；HEAD 无正文
 // ===========================================================================
 // S3-7 /pair 只给精确 Origin
 // ===========================================================================
-test('S3-7 /pair：精确 Origin 才给 token/paths；无 / 其它 Origin 403；不返回文件内容', async () => {
-  await withServer(async ({ server, indexHtml }) => {
+test('S3-7 /pair：精确 Origin 才给 token/paths；无 / 其它 Origin 403；不返回文件内容', async (t) => {
+  await withServer(t, async ({ server, indexHtml }) => {
     server.registerPath(indexHtml);
     const ok = await rawRequest(server.port, {
       path: LOCAL_PREVIEW_PAIR_PATH,
@@ -293,8 +294,8 @@ test('S3-7 /pair：精确 Origin 才给 token/paths；无 / 其它 Origin 403；
 // ===========================================================================
 // S3-8 /register 需要 token + 精确 Origin；非法路径 400
 // ===========================================================================
-test('S3-8 /register：需要 token + 精确 Origin；非法路径 400；合法登记后可读', async () => {
-  await withServer(async ({ server, dirA }) => {
+test('S3-8 /register：需要 token + 精确 Origin；非法路径 400；合法登记后可读', async (t) => {
+  await withServer(t, async ({ server, dirA }) => {
     const extra = path.join(dirA, 'extra.txt');
     fs.writeFileSync(extra, 'hello extra', 'utf8');
     const noOrigin = await rawRequest(server.port, {
@@ -331,8 +332,8 @@ test('S3-8 /register：需要 token + 精确 Origin；非法路径 400；合法�
 // ===========================================================================
 // S3-9 Host 校验
 // ===========================================================================
-test('S3-9 Host 只认 127.0.0.1:<port>（防 DNS rebinding）', async () => {
-  await withServer(async ({ server, indexHtml }) => {
+test('S3-9 Host 只认 127.0.0.1:<port>（防 DNS rebinding）', async (t) => {
+  await withServer(t, async ({ server, indexHtml }) => {
     const idx = server.registerPath(indexHtml);
     const bad = await rawRequest(server.port, {
       path: fileUrl(server, idx),
@@ -352,8 +353,8 @@ test('S3-9 Host 只认 127.0.0.1:<port>（防 DNS rebinding）', async () => {
 // ===========================================================================
 // S3-10 不列目录
 // ===========================================================================
-test('S3-10 目录请求 ⇒ 403；未知路径 ⇒ 403', async () => {
-  await withServer(async ({ server, indexHtml }) => {
+test('S3-10 目录请求 ⇒ 403；未知路径 ⇒ 403', async (t) => {
+  await withServer(t, async ({ server, indexHtml }) => {
     const idx = server.registerPath(indexHtml);
     const dirAsRel = await rawRequest(server.port, { path: `/t/${server.token}/f/${idx}/` });
     // 目录 url 尾部斜杠 ⇒ 指向登记文件本身 ⇒ 200（等价文件），但不列目录
@@ -416,14 +417,4 @@ test('S3-13 接线：main.ts 起/关服务、deviceClient 用 isLocalPreviewRunn
   assert.ok(ipc.includes('gacode:local-preview-register'));
   const preload = readSrc('electron/preload.ts');
   assert.ok(preload.includes('gacode:local-preview-info'));
-});
-
-// ★ [T-506-S3 ocr Medium] 上面的服务/安全用例在本机（win32）必须真的执行；非 win32 CI 环境它们会被
-//   withServer 跳过（不计入通过），这里在 win32 下断言至少执行过 S3 用例（防将来被人误改成空转）。
-test('S3-platform 服务端安全用例在 win32 上必须真实执行（不允许静默空转）', () => {
-  if (process.platform !== 'win32') {
-    assert.ok(nonWin32Skipped > 0, '非 win32 平台：服务用例应被显式跳过并计数');
-    return;
-  }
-  assert.equal(nonWin32Skipped, 0, 'win32 上 withServer 不应跳过任何用例');
 });
