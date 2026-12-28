@@ -239,7 +239,7 @@ test('M5 /meta：非法路径 400 invalid_path；目录 400 not_a_file；不存�
     });
     assert.equal(missRes.status, 404);
     assert.equal(jsonOf(missRes).error, 'not_found');
-    });
+  });
 });
 
 // ===========================================================================
@@ -272,7 +272,7 @@ test('M6 /meta > 20MB：200 + tooLarge:true + sha256:null（不报错）', async
     });
     assert.equal(light.status, 200);
     assert.equal(jsonOf(light).sha256, null);
-     assert.equal(jsonOf(light).tooLarge, undefined, 'light=1 不应带 tooLarge');
+    assert.equal(jsonOf(light).tooLarge, undefined, 'light=1 不应带 tooLarge');
   });
 });
 
@@ -312,9 +312,12 @@ test('M8 源码接线（剥注释后查代码）：LOCAL_PREVIEW_META_PATH 导�
   assert.ok(code.includes("from './fileMeta.ts'"));
   assert.ok(code.includes('MAX_LOCAL_REF_BYTES'), '代码里必须真的引用 20MB 上限常量');
   // ★ [T-516 ocr Medium] sha256 不能同步阻塞主进程：用 createReadStream + createHash 的异步流式实现
+  assert.ok(code.includes('sha256FileAsync'), '必须从 fileMeta 引入异步流式哈希（单一真源）');
   assert.ok(code.includes('sha256FileAsync(realTarget)'), '必须走异步流式哈希');
-  assert.ok(code.includes('fs.createReadStream(abs)'), '异步流式读');
-  assert.ok(!code.includes('sha256File('), '不得调用同步 sha256File（阻塞主进程）');
+  assert.ok(!/sha256File\(/.test(code), '不得调用同步 sha256File（阻塞主进程）');
+  const fm = stripComments(readSrc('electron/client-tools/fileMeta.ts'));
+  assert.ok(fm.includes('export function sha256FileAsync'), 'fileMeta.ts 应导出异步流式 sha256FileAsync');
+  assert.ok(fm.includes('createReadStream(abs)'), '异步流式读实现在 fileMeta.ts');
   // 只读：剥注释后再查写盘 API
   for (const w of ['writeFileSync', 'writeFile(', 'appendFile', 'createWriteStream']) {
     assert.ok(!code.includes(w), `只读服务不得写盘（发现 ${w}）`);

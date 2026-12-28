@@ -92,6 +92,21 @@ export function sha256File(abs: string): string {
   return hash.digest('hex');
 }
 
+/**
+ * ★ [T-516] 异步流式 sha256（`fs.createReadStream` → `crypto.createHash`）：给本机预览服务
+ *   `GET /meta` 用（Electron 主进程里不能同步读整个 ≤20MB 文件，会阻塞 IPC/UI）。
+ *   与同步版 `sha256File` 同一实现口径（同一哈希流），只是不阻塞事件循环。
+ */
+export function sha256FileAsync(abs: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(abs);
+    stream.on('data', (chunk: string | Buffer) => hash.update(chunk));
+    stream.on('error', (err) => reject(err));
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
 /** 内存字节的 sha256（已经读进内存的 buffer 用这个，避免二次读盘）。 */
 export function sha256Buffer(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex');

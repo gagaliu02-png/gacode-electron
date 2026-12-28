@@ -61,23 +61,8 @@ import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
-// ★ [T-516] 20MB 上限复用 fileMeta.ts（单一真源）；sha256 在 /meta 里走**异步流式**（见 sha256FileAsync）
-import { MAX_LOCAL_REF_BYTES } from './fileMeta.ts';
-
-/**
- * ★ [T-516 ocr Medium] 异步流式 sha256（fs.createReadStream → crypto.createHash）：
- *   Electron 主进程里不能同步读整个 ≤20MB 文件（会阻塞 IPC/UI）；fileMeta.sha256File 是同步版
- *   （pc_read_file 的调用点可以接受），这里 /meta 改用本函数。
- */
-function sha256FileAsync(abs: string): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(abs);
-    stream.on('data', (chunk: string | Buffer) => hash.update(chunk));
-    stream.on('error', (err) => reject(err));
-    stream.on('end', () => resolve(hash.digest('hex')));
-  });
-}
+// ★ [T-516] 20MB 上限与哈希实现复用 fileMeta.ts（单一真源；/meta 用**异步流式** sha256FileAsync）
+import { MAX_LOCAL_REF_BYTES, sha256FileAsync } from './fileMeta.ts';
 
 /** 固定默认端口（画布侧 `studio-preview.ts` 的 `LOCAL_PREVIEW_PORT` 必须与它一致）。 */
 export const DEFAULT_LOCAL_PREVIEW_PORT = 47611;
