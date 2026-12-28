@@ -159,6 +159,7 @@ const RULES: Record<string, Rule> = {
     bool: ['recursive', 'with_sha256'],
     number: ['max_entries'],
     intRange: { max_entries: [1, 10000] },
+    forbidden: ['nodeId'],
     minLength: { path: 1 },
   },
   pc_project: { string: ['path'] },
@@ -215,8 +216,9 @@ export function validateClientToolArgs(tool: string, args: Record<string, unknow
     COMMON_INTERNAL_FIELDS.has(k) || k.includes('reply') || k.includes('receipt') || k.includes('envelope')
   ));
   const invalid: string[] = [];
+  // ★ [T-506-S5 M11 ocr Medium] 按「键是否存在」判（含 null/'' 也算违约出现），与 qmtBridge 的 forbidden 口径一致
   for (const k of rule.forbidden || []) {
-    if (a[k] !== undefined && a[k] !== null && a[k] !== '') invalid.push(k);
+    if (Object.prototype.hasOwnProperty.call(a, k) && a[k] !== undefined) invalid.push(k);
   }
   for (const k of rule.string || []) if (a[k] !== undefined && typeof a[k] !== 'string') invalid.push(k);
   for (const k of rule.bool || []) if (a[k] !== undefined && typeof a[k] !== 'boolean') invalid.push(k);

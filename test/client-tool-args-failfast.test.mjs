@@ -133,4 +133,12 @@ test('T-506-S5-M11-3 · nodeId 由服务端解析，端侧永不收：出现即�
   const bothWrite = validateClientToolArgs('pc_write_file', { path: 'C:\\a.txt', content: 'x', nodeId: '21' });
   assert.equal(bothWrite.ok, false, 'pc_write_file 同样永不收 nodeId');
   assert.ok(bothWrite.invalid.includes('nodeId'));
+  // ★ [T-506-S5 M11 ocr r2] pc_list_dir 同样加 forbidden；nodeId 出现即判非法（含 null / 空串，按「键存在」判）
+  for (const v of ['21', '', null]) {
+    const r2 = validateClientToolArgs('pc_list_dir', { path: 'C:\\d', nodeId: v });
+    assert.equal(r2.ok, false, `pc_list_dir nodeId=${JSON.stringify(v)} 应判非法`);
+    assert.ok(r2.invalid.includes('nodeId'));
+  }
+  // 不传 nodeId ⇒ 正常通过
+  assert.equal(validateClientToolArgs('pc_list_dir', { path: 'C:\\d' }).ok, true);
 });
