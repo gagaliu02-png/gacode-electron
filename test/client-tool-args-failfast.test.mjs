@@ -71,3 +71,40 @@ test('T-119-4 · pc_cc_sessions/read/append 不放行任何传输字段（服务
     assert.ok(r.unknown.length > 0);
   }
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// [T-506-S5 M11] pc_read_file / pc_list_dir 补齐类型校验 + nodeId 契约注释
+//   契约：gaclaw client-execution.js 先把 nodeId 解析成 path 并删掉 nodeId 才派单，
+//   端侧永不收 nodeId ⇒ required 仍是 ['path']（无 nodeId 时按缺 path 拒，暴露链路违约）。
+// ═══════════════════════════════════════════════════════════════════════════
+
+test('T-506-S5-M11-1 · pc_read_file max_bytes / with_meta / encoding 类型校验', () => {
+  assert.equal(validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', max_bytes: 1024 }).ok, true,
+    'max_bytes number 应通过');
+  const badNum = validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', max_bytes: true });
+  assert.equal(badNum.ok, false, 'max_bytes bool 应被拒');
+  assert.ok(badNum.invalid.includes('max_bytes'));
+  const okStrNum = validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', max_bytes: '1024' });
+  assert.equal(okStrNum.ok, true, '与 number 规则同口径：数字字符串放行（fileMeta.num 会 parse）');
+  const badBool = validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', with_meta: 'yes' });
+  assert.equal(badBool.ok, false);
+  assert.ok(badBool.invalid.includes('with_meta'));
+});
+
+test('T-506-S5-M11-2 · pc_list_dir recursive(bool) / max_entries(number) 类型校验', () => {
+  assert.equal(validateClientToolArgs('pc_list_dir', { path: 'C:\\d', recursive: true, max_entries: 50 }).ok, true);
+  assert.equal(validateClientToolArgs('pc_list_dir', { path: 'C:\\d', recursive: 'true' }).ok, false,
+    'recursive 传字符串应被拒');
+  const badMax = validateClientToolArgs('pc_list_dir', { path: 'C:\\d', max_entries: false });
+  assert.equal(badMax.ok, false, 'max_entries bool 应被拒');
+  assert.ok(badMax.invalid.includes('max_entries'));
+});
+
+test('T-506-S5-M11-3 · nodeId 由服务端解析，端侧永不收：只给 nodeId 不给 path ⇒ 缺 path（fail-fast 暴露链路违约）', () => {
+  const r = validateClientToolArgs('pc_read_file', { nodeId: '21' });
+  assert.equal(r.ok, false);
+  assert.ok(r.missing.includes('path'), '缺 path 应判 missing（端侧不认 nodeId）');
+  // nodeId 不属于端侧公开参数：不在允许键集合里（unknown 只报内部字段形状，但 nodeId 不放开）
+  const both = validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', nodeId: '21' });
+  assert.equal(both.ok, true, 'path + nodeId 同时出现不因 nodeId 被拒（不引入新拒法；正常链路服务端已删 nodeId）');
+});

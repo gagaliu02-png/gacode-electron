@@ -124,10 +124,16 @@ const RULES: Record<string, Rule> = {
   pc_shell: { required: ['command'], string: ['command', 'cwd'], minLength: { command: 1 }, maxLength: { command: 100000, cwd: 1000 } },
   // ★ [T-506-S2] 文件类工具：只新增 with_meta / encoding / with_sha256 规则；
   //   既有参数（max_bytes / overwrite / recursive / max_entries）的校验口径逐字不变。
+  // ★ [T-506-S5 M11] nodeId 契约：画布本地引用节点的 `nodeId` 由服务端
+  //   `gaclaw/src/llm/client-execution.js` 先解析成节点绑定的本机 path 并删掉 nodeId 后才派单，
+  //   端侧**永不收 nodeId**（所以这里 required 是 ['path']，不放 nodeId；端侧若真收到 nodeId，
+  //   会因缺 path 判 missing —— 那是链路违约，应当 fail-fast 暴露而不是静默放行）。
+  //   同批补齐 max_bytes / recursive / max_entries 的类型校验（对应 gaclaw client-tools.js 的 schema）。
   pc_read_file: {
     required: ['path'],
     string: ['path', 'encoding'],
     bool: ['with_meta'],
+    number: ['max_bytes'],
     enum: { encoding: ['utf8', 'base64'] },
     minLength: { path: 1 },
   },
@@ -140,7 +146,8 @@ const RULES: Record<string, Rule> = {
   pc_list_dir: {
     required: ['path'],
     string: ['path'],
-    bool: ['with_sha256'],
+    bool: ['recursive', 'with_sha256'],
+    number: ['max_entries'],
     minLength: { path: 1 },
   },
   pc_project: { string: ['path'] },
