@@ -24,6 +24,12 @@ type Rule = {
   maxLength?: Record<string, number>
   /** 服务端 schema 的 anyOf：列出的键至少给一个（目前仅 pc_mcode_read 用）。 */
   anyOf?: string[][]
+  /**
+   * ★ [T-506-S5 M11 ocr Medium] 端侧**永不接收**的字段：出现即判非法（fail-fast）。
+   *   例：`nodeId`（画布本地引用节点）由服务端 `client-execution.js` 解析成 path 后删除才派单，
+   *   端侧收到它 ⇒ 链路违约（旧版/绕过服务端），应报错而不是静默放过。
+   */
+  forbidden?: string[]
   /** string | boolean 这类联合类型（目前仅 pc_mcode_send.resume 用）。 */
   stringOrBool?: string[]
   /** string[] 类型（目前仅 pc_mcode_send.files 用）。 */
@@ -134,13 +140,17 @@ const RULES: Record<string, Rule> = {
     string: ['path', 'encoding'],
     bool: ['with_meta'],
     number: ['max_bytes'],
+    // ★ [T-506-S5 M11 ocr Medium] 范围校验：0/负数/NaN/'abc' 会被 fileMeta 静默回退或截成 1 字节 ⇒ 副作用前拒
+    intRange: { max_bytes: [1, 104857600] },
     enum: { encoding: ['utf8', 'base64'] },
+    forbidden: ['nodeId'],
     minLength: { path: 1 },
   },
   pc_write_file: {
     required: ['path', 'content'],
     string: ['path', 'content'],
     bool: ['with_meta'],
+    forbidden: ['nodeId'],
     minLength: { path: 1 },
   },
   pc_list_dir: {
@@ -148,6 +158,7 @@ const RULES: Record<string, Rule> = {
     string: ['path'],
     bool: ['recursive', 'with_sha256'],
     number: ['max_entries'],
+    intRange: { max_entries: [1, 10000] },
     minLength: { path: 1 },
   },
   pc_project: { string: ['path'] },
@@ -204,6 +215,9 @@ export function validateClientToolArgs(tool: string, args: Record<string, unknow
     COMMON_INTERNAL_FIELDS.has(k) || k.includes('reply') || k.includes('receipt') || k.includes('envelope')
   ));
   const invalid: string[] = [];
+  for (const k of rule.forbidden || []) {
+    if (a[k] !== undefined && a[k] !== null && a[k] !== '') invalid.push(k);
+  }
   for (const k of rule.string || []) if (a[k] !== undefined && typeof a[k] !== 'string') invalid.push(k);
   for (const k of rule.bool || []) if (a[k] !== undefined && typeof a[k] !== 'boolean') invalid.push(k);
   for (const k of rule.number || []) if (a[k] !== undefined && typeof a[k] !== 'number' && typeof a[k] !== 'string') invalid.push(k);

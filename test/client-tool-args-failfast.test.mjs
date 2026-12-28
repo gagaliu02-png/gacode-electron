@@ -78,7 +78,7 @@ test('T-119-4 · pc_cc_sessions/read/append 不放行任何传输字段（服务
 //   端侧永不收 nodeId ⇒ required 仍是 ['path']（无 nodeId 时按缺 path 拒，暴露链路违约）。
 // ═══════════════════════════════════════════════════════════════════════════
 
-test('T-506-S5-M11-1 · pc_read_file max_bytes / with_meta / encoding 类型校验', () => {
+test('T-506-S5-M11-1 · pc_read_file max_bytes / with_meta / encoding 类型校验与范围校验', () => {
   assert.equal(validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', max_bytes: 1024 }).ok, true,
     'max_bytes number 应通过');
   const badNum = validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', max_bytes: true });
@@ -89,6 +89,20 @@ test('T-506-S5-M11-1 · pc_read_file max_bytes / with_meta / encoding 类型校�
   const badBool = validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', with_meta: 'yes' });
   assert.equal(badBool.ok, false);
   assert.ok(badBool.invalid.includes('with_meta'));
+  // ★ [T-506-S5 M11 ocr Medium] max_bytes 范围校验：0 / 负数 / NaN / 非数字串 副作用前拒
+  for (const badMax of [0, -1, NaN, 'abc', Infinity]) {
+    const r = validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', max_bytes: badMax });
+    assert.equal(r.ok, false, `max_bytes=${String(badMax)} 应被拒`);
+    assert.ok(r.invalid.includes('max_bytes'));
+  }
+  assert.equal(validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', max_bytes: 104857601 }).ok, false, '超上限应被拒');
+  // encoding 非法类型 / 非法枚举值
+  const badEncType = validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', encoding: 123 });
+  assert.equal(badEncType.ok, false, 'encoding 非字符串应被拒');
+  assert.ok(badEncType.invalid.includes('encoding'));
+  const badEncVal = validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', encoding: 'hex' });
+  assert.equal(badEncVal.ok, false, 'encoding 非枚举值应被拒');
+  assert.ok(badEncVal.invalid.includes('encoding'));
 });
 
 test('T-506-S5-M11-2 · pc_list_dir recursive(bool) / max_entries(number) 类型校验', () => {
@@ -98,13 +112,25 @@ test('T-506-S5-M11-2 · pc_list_dir recursive(bool) / max_entries(number) 类型
   const badMax = validateClientToolArgs('pc_list_dir', { path: 'C:\\d', max_entries: false });
   assert.equal(badMax.ok, false, 'max_entries bool 应被拒');
   assert.ok(badMax.invalid.includes('max_entries'));
+  // ★ [T-506-S5 M11 ocr Medium] max_entries 范围校验：0 / 负数 / 'abc' 副作用前拒
+  for (const bad of [0, -5, 'abc', NaN]) {
+    const r = validateClientToolArgs('pc_list_dir', { path: 'C:\\d', max_entries: bad });
+    assert.equal(r.ok, false, `max_entries=${String(bad)} 应被拒`);
+    assert.ok(r.invalid.includes('max_entries'));
+  }
+  assert.equal(validateClientToolArgs('pc_list_dir', { path: 'C:\\d', max_entries: 10001 }).ok, false, '超上限应被拒');
 });
 
-test('T-506-S5-M11-3 · nodeId 由服务端解析，端侧永不收：只给 nodeId 不给 path ⇒ 缺 path（fail-fast 暴露链路违约）', () => {
+test('T-506-S5-M11-3 · nodeId 由服务端解析，端侧永不收：出现即判非法（fail-fast 暴露链路违约）', () => {
   const r = validateClientToolArgs('pc_read_file', { nodeId: '21' });
   assert.equal(r.ok, false);
   assert.ok(r.missing.includes('path'), '缺 path 应判 missing（端侧不认 nodeId）');
-  // nodeId 不属于端侧公开参数：不在允许键集合里（unknown 只报内部字段形状，但 nodeId 不放开）
+  assert.ok(r.invalid.includes('nodeId'), 'nodeId 出现即判非法（端侧永不收）');
+  // ★ [T-506-S5 M11 ocr Medium] 带 path 的违约也同样拒（注释契约：端侧永不收 nodeId）
   const both = validateClientToolArgs('pc_read_file', { path: 'C:\\a.txt', nodeId: '21' });
-  assert.equal(both.ok, true, 'path + nodeId 同时出现不因 nodeId 被拒（不引入新拒法；正常链路服务端已删 nodeId）');
+  assert.equal(both.ok, false, 'path + nodeId 同时出现 ⇒ 判非法');
+  assert.ok(both.invalid.includes('nodeId'));
+  const bothWrite = validateClientToolArgs('pc_write_file', { path: 'C:\\a.txt', content: 'x', nodeId: '21' });
+  assert.equal(bothWrite.ok, false, 'pc_write_file 同样永不收 nodeId');
+  assert.ok(bothWrite.invalid.includes('nodeId'));
 });
