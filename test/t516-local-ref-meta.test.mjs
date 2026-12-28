@@ -100,11 +100,13 @@ test('M0b sha256FileAsync 与同步 sha256File 同结果；缺文件 reject', as
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't516-async-'));
   try {
     const f = path.join(tmp, 'x.txt');
-    fs.writeFileSync(f, 'hello t516 async hash', 'utf8');
+    // ★ [T-516 ocr Low] 载荷 > 默认 64KB 流分块，覆盖多 chunk 累加（22 字节只走一个 chunk）
+    const payload = Buffer.alloc(200 * 1024, 'a');
+    fs.writeFileSync(f, payload);
     const sync = sha256File(f);
     const async_ = await sha256FileAsync(f);
     assert.equal(async_, sync, '异步流式哈希必须与同步版一致');
-    assert.equal(async_, crypto.createHash('sha256').update('hello t516 async hash').digest('hex'));
+    assert.equal(async_, crypto.createHash('sha256').update(payload).digest('hex'));
     await assert.rejects(() => sha256FileAsync(path.join(tmp, 'nope.txt')), '缺文件必须 reject');
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* ignore */ }
