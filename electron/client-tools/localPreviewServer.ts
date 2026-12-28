@@ -46,7 +46,7 @@
  *     「本地已变更」轻量探测用。红线同样适用：必须精确 Origin + 正确 token + 合法 Windows 路径；
  *     路径不在白名单 ⇒ 先按 `/register` 同权限级登记；`realpath` 越界 403；不存在 404；非文件 400。
  *     只读：不写盘、不读回正文到响应里；`light=1` 不算哈希（sha256:null）；
- *     默认算 sha256，但文件 > `MAX_LOCAL_REF_BYTES`（20MB）不哈希、返回 `{ sha256:null, tooLarge:true }`。
+ *     默认**异步流式**算 sha256（不阻塞主进程），但文件 > `MAX_LOCAL_REF_BYTES`（20MB）不哈希、返回 `{ sha256:null, tooLarge:true }`。
  *   · 另外主进程 / 渲染层也有直接接口：`getLocalPreviewInfo()` + IPC
  *     `gacode:local-preview-info`（给 Electron 侧将来复用；设备能力串另声明
  *     `local-preview=1`）。
@@ -61,8 +61,23 @@ import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
-// ★ [T-516] 20MB 上限与流式 sha256 复用 fileMeta.ts（单一真源，不另写一份）
-import { MAX_LOCAL_REF_BYTES, sha256File } from './fileMeta.ts';
+// ★ [T-516] 20MB 上限复用 fileMeta.ts（单一真源）；sha256 在 /meta 里走**异步流式**（见 sha256FileAsync）
+import { MAX_LOCAL_REF_BYTES } from './fileMeta.ts';
+
+/**
+ * ★ [T-516 ocr Medium] 异步流式 sha256（fs.createReadStream → crypto.createHash）：
+ *   Electron 主进程里不能同步读整个 ≤20MB 文件（会阻塞 IPC/UI）；fileMeta.sha256File 是同步版
+ *   （pc_read_file 的调用点可以接受），这里 /meta 改用本函数。
+ */
+function sha256FileAsync(abs: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(abs);
+    stream.on('data', (chunk: string | Buffer) => hash.update(chunk));
+    stream.on('error', (err) => reject(err));
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
 
 /** 固定默认端口（画布侧 `studio-preview.ts` 的 `LOCAL_PREVIEW_PORT` 必须与它一致）。 */
 export const DEFAULT_LOCAL_PREVIEW_PORT = 47611;
@@ -396,19 +411,8 @@ export function startLocalPreviewServer(
         sendJson(res, 400, { ok: false, error: 'invalid_path', message: (e as Error).message });
         return;
       }
-      // 路径未在白名单 ⇒ 先登记（与 /register 同权限级；超 MAX_LOCAL_PREVIEW_PATHS ⇒ 400）
-      if (entryIndex.get(entryKey(normalized)) === undefined) {
-        try {
-          registerPath(normalized);
-        } catch (e) {
-          sendJson(res, 400, {
-            ok: false,
-            error: (e as { code?: string }).code === 'TOO_MANY_PATHS' ? 'too_many_paths' : 'invalid_path',
-            message: (e as Error).message,
-          });
-          return;
-        }
-      }
+      // ★ [T-516 ocr Medium] 先把 realpath / 越界 / isFile 校验做完，**通过后才登记白名单**：
+      //   否则 404 / 403 / 400 的失败请求也会占掉 MAX_LOCAL_PREVIEW_PATHS 名额、并泄漏进 /pair 的 paths。
       // realpath 解析（软链）：登记路径所在目录 + 目标都要解析后再判越界
       // （登记项本身是软链、解析后跑到登记目录之外 ⇒ 403，与文件路由同口径）
       let realBaseDir: string;
@@ -441,6 +445,17 @@ export function startLocalPreviewServer(
         sendJson(res, 400, { ok: false, error: 'not_a_file' });
         return;
       }
+      // 校验全过 ⇒ 登记进白名单（与 /register 同权限级，幂等；超 MAX_LOCAL_PREVIEW_PATHS ⇒ 400）
+      try {
+        registerPath(normalized);
+      } catch (e) {
+        sendJson(res, 400, {
+          ok: false,
+          error: (e as { code?: string }).code === 'TOO_MANY_PATHS' ? 'too_many_paths' : 'invalid_path',
+          message: (e as Error).message,
+        });
+        return;
+      }
       const mtime = new Date(st.mtimeMs).toISOString();
       const base = { ok: true, path: normalized, size: st.size, mtime };
       if (url.searchParams.get('light') === '1') {
@@ -453,8 +468,8 @@ export function startLocalPreviewServer(
       }
       let sha256: string;
       try {
-        // 流式分块（fileMeta.sha256File）⇒ 不把 20MB 整块读进内存
-        sha256 = sha256File(realTarget);
+        // ★ [T-516 ocr Medium] 异步流式 sha256（不阻塞主进程事件循环、不把整文件读进内存）
+        sha256 = await sha256FileAsync(realTarget);
       } catch (_) {
         // stat 与读之间文件被删 / 权限变化
         sendJson(res, 404, { ok: false, error: 'not_found' });

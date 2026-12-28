@@ -208,7 +208,7 @@ test('M4 /meta：无 token / 错 token ⇒ 403 token_invalid；错/无 Origin �
 // M5 非法路径 / 目录 / 不存在
 // ===========================================================================
 test('M5 /meta：非法路径 400 invalid_path；目录 400 not_a_file；不存在 404', async (t) => {
-  await withServer(t, async ({ server, dir, indexHtml }) => {
+  await withServer(t, async ({ server, dir }) => {
     for (const bad of ['relative/a.html', 'C:\\a\\..\\b.html', 'C:\\a\\bad\u0000.html', '']) {
       const res = await rawRequest(server.port, {
         path: `${LOCAL_PREVIEW_META_PATH}?token=${encodeURIComponent(server.token)}&path=${encodeURIComponent(bad)}`,
@@ -239,8 +239,7 @@ test('M5 /meta：非法路径 400 invalid_path；目录 400 not_a_file；不存�
     });
     assert.equal(missRes.status, 404);
     assert.equal(jsonOf(missRes).error, 'not_found');
-    void indexHtml;
-  });
+    });
 });
 
 // ===========================================================================
@@ -273,6 +272,7 @@ test('M6 /meta > 20MB：200 + tooLarge:true + sha256:null（不报错）', async
     });
     assert.equal(light.status, 200);
     assert.equal(jsonOf(light).sha256, null);
+     assert.equal(jsonOf(light).tooLarge, undefined, 'light=1 不应带 tooLarge');
   });
 });
 
@@ -296,12 +296,54 @@ test('M7 /meta 非 GET/HEAD（POST / PUT / DELETE / OPTIONS）⇒ 405', async (t
 // ===========================================================================
 // M8 源码红线：import 单一真源（fileMeta 的 20MB / sha256File），不写盘
 // ===========================================================================
-test('M8 源码接线：LOCAL_PREVIEW_META_PATH 导出 + 复用 fileMeta 的 MAX_LOCAL_REF_BYTES / sha256File', () => {
-  const src = readSrc('electron/client-tools/localPreviewServer.ts');
-  assert.ok(src.includes("export const LOCAL_PREVIEW_META_PATH = '/meta'"));
-  assert.ok(src.includes("from './fileMeta.ts'"));
-  assert.ok(src.includes('MAX_LOCAL_REF_BYTES'));
-  assert.ok(src.includes('sha256File(realTarget)'));
-  assert.ok(!src.includes('writeFileSync'), '只读服务不得写盘');
-  assert.ok(!src.includes('createWriteStream'), '只读服务不得写盘');
+/**
+ * ★ [T-516 ocr Low] 先剥注释再查「代码里真的用到」：
+ *   直接 `src.includes('MAX_LOCAL_REF_BYTES')` 会被头注释里的同名文字蒙混过关。
+ */
+function stripComments(src) {
+  return String(src)
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+}
+
+test('M8 源码接线（剥注释后查代码）：LOCAL_PREVIEW_META_PATH 导出 + 复用 fileMeta 的 MAX_LOCAL_REF_BYTES；异步流式 sha256；不写盘', () => {
+  const code = stripComments(readSrc('electron/client-tools/localPreviewServer.ts'));
+  assert.ok(code.includes("export const LOCAL_PREVIEW_META_PATH = '/meta'"));
+  assert.ok(code.includes("from './fileMeta.ts'"));
+  assert.ok(code.includes('MAX_LOCAL_REF_BYTES'), '代码里必须真的引用 20MB 上限常量');
+  // ★ [T-516 ocr Medium] sha256 不能同步阻塞主进程：用 createReadStream + createHash 的异步流式实现
+  assert.ok(code.includes('sha256FileAsync(realTarget)'), '必须走异步流式哈希');
+  assert.ok(code.includes('fs.createReadStream(abs)'), '异步流式读');
+  assert.ok(!code.includes('sha256File('), '不得调用同步 sha256File（阻塞主进程）');
+  // 只读：剥注释后再查写盘 API
+  for (const w of ['writeFileSync', 'writeFile(', 'appendFile', 'createWriteStream']) {
+    assert.ok(!code.includes(w), `只读服务不得写盘（发现 ${w}）`);
+  }
+});
+
+// ===========================================================================
+// M9 ★ [T-516 ocr Medium] 失败请求不得污染白名单（登记必须在校验通过之后）
+// ===========================================================================
+test('M9 /meta 失败请求（不存在 / 目录 / 越界软链）不登记进白名单，不占 500 名额', async (t) => {
+  await withServer(t, async ({ server, dir, indexHtml }) => {
+    const before = server.paths().slice();
+    const missing = path.join(dir, 'no-such-file-1.txt');
+    const r1 = await rawRequest(server.port, { path: metaUrl(server, missing), headers: { Origin: ORIGIN } });
+    assert.equal(r1.status, 404);
+    const r2 = await rawRequest(server.port, { path: metaUrl(server, dir), headers: { Origin: ORIGIN } });
+    assert.equal(r2.status, 400);
+    // 越界软链：dir 外文件通过 junction 链进来 ⇒ 403（绝不登记）
+    const outside = path.join(path.dirname(dir), 'outside-secret.txt');
+    fs.writeFileSync(outside, 'SECRET', 'utf8');
+    const link = path.join(dir, 'link-secret.txt');
+    try { fs.symlinkSync(outside, link, 'file'); } catch (_) { /* 无权限建软链 ⇒ 跳过这一子断言 */ }
+    if (fs.existsSync(link)) {
+      const r3 = await rawRequest(server.port, { path: metaUrl(server, link), headers: { Origin: ORIGIN } });
+      assert.equal(r3.status, 403, '越界软链必须 403');
+      assert.ok(!server.paths().some((p) => p.toLowerCase().includes('link-secret')), '越界软链不得进白名单');
+    }
+    assert.deepEqual(server.paths(), before, '失败请求后白名单必须原封不动');
+    assert.ok(!server.paths().some((p) => p.toLowerCase().includes('no-such-file-1')), '404 路径不得进白名单');
+    assert.ok(server.paths().includes(indexHtml));
+  });
 });
