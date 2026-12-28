@@ -71,14 +71,11 @@ function rawRequest(port, { method = 'GET', path: reqPath = '/', headers = {} } 
   });
 }
 
-let nonWin32Skipped = 0; // 仅用于计数（非 win32 走 t.skip）
-
 /** 起一个带白名单文件的真实服务（仅 win32）。 */
 async function withServer(t, fn) {
   // ★ [T-506-S3 ocr Medium] 非 win32 时用 t.skip() 让 runner 报「跳过」而不是「通过」（防空转）
   if (process.platform !== 'win32') {
-    nonWin32Skipped += 1;
-    if (t && typeof t.skip === 'function') t.skip('Windows-only local preview server test');
+    t.skip('Windows-only local preview server test');
     return;
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 't506-s3-'));
