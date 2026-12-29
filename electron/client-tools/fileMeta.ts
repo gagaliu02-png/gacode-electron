@@ -296,3 +296,139 @@ export function listDirTool(args: Record<string, unknown> | null, cwd: string | 
     return fail(`列目录失败: ${(e as Error).message}`);
   }
 }
+
+// ===========================================================================
+// [T-517] pc_file_meta —— 服务端通道「刷新元信息」专用（只 stat + 流式 sha256，不读正文）
+// ===========================================================================
+
+/** `pc_file_meta` 的 path 长度上限（与 S1 契约 / localPreviewServer 的 4096 同口径）。 */
+export const PC_META_MAX_PATH_CHARS = 4096;
+
+// eslint-disable-next-line no-control-regex
+const PC_META_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+/**
+ * Unicode 空白 / BOM（`\u00a0` `\u2028` `\u3000` `\ufeff` 等）也拒：
+ * 与 unified `isValidLocalRefPath` 同口径 —— trim 会剥掉它们但落库串不一致 ⇒ fail-closed（多拒不多放）。
+ */
+const PC_META_UNICODE_SPACE_RE = /[\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/;
+/** Windows 盘符绝对路径（`C:\…` / `C:/…`）；不认 UNC / 相对路径。 */
+const PC_META_WIN_ABS_RE = /^[A-Za-z]:[\\/]/;
+
+type PcMetaPathCheck = { path: string } | { error: string };
+
+/** path 校验 + 归一（`path.win32.normalize`）；失败返回 `invalid_path: …` 机器码。 */
+function validatePcMetaPath(raw: unknown): PcMetaPathCheck {
+  if (typeof raw !== 'string') return { error: 'invalid_path: path must be a string' };
+  // ① 原始串：长度 + 控制字符（trim 会剥掉首尾 \n \r，必须先查原串）
+  if (raw.length > PC_META_MAX_PATH_CHARS) return { error: 'invalid_path: path too long' };
+  if (PC_META_CONTROL_RE.test(raw)) return { error: 'invalid_path: path contains control chars' };
+  if (PC_META_UNICODE_SPACE_RE.test(raw)) return { error: 'invalid_path: path contains unicode whitespace' };
+  // ② trim 后做形状判据（首尾普通空格允许；与 unified isValidLocalRefPath 同口径）
+  const s = raw.trim();
+  if (!s) return { error: 'invalid_path: path is empty' };
+  if (!PC_META_WIN_ABS_RE.test(s)) return { error: 'invalid_path: path must be a Windows absolute path' };
+  // 统一按 / 拆段检查 `..`（反斜杠也认；normalize 会把它折叠掉 ⇒ 必须在 normalize 前判）
+  if (s.replace(/\\/g, '/').split('/').includes('..')) {
+    return { error: 'invalid_path: path contains .. segment' };
+  }
+  const abs = path.win32.normalize(s);
+  if (!PC_META_WIN_ABS_RE.test(abs)) return { error: 'invalid_path: path must be a Windows absolute path' };
+  return { path: abs };
+}
+
+function fsErrorCode(e: unknown): string {
+  const code = (e as NodeJS.ErrnoException | null)?.code;
+  return typeof code === 'string' && code ? code : 'UNKNOWN';
+}
+
+/**
+ * `pc_file_meta` 的实现（executor.ts 委托到这里）。
+ *
+ * 服务端通道（unified → gaclaw → PC 设备通道）专用的只读元信息工具：
+ *   · args 只认 `{ path }`（nodeId 由服务端解析成 path 后派单，端侧永不见 nodeId）；
+ *   · 成功 `status:'ok'`，`stdout` 是**单行 JSON**（不含正文）：
+ *       { "__pc_meta": 1, "sha256": "<64 hex>", "size": 123, "mtime": "<ISO 8601>" }
+ *     > `MAX_LOCAL_REF_BYTES`（20MB）：**不哈希、不报错** ⇒
+ *       { "__pc_meta": 1, "tooLarge": true, "sha256": null, "size": <真实字节数>, "mtime": "<ISO 8601>" }
+ *   · 失败一律 `status:'error'`，`error` 以稳定机器码开头（gaclaw 按前缀映射 error code）：
+ *       invalid_path / file_not_found / symlink_rejected / not_a_file / read_failed
+ *   · 安全：lstat 必须普通文件（软链直拒）；realpath 后 win32 下小写比较必须与归一化 abs 一致
+ *     （中间 junction / 软链改向即拒；大小写 / 正反斜杠归一后相等则放行）；
+ *   · 哈希走异步流式 `sha256FileAsync`（不阻塞主进程事件循环）；
+ *   · 错误文本只带 errno code，不带路径之外的敏感信息。
+ */
+export async function fileMetaTool(args: Record<string, unknown> | null): Promise<ClientToolResult> {
+  const raw = args && typeof args === 'object' ? (args as Record<string, unknown>).path : undefined;
+  const check = validatePcMetaPath(raw);
+  if ('error' in check) return fail(check.error);
+  const abs = check.path;
+
+  // ① lstat：不存在 / 软链 / 非普通文件
+  let lst: fs.Stats;
+  try {
+    lst = await fs.promises.lstat(abs);
+  } catch (e) {
+    const code = fsErrorCode(e);
+    if (code === 'ENOENT') return fail(`file_not_found: ${code}`);
+    return fail(`read_failed: ${code}`);
+  }
+  if (lst.isSymbolicLink()) return fail('symlink_rejected: path is a symbolic link');
+  if (!lst.isFile()) return fail('not_a_file: path is not a regular file');
+
+  // ② realpath：lstat 与 realpath 之间被换成软链 / 中间目录经 junction 改向 ⇒
+  //    解析结果与 abs 不一致 ⇒ 拒（win32 下大小写 / 正反斜杠归一后相等则放行）
+  let real: string;
+  try {
+    real = await fs.promises.realpath(abs);
+  } catch (e) {
+    const code = fsErrorCode(e);
+    if (code === 'ENOENT') return fail(`file_not_found: ${code}`);
+    return fail(`read_failed: ${code}`);
+  }
+  if (process.platform === 'win32' && real.toLowerCase() !== abs.toLowerCase()) {
+    return fail('symlink_rejected: path resolves through a symlink or junction');
+  }
+
+  // ③ stat（对 realpath 结果再 stat，缩小 TOCTOU 窗口；非普通文件再拒一次）
+  let st: fs.Stats;
+  try {
+    st = await fs.promises.stat(real);
+  } catch (e) {
+    const code = fsErrorCode(e);
+    if (code === 'ENOENT') return fail(`file_not_found: ${code}`);
+    return fail(`read_failed: ${code}`);
+  }
+  if (!st.isFile()) return fail('not_a_file: path is not a regular file');
+
+  const size = st.size;
+  const mtime = new Date(st.mtimeMs).toISOString();
+
+  // ④ >20MB：不哈希、不报错（S1 契约 size ≤ 20MB ⇒ size/mtime 仍如实返回，sha256 置 null）
+  if (size > MAX_LOCAL_REF_BYTES) {
+    return ok({
+      stdout: JSON.stringify({
+        __pc_meta: PC_META_VERSION,
+        tooLarge: true,
+        sha256: null,
+        size,
+        mtime,
+      }),
+      exitCode: 0,
+    });
+  }
+
+  // ⑤ 异步流式 sha256（不阻塞主进程；绝不同步读）
+  let sha256: string;
+  try {
+    sha256 = await sha256FileAsync(real);
+  } catch (e) {
+    const code = fsErrorCode(e);
+    if (code === 'ENOENT') return fail(`file_not_found: ${code}`);
+    return fail(`read_failed: ${code}`);
+  }
+
+  return ok({
+    stdout: JSON.stringify({ __pc_meta: PC_META_VERSION, sha256, size, mtime }),
+    exitCode: 0,
+  });
+}

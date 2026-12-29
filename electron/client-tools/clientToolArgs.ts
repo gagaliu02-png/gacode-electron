@@ -162,6 +162,15 @@ const RULES: Record<string, Rule> = {
     forbidden: ['nodeId'],
     minLength: { path: 1 },
   },
+  // ★ [T-517] 服务端通道「刷新元信息」（只 stat + 流式 sha256，不回正文）：
+  //   只认 path；nodeId 由服务端解析成 path 后派单，端侧收到即 fail-fast（与 pc_read_file 同口径）。
+  pc_file_meta: {
+    required: ['path'],
+    string: ['path'],
+    minLength: { path: 1 },
+    maxLength: { path: 4096 },
+    forbidden: ['nodeId'],
+  },
   pc_project: { string: ['path'] },
   pc_screenshot: { string: ['path'], bool: ['full_page'] },
   pc_open_path: { required: ['path'], string: ['path'], minLength: { path: 1 } },
