@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const readSrc = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
-const { fileMetaTool, PC_META_VERSION, MAX_LOCAL_REF_BYTES } = await import('../electron/client-tools/fileMeta.ts');
+const { fileMetaTool, PC_META_VERSION, MAX_LOCAL_REF_BYTES, sha256HandleAsync } = await import('../electron/client-tools/fileMeta.ts');
 const { validateClientToolArgs } = await import('../electron/client-tools/clientToolArgs.ts');
 
 const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
@@ -339,4 +339,30 @@ test('F9 源码接线：executor 分发表 case pc_file_meta + 超时 15000 + cl
       `错误文本必须以稳定机器码 ${code} 开头`,
     );
   }
+});
+
+// ===========================================================================
+// F10 sha256HandleAsync 行为（OCR r3 Low：不能只有源码正则）
+// ===========================================================================
+test('F10 sha256HandleAsync：正常哈希与 sha256Buffer 一致；超 maxBytes 返回 tooLarge（不哈希）', async (t) => {
+  const tmp = makeTmp(t);
+  const f = path.join(tmp, 'payload.bin');
+  const buf = crypto.randomBytes(300 * 1024);
+  fs.writeFileSync(f, buf);
+
+  const fh1 = await fs.promises.open(f, 'r');
+  try {
+    const r1 = await sha256HandleAsync(fh1, 1024 * 1024);
+    assert.equal(r1.tooLarge, false);
+    assert.equal(r1.sha256, sha(buf), 'sha256HandleAsync 应与 sha256Buffer 一致');
+    assert.equal(r1.bytesRead, buf.length);
+  } finally { await fh1.close(); }
+
+  const fh2 = await fs.promises.open(f, 'r');
+  try {
+    const r2 = await sha256HandleAsync(fh2, 100 * 1024); // 上限小于文件
+    assert.equal(r2.tooLarge, true);
+    assert.equal(r2.sha256, null);
+    assert.ok(r2.bytesRead > 100 * 1024, '超限时 bytesRead 应已超过上限');
+  } finally { await fh2.close(); }
 });
