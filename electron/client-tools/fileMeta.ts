@@ -477,12 +477,13 @@ export async function fileMetaTool(args: Record<string, unknown> | null): Promis
       });
     }
 
-    // ★ [T-517 OCR r3 Medium] size 用**实际哈希到的字节数**（hashed.bytesRead），mtime 取读后的 fstat：
-    //   若 stat 与读取之间文件被追加（仍 ≤20MB），信封里的 size 必须与 sha256 覆盖的字节一致。
+    // ★ [T-517 OCR r3 Medium] size 用**实际哈希到的字节数**（hashed.bytesRead）；
+    //   ★ [T-517 OCR r4 Medium] 读后 fstat 只在**大小没变**时采用它的 mtime（size/hash/mtime 描述同一份字节）；
+    //   若读后又变了 ⇒ 保留读前 fstat 的 mtime（否则会出现「新 mtime + 旧 size/hash」的混合快照）。
     let mtimeAfter = mtime;
     try {
       const stAfter = await fh.stat();
-      mtimeAfter = new Date(stAfter.mtimeMs).toISOString();
+      if (stAfter.size === hashed.bytesRead) mtimeAfter = new Date(stAfter.mtimeMs).toISOString();
     } catch (_) { /* 取不到就沿用 fstat 时的 mtime */ }
     return ok({
       stdout: JSON.stringify({ __pc_meta: PC_META_VERSION, sha256: hashed.sha256, size: hashed.bytesRead, mtime: mtimeAfter }),
