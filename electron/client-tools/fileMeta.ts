@@ -465,12 +465,13 @@ export async function fileMetaTool(args: Record<string, unknown> | null): Promis
     }
     // 读到一半发现超过上限（stat 之后被长大）⇒ 同样按 tooLarge，不报错
     if (hashed.tooLarge || !hashed.sha256) {
+      // ★ [T-517 OCR r5 Medium] size 同样用实际读到的字节数（与哈希同一次读），不再 Math.max 混口径
       return ok({
         stdout: JSON.stringify({
           __pc_meta: PC_META_VERSION,
           tooLarge: true,
           sha256: null,
-          size: Math.max(size, hashed.bytesRead),
+          size: hashed.bytesRead,
           mtime,
         }),
         exitCode: 0,
@@ -480,13 +481,11 @@ export async function fileMetaTool(args: Record<string, unknown> | null): Promis
     // ★ [T-517 OCR r3 Medium] size 用**实际哈希到的字节数**（hashed.bytesRead）；
     //   ★ [T-517 OCR r4 Medium] 读后 fstat 只在**大小没变**时采用它的 mtime（size/hash/mtime 描述同一份字节）；
     //   若读后又变了 ⇒ 保留读前 fstat 的 mtime（否则会出现「新 mtime + 旧 size/hash」的混合快照）。
-    let mtimeAfter = mtime;
-    try {
-      const stAfter = await fh.stat();
-      if (stAfter.size === hashed.bytesRead) mtimeAfter = new Date(stAfter.mtimeMs).toISOString();
-    } catch (_) { /* 取不到就沿用 fstat 时的 mtime */ }
+    // ★ [T-517 OCR r5 Medium] 不再读后再 fstat 混 mtime（等长改写时 size 相等但 mtime 变了 ⇒ 混合快照）：
+    //   统一口径 = size 用**实际哈希到的字节数**、mtime 用**打开时 fstat 的 mtime**（同一 fd、同一次打开）。
+    //   若期间文件被改 ⇒ 下一次刷新会看到新 mtime/sha 再更正（宁可保守，不拼混合快照）。
     return ok({
-      stdout: JSON.stringify({ __pc_meta: PC_META_VERSION, sha256: hashed.sha256, size: hashed.bytesRead, mtime: mtimeAfter }),
+      stdout: JSON.stringify({ __pc_meta: PC_META_VERSION, sha256: hashed.sha256, size: hashed.bytesRead, mtime }),
       exitCode: 0,
     });
   } finally {
