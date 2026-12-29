@@ -171,6 +171,12 @@ const RULES: Record<string, Rule> = {
     maxLength: { path: 4096 },
     forbidden: ['nodeId'],
   },
+  // ★ [T-520] 画布「从电脑选择」原生文件选择框（服务端内部调度器专用，零参数）。
+  //   不声明任何公开参数 ⇒ 服务端内部字段（delivery_id / receipt / reply_* / envelope …）出现即 fail-fast；
+  //   `forbidden: ['nodeId']` 与 pc_read_file / pc_write_file / pc_list_dir / pc_file_meta 同口径
+  //   （nodeId 只给服务端用，端侧收到即链路违约）。⚠️ 普通未知键按本 DSL 现有口径**不**判 unknown
+  //   （见 validateClientToolArgs 里 unknown 的过滤条件），本工具也不读 args ⇒ 多余的键无副作用。
+  pc_pick_file: { forbidden: ['nodeId'] },
   pc_project: { string: ['path'] },
   pc_screenshot: { string: ['path'], bool: ['full_page'] },
   pc_open_path: { required: ['path'], string: ['path'], minLength: { path: 1 } },
@@ -180,8 +186,9 @@ const RULES: Record<string, Rule> = {
     string: ['tabId', 'url'],
     maxLength: { tabId: 200, url: 2000 },
   },
-  // ★ [T-338] 列标签：**只读、零参数** ⇒ 明确不接受任何入参
-  //   （留空表 ⇒ 模型塞任何字段都会被 fail-fast 拒掉）。
+  // ★ [T-338] 列标签：**只读、零参数** ⇒ 不声明任何公开入参
+  //   （⚠️ 留空表只让服务端内部字段 delivery_id / receipt / reply_* / envelope 之类 fail-fast；
+  //   普通未知键按本 DSL 现有口径**不**判 unknown —— 见 validateClientToolArgs 里 unknown 的过滤条件）。
   pc_browser_tabs: {},
   pc_system_info: {},
   pc_process_list: {},

@@ -68,6 +68,9 @@ import { validateClientToolArgs } from './clientToolArgs.ts';
 // ★ [T-506-S2] pc_read_file / pc_write_file / pc_list_dir 的文件元信息 + base64 读取（纯 Node，可单测）
 // ★ [T-517] pc_file_meta：服务端通道「刷新元信息」专用（只 stat + 流式 sha256，不回正文）
 import { readFileTool, writeFileTool, listDirTool, fileMetaTool } from './fileMeta.ts';
+// ★ [T-520] pc_pick_file：弹原生文件选择框（单文件），只回路径、绝不回文件内容
+//   （默认实现懒加载 electron，deps 可注入 ⇒ 纯 Node 单测）
+import { pickFileTool } from './pickFile.ts';
 // [client-mcp-poc] 端侧 MCP provider runner（本机 provider 配置 + 常驻子进程）
 import { callMcpTool } from './mcpProviders.ts';
 // ★ [T-344] xhs-dots 专用 P0 风控护栏（串行 / 冷却 / 限额 / 风险熔断）。
@@ -1528,6 +1531,9 @@ const DEFAULT_TIMEOUT_MS: Record<string, number> = {
   pc_list_dir: 120000,
   // ★ [T-517] 服务端通道刷新元信息（只 stat + 流式 sha256，≤20MB）；与服务端 spec timeout_ms 同值
   pc_file_meta: 15000,
+  // ★ [T-520] 画布「从电脑选择」原生文件选择框：端侧兜底 50000 ＞ 服务端 spec timeout_ms 45000
+  //   （服务端先超时端侧也不 abort：选择框开着期间单例锁一直占着 ⇒ 期间再派单得 pick_busy）
+  pc_pick_file: 50000,
   pc_project: 600000,
   pc_screenshot: 60000,
   pc_open_path: 60000,
@@ -1661,6 +1667,8 @@ export async function executeClientTool(
     case 'pc_list_dir': return pcListDir(args, cwd);
     // ★ [T-517] 服务端通道「刷新元信息」：只 stat + 流式 sha256，信封不含正文
     case 'pc_file_meta': return fileMetaTool(args);
+    // ★ [T-520] 画布「从电脑选择」：弹原生文件选择框，只回路径（hidden，服务端内部调度器专用）
+    case 'pc_pick_file': return pickFileTool(args);
     case 'pc_project': return pcProject(args, cwd);
     case 'pc_screenshot': return pcScreenshot(args, cwd);
     case 'pc_open_path': return pcOpenPath(args, cwd);
