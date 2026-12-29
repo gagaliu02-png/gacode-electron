@@ -113,15 +113,21 @@ test('F3 符号链接 / junction 拒（symlink_rejected）', async (t) => {
   fs.writeFileSync(path.join(sub, 'inside.txt'), body, 'utf8');
 
   let checked = 0;
-  // ① 文件软链（Windows 下非管理员可能 EPERM ⇒ 建不成就不算这条）
+  // ① 文件软链（Windows 下非管理员可能 EPERM ⇒ 建不成才跳过；断言失败不得被吞）
   const fileLink = path.join(tmp, 'link.txt');
+  let fileLinkMade = false;
   try {
     fs.symlinkSync(target, fileLink, 'file');
+    fileLinkMade = true;
+  } catch (e) {
+    if (!(e && typeof e === 'object' && (e.code === 'EPERM' || e.code === 'EACCES'))) throw e;
+  }
+  if (fileLinkMade) {
     const r = await fileMetaTool({ path: fileLink });
     assert.equal(r.status, 'error');
     assert.ok(r.error.startsWith('symlink_rejected:'), `文件软链应 symlink_rejected: ${r.error}`);
     checked += 1;
-  } catch (_) { /* EPERM：无权限建文件软链 ⇒ 跳过这一子断言 */ }
+  }
 
   // ② junction（目录）本身：lstat 是软链 ⇒ 拒
   const junc = path.join(tmp, 'junc-dir');
@@ -319,8 +325,11 @@ test('F9 源码接线：executor 分发表 case pc_file_meta + 超时 15000 + cl
 
   const fm = stripComments(readSrc('electron/client-tools/fileMeta.ts'));
   assert.ok(fm.includes('export async function fileMetaTool'), 'fileMeta.ts 应导出异步 fileMetaTool');
-  assert.ok(/export async function fileMetaTool[\s\S]*sha256FileAsync\(/.test(fm), 'fileMetaTool 必须走异步流式 sha256FileAsync');
   const fnBody = fm.slice(fm.indexOf('export async function fileMetaTool'));
+  // ★ [T-517 OCR r2 Low] 同一 fd 上 fstat + 异步流式哈希（sha256HandleAsync）；不得同步读 / 不得按路径重开读
+  assert.ok(/fh\.stat\(\)/.test(fnBody), 'fileMetaTool 必须对已打开的 fd 做 fstat（size/mtime 与哈希同快照）');
+  assert.ok(/sha256HandleAsync\(/.test(fnBody), 'fileMetaTool 必须走异步流式 sha256HandleAsync(fd, 上限)');
+  assert.ok(!/sha256FileAsync\(/.test(fnBody), 'fileMetaTool 不得再按路径重开读（TOCTOU）');
   assert.ok(!/sha256File\(/.test(fnBody), 'fileMetaTool 不得调用同步 sha256File（阻塞主进程）');
   // 信封不含正文键
   assert.ok(!/content\s*:/.test(fnBody.replace(/\/\/[^\n]*/g, '')), 'pc_file_meta 信封不得带 content 字段');

@@ -107,6 +107,35 @@ export function sha256FileAsync(abs: string): Promise<string> {
   });
 }
 
+/**
+ * ★ [T-517 OCR r2 Low] 对**已打开的同一文件句柄**做异步流式 sha256（并在读的同时卡字节上限）：
+ *   先 `fstat(fd)` 拿 size/mtime、再对同一个 fd 读 ⇒ size/mtime 与哈希来自同一份文件快照
+ *   （避免「stat 之后文件被追加/长大 ⇒ 信封里的 size 与哈希的字节对不上」的 TOCTOU），
+ *   且读超 `maxBytes` 立即停（不会把一个正在长大的文件整份哈希到超出预算）。
+ *   返回 `{ sha256, bytesRead, tooLarge }`；tooLarge=true 时 sha256 为 null（字节数已超上限）。
+ *   用 `FileHandle.read` 循环（异步、不阻塞事件循环），出错原样抛（调用方按 errno 映射）。
+ */
+export async function sha256HandleAsync(
+  fh: fs.promises.FileHandle,
+  maxBytes: number,
+): Promise<{ sha256: string | null; bytesRead: number; tooLarge: boolean }> {
+  const hash = crypto.createHash('sha256');
+  const buf = Buffer.alloc(1024 * 1024);
+  let bytesRead = 0;
+  let pos = 0;
+  for (;;) {
+    const { bytesRead: n } = await fh.read(buf, 0, buf.length, pos);
+    if (n <= 0) break;
+    bytesRead += n;
+    if (bytesRead > maxBytes) {
+      return { sha256: null, bytesRead, tooLarge: true };
+    }
+    hash.update(buf.subarray(0, n));
+    pos += n;
+  }
+  return { sha256: hash.digest('hex'), bytesRead, tooLarge: false };
+}
+
 /** 内存字节的 sha256（已经读进内存的 buffer 用这个，避免二次读盘）。 */
 export function sha256Buffer(buf: Buffer): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -354,7 +383,7 @@ function fsErrorCode(e: unknown): string {
  *       invalid_path / file_not_found / symlink_rejected / not_a_file / read_failed
  *   · 安全：lstat 必须普通文件（软链直拒）；realpath 后 win32 下小写比较必须与归一化 abs 一致
  *     （中间 junction / 软链改向即拒；大小写 / 正反斜杠归一后相等则放行）；
- *   · 哈希走异步流式 `sha256FileAsync`（不阻塞主进程事件循环）；
+ *   · 打开一次 + fstat 同一 fd + 异步流式 `sha256HandleAsync`（不阻塞主进程；size/mtime 与哈希同快照，带 20MB 上限）；
  *   · 错误文本只带 errno code，不带路径之外的敏感信息。
  */
 export async function fileMetaTool(args: Record<string, unknown> | null): Promise<ClientToolResult> {
@@ -389,46 +418,70 @@ export async function fileMetaTool(args: Record<string, unknown> | null): Promis
     return fail('symlink_rejected: path resolves through a symlink or junction');
   }
 
-  // ③ stat（对 realpath 结果再 stat，缩小 TOCTOU 窗口；非普通文件再拒一次）
-  let st: fs.Stats;
+  // ③ 打开一次、fstat 同一 fd（★ [T-517 OCR r2 Low] size/mtime 与哈希来自同一份文件快照，
+  //    不再 stat(real) 后再按路径重开读 —— 避免两次操作之间文件被追加 / 被换掉）
+  let fh: fs.promises.FileHandle;
   try {
-    st = await fs.promises.stat(real);
+    fh = await fs.promises.open(real, 'r');
   } catch (e) {
     const code = fsErrorCode(e);
     if (code === 'ENOENT') return fail(`file_not_found: ${code}`);
     return fail(`read_failed: ${code}`);
   }
-  if (!st.isFile()) return fail('not_a_file: path is not a regular file');
+  try {
+    let st: fs.Stats;
+    try {
+      st = await fh.stat();
+    } catch (e) {
+      return fail(`read_failed: ${fsErrorCode(e)}`);
+    }
+    if (!st.isFile()) return fail('not_a_file: path is not a regular file');
 
-  const size = st.size;
-  const mtime = new Date(st.mtimeMs).toISOString();
+    const size = st.size;
+    const mtime = new Date(st.mtimeMs).toISOString();
 
-  // ④ >20MB：不哈希、不报错（S1 契约 size ≤ 20MB ⇒ size/mtime 仍如实返回，sha256 置 null）
-  if (size > MAX_LOCAL_REF_BYTES) {
+    // ④ >20MB：不哈希、不报错（S1 契约 size ≤ 20MB ⇒ size/mtime 仍如实返回，sha256 置 null）
+    if (size > MAX_LOCAL_REF_BYTES) {
+      return ok({
+        stdout: JSON.stringify({
+          __pc_meta: PC_META_VERSION,
+          tooLarge: true,
+          sha256: null,
+          size,
+          mtime,
+        }),
+        exitCode: 0,
+      });
+    }
+
+    // ⑤ 异步流式 sha256（同一 fd，带 20MB 上限；不阻塞主进程，绝不同步读）
+    let hashed: { sha256: string | null; bytesRead: number; tooLarge: boolean };
+    try {
+      hashed = await sha256HandleAsync(fh, MAX_LOCAL_REF_BYTES);
+    } catch (e) {
+      const code = fsErrorCode(e);
+      if (code === 'ENOENT') return fail(`file_not_found: ${code}`);
+      return fail(`read_failed: ${code}`);
+    }
+    // 读到一半发现超过上限（stat 之后被长大）⇒ 同样按 tooLarge，不报错
+    if (hashed.tooLarge || !hashed.sha256) {
+      return ok({
+        stdout: JSON.stringify({
+          __pc_meta: PC_META_VERSION,
+          tooLarge: true,
+          sha256: null,
+          size: Math.max(size, hashed.bytesRead),
+          mtime,
+        }),
+        exitCode: 0,
+      });
+    }
+
     return ok({
-      stdout: JSON.stringify({
-        __pc_meta: PC_META_VERSION,
-        tooLarge: true,
-        sha256: null,
-        size,
-        mtime,
-      }),
+      stdout: JSON.stringify({ __pc_meta: PC_META_VERSION, sha256: hashed.sha256, size, mtime }),
       exitCode: 0,
     });
+  } finally {
+    try { await fh.close(); } catch (_) { /* ignore */ }
   }
-
-  // ⑤ 异步流式 sha256（不阻塞主进程；绝不同步读）
-  let sha256: string;
-  try {
-    sha256 = await sha256FileAsync(real);
-  } catch (e) {
-    const code = fsErrorCode(e);
-    if (code === 'ENOENT') return fail(`file_not_found: ${code}`);
-    return fail(`read_failed: ${code}`);
-  }
-
-  return ok({
-    stdout: JSON.stringify({ __pc_meta: PC_META_VERSION, sha256, size, mtime }),
-    exitCode: 0,
-  });
 }
